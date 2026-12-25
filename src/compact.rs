@@ -106,6 +106,9 @@ fn os_sample() {
 }
 
 pub fn benchmark(src: &Path) -> io::Result<Vec<(&'static str, u32)>> {
+    samples(src, &MODES)
+}
+pub fn samples(src: &Path, modes: &[&'static str]) -> io::Result<Vec<(&'static str, u32)>> {
     use std::io::{Read, Seek, SeekFrom};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let mut f = std::fs::OpenOptions::new()
@@ -130,7 +133,7 @@ pub fn benchmark(src: &Path) -> io::Result<Vec<(&'static str, u32)>> {
     f.read_exact(&mut data)?;
     let d = tempfile::tempdir()?;
     let mut results = vec![];
-    for mode in MODES {
+    for &mode in modes {
         let file = d.path().join(format!("{mode}.bin"));
         std::fs::write(&file, &data)?;
         apply(&file, Some(mode))?;
@@ -148,4 +151,25 @@ pub fn benchmark(src: &Path) -> io::Result<Vec<(&'static str, u32)>> {
     }
     d.close()?;
     Ok(results)
+}
+#[test]
+#[ignore = "NTFS"]
+fn os_saved() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("level.pak");
+    let data = vec![50; 8388608];
+    std::fs::write(&p, &data).unwrap();
+    apply(&p, Some("LZX")).unwrap();
+    let g = crate::catalog::inspect(t.path());
+    assert!(g.saved > 0 && g.saved < g.size);
+    assert_eq!(std::fs::read(&p).unwrap(), data);
+    apply(&p, None).unwrap();
+    assert_eq!(crate::catalog::inspect(t.path()).saved, 0);
+}
+
+pub fn allocation(path: &Path) -> Option<u64> {
+    let mut high = 0;
+    let low = unsafe { GetCompressedFileSizeW(wide(path).as_ptr(), &mut high) };
+    let n = (u64::from(high) << 32) | u64::from(low);
+    (low != u32::MAX && n > 0).then_some(n)
 }

@@ -549,3 +549,92 @@ fn idle(root: &Path) -> Result<()> {
     }
     Ok(())
 }
+#[test]
+#[ignore = "NTFS"]
+fn os_batch() {
+    let t = tempfile::tempdir().unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    let mut plans = vec![];
+    for game in ["Alpha", "Beta"] {
+        let dir = t.path().join(game);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("base.pak"), vec![3; 1048576]).unwrap();
+        plans.push(prepare(&db, &dir.canonicalize().unwrap(), Some("XPRESS8K")).unwrap());
+    }
+    let c = AtomicU8::new(0);
+    assert_eq!(batch(&mut db, plans, &c, |_, _, _| {}).unwrap(), 2);
+    for game in ["Alpha", "Beta"] {
+        let dir = t.path().join(game).canonicalize().unwrap();
+        assert_eq!(probe(&dir.join("base.pak")).unwrap(), Some("XPRESS8K"));
+        assert_eq!(managed(&db, &dir).unwrap(), (true, true));
+        let restore = prepare(&db, &dir, None).unwrap();
+        run(&mut db, restore, &c, |_, _| {}).unwrap();
+        assert_eq!(managed(&db, &dir).unwrap(), (false, false));
+    }
+}
+pub fn batch(
+    db: &mut Connection,
+    plans: Vec<Plan>,
+    ctrl: &AtomicU8,
+    notify: impl Fn(usize, usize, &str),
+) -> Result<usize> {
+    let total = plans.iter().map(Plan::count).sum();
+    let mut done = 0;
+    for plan in plans {
+        if ctrl.load(Ordering::Acquire) == 2 {
+            return Err("Antrean dibatalkan".into());
+        }
+        let name = plan
+            .root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        notify(done, total, &name);
+        done += run(db, plan, ctrl, |n, _| notify(done + n, total, &name))?;
+    }
+    Ok(done)
+}
+pub fn managed(db: &Connection, root: &Path) -> Result<(bool, bool)> {
+    let key = check_root(root)?;
+    let owned = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM files WHERE game=? AND owned=1)",
+        [&key],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if !owned {
+        return Ok((false, false));
+    }
+    let mut stmt =
+        db.prepare("SELECT rel,fid,logical,mtime,method FROM files WHERE game=? AND owned=1")?;
+    let mut rows = stmt.query([key])?;
+    use std::os::windows::ffi::OsStringExt;
+    while let Some(row) = rows.next()? {
+        let b: Vec<u8> = row.get(0)?;
+        let (chunks, tail) = b.as_chunks::<2>();
+        if !tail.is_empty() {
+            continue;
+        }
+        let words = chunks
+            .iter()
+            .map(|a| u16::from_le_bytes(*a))
+            .collect::<Vec<_>>();
+        let rel = PathBuf::from(std::ffi::OsString::from_wide(&words));
+        if !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        if let Ok((_, item)) = checked(&root.join(rel))
+            && item.id == row.get::<_, String>(1)?
+            && i64::try_from(item.len)? == row.get::<_, i64>(2)?
+            && item.time == row.get::<_, i64>(3)?
+            && item.before == Some(row.get::<_, String>(4)?.as_str())
+        {
+            return Ok((true, true));
+        }
+    }
+    Ok((true, false))
+}

@@ -3,12 +3,18 @@ use std::{
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
 };
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Game {
     pub title: String,
     pub platform: String,
     pub drive: String,
     pub size: u128,
+    pub saved: u128,
+    pub managed: bool,
+    pub restore: bool,
+    pub samples: Vec<(u64, PathBuf)>,
+    pub estimate: Option<u128>,
+    pub covered: u128,
     pub eligible: u128,
     pub candidates: usize,
     pub wof: usize,
@@ -54,7 +60,7 @@ pub fn inspect(path: &Path) -> Game {
         };
         if m.file_attributes() & 0x400 != 0 || m.file_attributes() & 0x200 != 0 {
             if !m.is_dir() && matches!(crate::compact::probe(&p), Ok(Some(_))) {
-                g.wof += 1;
+                g.record_wof(&p, m.len());
                 g.size += m.len() as u128;
                 continue;
             }
@@ -82,9 +88,14 @@ pub fn inspect(path: &Path) -> Game {
                 match crate::compact::probe(&p) {
                     Ok(None) => {
                         g.eligible += m.len() as u128;
+                        if m.len() >= 1048576 {
+                            g.samples.push((m.len(), p.clone()));
+                            g.samples.sort_unstable_by(|a, b| b.cmp(a));
+                            g.samples.truncate(8);
+                        }
                         g.candidates += 1
                     }
-                    Ok(Some(_)) => g.wof += 1,
+                    Ok(Some(_)) => g.record_wof(&p, m.len()),
                     Err(_) => g.incomplete = true,
                 }
             }
@@ -99,4 +110,53 @@ pub fn inspect(path: &Path) -> Game {
         }
     }
     g
+}
+impl Game {
+    fn record_wof(&mut self, p: &Path, logical: u64) {
+        self.wof += 1;
+        if let Some(a) = crate::compact::allocation(p) {
+            self.saved += u128::from(logical.saturating_sub(a))
+        } else {
+            self.incomplete = true
+        }
+    }
+}
+
+#[test]
+#[ignore = "NTFS"]
+fn os_estimate() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("main.pak");
+    let bytes = vec![33; 2097152];
+    fs::write(&p, &bytes).unwrap();
+    let mut g = inspect(t.path());
+    g.analyze();
+    assert_eq!(g.covered, 2097152);
+    assert!(g.estimate.is_some_and(|n| n > 0 && n < g.size));
+    assert_eq!(crate::compact::probe(&p).unwrap(), None);
+    assert_eq!(fs::read(&p).unwrap(), bytes);
+}
+impl Game {
+    pub fn ready(&self) -> bool {
+        self.candidates > 0
+            && !self.incomplete
+            && self.hints.is_empty()
+            && self.path.to_str().is_some()
+    }
+    pub fn analyze(&mut self) {
+        self.covered = 0;
+        self.estimate = None;
+        if !self.ready() {
+            return;
+        }
+        for (len, p) in &self.samples {
+            if let Ok(result) = crate::compact::samples(p, &["XPRESS8K"])
+                && let Some((_, n)) = result.first()
+            {
+                self.covered += u128::from(*len);
+                *self.estimate.get_or_insert(0) +=
+                    u128::from(*len) * u128::from(1048576u32.saturating_sub(*n)) / 1048576;
+            }
+        }
+    }
 }
