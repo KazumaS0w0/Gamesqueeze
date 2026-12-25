@@ -6,6 +6,7 @@ mod discovery;
 mod engine;
 mod metrics;
 mod monitor;
+mod recommend;
 mod store;
 use catalog::Game;
 use metrics::iec;
@@ -269,7 +270,7 @@ fn main() -> Result<(), slint::PlatformError> {
         u.set_busy(true);
         u.set_testing(true);
         u.set_results(rows(vec![]));
-        u.set_sample("Menguji salinan…".into());
+        u.set_advice("".into());u.set_sample("Menguji salinan…".into());
         let weak = u.as_weak();
         std::thread::spawn(move || {
             let result = compact::benchmark(&file);
@@ -278,6 +279,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 u.set_testing(false);
                 match result {
                     Ok(values) => {
+                        u.set_advice(match recommend::choose(&values){recommend::Advice::Use(m)=>format!("Smart · {m} — tercepat dalam 2 poin persentase dari hasil terbaik"),recommend::Advice::Skip=>"Smart · Lewati — penghematan terbaik di bawah 3%".into(),recommend::Advice::Unknown=>"Data belum cukup untuk rekomendasi".into()}.into());
                         u.set_sample(
                             file.file_name()
                                 .unwrap_or_default()
@@ -288,10 +290,10 @@ fn main() -> Result<(), slint::PlatformError> {
                         u.set_results(rows(
                             values
                                 .into_iter()
-                                .map(|(mode, n)| {
+                                .map(|recommend::Measurement{mode,size:n,micros}| {
                                     let ratio = n as f32 / 1048576.0;
                                     Row {
-                                        name: mode.into(),
+                                        name: mode.into(),detail:format!("{:.1} ms",micros as f64/1000.).replace('.',",").into(),
                                         size: iec(n.into()).into(),
                                         ratio: ratio.min(1.0),
                                         meta: format!("{:.1}%", 100.0 * (1.0 - ratio))

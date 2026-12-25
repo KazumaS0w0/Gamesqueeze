@@ -1,3 +1,4 @@
+use crate::recommend::Measurement;
 use std::{io, path::Path};
 pub const MODES: [&str; 4] = ["XPRESS4K", "LZX", "XPRESS8K", "XPRESS16K"];
 #[test]
@@ -97,7 +98,8 @@ fn os_sample() {
     let results = benchmark(&file).unwrap();
     println!("{results:?}");
     assert_eq!(results.len(), 4);
-    for (_, size) in results {
+    for Measurement { size, micros, .. } in results {
+        assert!(micros > 0);
         assert!((1..1048576).contains(&size));
     }
     assert_eq!(probe(&file).unwrap(), None);
@@ -105,10 +107,10 @@ fn os_sample() {
     assert_eq!(std::fs::read(file).unwrap(), bytes);
 }
 
-pub fn benchmark(src: &Path) -> io::Result<Vec<(&'static str, u32)>> {
+pub fn benchmark(src: &Path) -> io::Result<Vec<Measurement>> {
     samples(src, &MODES)
 }
-pub fn samples(src: &Path, modes: &[&'static str]) -> io::Result<Vec<(&'static str, u32)>> {
+pub fn samples(src: &Path, modes: &[&'static str]) -> io::Result<Vec<Measurement>> {
     use std::io::{Read, Seek, SeekFrom};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let mut f = std::fs::OpenOptions::new()
@@ -136,7 +138,9 @@ pub fn samples(src: &Path, modes: &[&'static str]) -> io::Result<Vec<(&'static s
     for &mode in modes {
         let file = d.path().join(format!("{mode}.bin"));
         std::fs::write(&file, &data)?;
+        let start = std::time::Instant::now();
         apply(&file, Some(mode))?;
+        let micros = start.elapsed().as_micros().max(1) as u64;
         let actual = probe(&file)?;
         if actual != Some(mode) || std::fs::read(&file)? != data {
             return Err(io::Error::other(
@@ -147,7 +151,7 @@ pub fn samples(src: &Path, modes: &[&'static str]) -> io::Result<Vec<(&'static s
         if size == 0 || size == u32::MAX {
             return Err(io::Error::other(format!("Ukuran tidak valid: {size}")));
         }
-        results.push((mode, size));
+        results.push(Measurement { mode, size, micros });
     }
     d.close()?;
     Ok(results)

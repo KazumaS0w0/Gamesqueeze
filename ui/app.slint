@@ -18,7 +18,7 @@ export component AppWindow inherits Window {
  title:"GameSqueeze"; background:#0d1015; preferred-width:1180px; preferred-height:760px; min-width:800px; min-height:540px; default-font-family:"Segoe UI";
  in property<[Row]> drives; in property<[Row]> games; in property<string> total:"—"; in property<int> count; in property<int> ds; in-out property<bool> busy;
  in property<string> notice;in property<string> savings:"—";in property<string> potential:"—";in property<string> coverage;in property<int> available;in property<bool> analyzing;callback analyze();
- in property<[Row]> history; in property<[Row]> results; in property<string> sample; in property<bool> testing; callback benchmark();
+ in property<[Row]> history; in property<[Row]> results; in property<string> sample;in property<string> advice; in property<bool> testing; callback benchmark();
  in property<[Row]> week;in property<[Row]> month;in property<[Row]> queue;in property<[Row]> chart;
  in property<int> current;in property<bool> success;in property<string> job-text;in property<string> rate;in property<string> eta;in property<string> bytes;
  property<bool> long-range;property<[Row]> bars:long-range ? root.month : root.week;property<string> day-info;property<string> point;
@@ -129,13 +129,15 @@ export component AppWindow inherits Window {
  Hint{x:180px;y:106px;height:40px;width:parent.width - 200px;text:root.sample;color:#ffd17a;}
  Hint{x:22px;y:158px;height:24px;text:"Metode";}
  Hint{x:164px;y:158px;height:24px;text:"Ukuran hasil";}
+ Hint{x:parent.width - 204px;y:158px;height:24px;text:"Durasi";}
  Hint{x:parent.width - 106px;y:158px;height:24px;text:"Hemat";}
  for r[i] in root.results:Rectangle{x:22px;y:188px + i*46px;width:parent.width - 44px;height:44px;
  Label{x:0px;width:124px;text:r.name;}
- Rectangle{x:142px;y:16px;width:parent.width - 348px;height:12px;border-radius:6px;background:#303a48;Rectangle{x:0px;width:parent.width*r.ratio;background:#a7b4ff;border-radius:6px;}}
- Hint{x:parent.width - 192px;width:100px;text:r.size;}
+ Rectangle{x:142px;y:16px;width:parent.width - 438px;height:12px;border-radius:6px;background:#303a48;Rectangle{x:0px;width:parent.width*r.ratio;background:#a7b4ff;border-radius:6px;}}
+ Hint{x:parent.width - 284px;width:100px;text:r.size;}Hint{x:parent.width - 176px;width:88px;text:r.detail;}
  Label{x:parent.width - 84px;width:80px;color:#55dfb2;text:r.meta;}
- }}
+ }
+ Label{x:22px;y:372px;height:46px;width:parent.width - 44px;wrap:word-wrap;color:#55dfb2;text:root.advice;} }
  if root.page==4:Panel{y:94px;height:area.height - 118px;
  Label{x:20px;y:12px;height:34px;font-size:17px;text:"50 pekerjaan terakhir";}
  if root.history.length==0:Hint{horizontal-alignment:center;text:"Belum ada pekerjaan kompresi atau dekompresi.";}

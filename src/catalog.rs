@@ -151,7 +151,7 @@ impl Game {
         }
         for (len, p) in &self.samples {
             if let Ok(result) = crate::compact::samples(p, &["XPRESS8K"])
-                && let Some((_, n)) = result.first()
+                && let Some(crate::recommend::Measurement { size: n, .. }) = result.first()
             {
                 self.covered += u128::from(*len);
                 *self.estimate.get_or_insert(0) +=
