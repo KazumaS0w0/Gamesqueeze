@@ -26,6 +26,16 @@ export component AppWindow inherits Window {
  in property<[Tile]> tiles;in property<[Row]> volumes;in-out property<int> view;property<string> highlight;
  in property<[Row]> history; in property<[Row]> results; in property<string> sample;in property<string> advice; in property<bool> testing; callback benchmark();
  in property<[Row]> week;in property<[Row]> month;in property<[Row]> queue;in property<[Row]> chart;
+ in-out property<int> metric:0;
+ in property<bool> in-tray;
+ in property<[Row]> cpu-chart;in property<[Row]> read-chart;in property<[Row]> write-chart;
+ in property<string> cpu-value:"—";in property<string> read-value:"—";in property<string> write-value:"—";
+ property<[Row]> series:metric==0 ? chart : metric==1 ? cpu-chart : metric==2 ? read-chart : write-chart;
+ property<bool> sampling:page==9 && running && !paused && !gaming-wait && !in-tray && !stopping;
+ callback sample-load(bool);
+ changed sampling=>{root.sample-load(root.sampling);root.point="";}
+ changed metric=>{root.point="";}
+ Timer{interval:1000ms;running:root.sampling;triggered=>{root.sample-load(true);}}
  in property<int> current;in property<bool> success;in property<string> job-text;in property<string> rate;in property<string> eta;in property<string> bytes;
  property<bool> long-range;property<[Row]> bars:long-range ? root.month : root.week;property<string> day-info;property<string> point;
  in property<int> worker-mode:1;in property<bool> gaming-wait;
@@ -178,10 +188,20 @@ export component AppWindow inherits Window {
  Hint{x:18px;y:62px;width:parent.width - 36px;height:40px;wrap:word-wrap;text:root.running && root.gaming-wait ? (root.paused ? "Jeda manual · Tekan Lanjut untuk memeriksa game lagi." : "Gaming · Antrean lanjut setelah game ditutup dan file diperiksa.") : root.job-text;}
  Label{x:18px;y:105px;height:24px;text:root.bytes;}
  Hint{x:parent.width - 310px;width:290px;y:105px;height:24px;horizontal-alignment:right;text:(root.paused || root.gaming-wait) && root.running ? "Dijeda" : root.rate + "   ·   ETA " + root.eta;}
- Rectangle{x:18px;y:140px;width:parent.width - 36px;height:58px;
- for sample[i] in root.chart:Rectangle{x:(60 - root.chart.length + i)*parent.width/60;width:parent.width/60 - 2px;height:max(2px,parent.height*sample.ratio);y:parent.height - self.height;background:tip.has-hover ? Theme.positive : Theme.accent;border-radius:2px;
- tip:=TouchArea{moved=>{root.point=sample.meta;}}}}
- Hint{x:18px;y:208px;height:48px;width:parent.width - 296px;wrap:word-wrap;text:"Laju 10 dtk · 60 titik terakhir  " + root.point;}
+ for tab[i] in ["Laju","CPU","Baca","Tulis"]:Action{
+    x:18px + i*90px;y:132px;height:30px;width:84px;caption:tab;selected:root.metric==i;run=>{root.metric=i;}
+ }
+ Label{x:parent.width - 186px;y:132px;height:30px;width:168px;horizontal-alignment:right;
+    color:Theme.positive;text:[root.rate,root.cpu-value,root.read-value,root.write-value][root.metric];}
+ Rectangle{x:18px;y:168px;width:parent.width - 36px;height:36px;
+    for sample[i] in root.series:Rectangle{x:(60 - root.series.length + i)*parent.width/60;width:parent.width/60 - 2px;
+        Rectangle{y:parent.height - self.height;height:max(2px,parent.height*sample.ratio);
+            background:tip.has-hover ? Theme.positive : root.metric!=0 && !sample.can ? Theme.axis : root.metric==3 ? Theme.warning : Theme.accent;border-radius:2px;}
+        tip:=TouchArea{moved=>{root.point=sample.meta;}changed has-hover=>{if !self.has-hover {root.point="";}}}
+    }
+ }
+ Hint{x:18px;y:208px;height:48px;width:parent.width - 296px;wrap:word-wrap;
+    text:(root.metric==0 ? "Laju logis · 10 dtk" : root.metric==1 ? "CPU GameSqueeze · 0–100%" : "I/O GameSqueeze · skala otomatis") + "   " + root.point;}
  if root.running:Action{x:parent.width - 268px;y:214px;width:112px;caption:root.paused ? "Lanjut" : "Jeda";busy:root.stopping;run=>{root.paused=!root.paused;root.control(root.paused ? 1 : 0);}}
  if root.running:Action{x:parent.width - 146px;y:214px;width:128px;caption:root.stopping ? "Menunggu…" : "Batalkan";busy:root.stopping;run=>{root.stopping=true;root.control(2);}}
  }

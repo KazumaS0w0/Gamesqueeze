@@ -11,6 +11,7 @@ mod queue;
 mod recommend;
 mod storage;
 mod store;
+mod telemetry_local;
 use catalog::Game;
 use metrics::iec;
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -498,6 +499,7 @@ fn main() -> Result<(), slint::PlatformError> {
        let _=weak.upgrade_in_event_loop(move|u|{u.set_busy(false);u.set_message(summary.into());if !plans.is_empty(){*slot.lock().unwrap()=Some(plans);u.set_reviewing(true)}else{u.set_finished(true)}});
      });
     });
+    telemetry_local::bind(&ui);
     let stats = Rc::new(RefCell::new(monitor::Live::default()));
     let watch = stats.clone();
     let weak = ui.as_weak();
@@ -749,6 +751,7 @@ fn os_queue_view() {
         let (order, mut jobs) = queue::schedule(vec![0, 1, 2]);
         bind_order(&app, order);
         assert_eq!(jobs.next(), Some(0));
+        telemetry_local::bind(&app);
         app.set_running(true);
         click(90., 474.);
         assert_eq!(app.get_page(), 9);
@@ -767,6 +770,17 @@ fn os_queue_view() {
         live.refresh(&app);
         assert_eq!(app.get_chart().row_count(), 1);
         assert_eq!(app.get_eta(), "0:03");
+        app.invoke_sample_load(false);
+        app.invoke_sample_load(true);
+        assert_eq!(app.get_cpu_value(), "—");
+        app.invoke_sample_load(true);
+        assert_eq!(app.get_cpu_chart().row_count(), 1);
+        assert_eq!(app.get_write_chart().row_count(), 1);
+        assert_eq!(app.get_read_chart().row_count(), 1);
+        for (x, id) in [(380., 1), (470., 2), (564., 3), (286., 0)] {
+            click(x, 245.);
+            assert_eq!(app.get_metric(), id);
+        }
         click(954., 325.);
         assert!(app.get_paused());
         click(954., 325.);
@@ -797,8 +811,22 @@ fn os_queue_view() {
         assert_eq!(app.get_page(), 2);
         click(1020., 43.);
         assert_eq!(app.get_page(), 9);
-        app.hide().unwrap();
-        slint::quit_event_loop().unwrap();
+        let weak = app.as_weak();
+        slint::Timer::single_shot(std::time::Duration::from_millis(1450), move || {
+            let app = weak.unwrap();
+            assert!(app.get_cpu_chart().row_count() > 0);
+            assert!(app.get_cpu_value().ends_with('%'));
+            assert!(app.get_read_value().ends_with("MiB/s"));
+            app.set_in_tray(true);
+            let weak = app.as_weak();
+            slint::Timer::single_shot(std::time::Duration::from_millis(150), move || {
+                let app = weak.unwrap();
+                assert_eq!(app.get_cpu_chart().row_count(), 0);
+                assert_eq!(app.get_read_value(), "—");
+                app.hide().unwrap();
+                slint::quit_event_loop().unwrap();
+            });
+        });
     });
     slint::run_event_loop().unwrap();
     assert_eq!(app.get_page(), 9);

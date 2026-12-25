@@ -244,6 +244,7 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
     ui.on_reveal(move || {
         if let Some(u) = weak.upgrade() {
             let _ = u.show();
+            u.set_in_tray(false);
             u.window().set_minimized(false);
             if first.replace(false) {
                 u.invoke_scan(false);
@@ -266,6 +267,7 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
     ui.window().on_close_requested(move || {
         if let Some(u) = weak.upgrade() {
             if supported && u.get_minimize() {
+                u.set_in_tray(true);
                 return CloseRequestResponse::HideWindow;
             }
             exit(&u)
