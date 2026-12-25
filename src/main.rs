@@ -73,21 +73,33 @@ fn wire_commands(ui: &AppWindow, data: Rc<RefCell<Vec<Game>>>) {
         u.set_commands(Rc::new(VecModel::from(menus.chain(entries).collect::<Vec<_>>())).into());
     });
 }
-fn render(ui: &AppWindow, data: &[Game], q: &str, scope: &str, ds: bool) {
-    let map = totals(data.iter().map(|g| (g.drive.as_str(), g.size)));
+fn render(
+    ui: &AppWindow,
+    data: &[Game],
+    q: &str,
+    scope: &str,
+    ds: bool,
+    selected: &std::collections::HashSet<String>,
+) {
+    let active_data: Vec<&Game> = data.iter().filter(|g| !g.offline).collect();
+    let map = totals(active_data.iter().map(|g| (g.drive.as_str(), g.size)));
     let max = map.values().copied().max().unwrap_or(1).max(1) as f32;
     let scope_items: Vec<_> = data
         .iter()
         .map(|g| metrics::ScopeItem {
-            id: g.path.to_string_lossy().into_owned(),
+            id: if g.id.is_empty() {
+                g.path.to_string_lossy().into_owned()
+            } else {
+                g.id.clone()
+            },
             drive: g.drive.clone(),
             saved: g.saved,
-            offline: false,
+            offline: g.offline,
         })
         .collect();
     let active_scope = (!scope.is_empty()).then_some(scope);
     let summary = metrics::aggregate_scope(&scope_items, active_scope);
-    let ready_estimates: Vec<_> = data
+    let ready_estimates: Vec<_> = active_data
         .iter()
         .filter(|g| g.ready() && (scope.is_empty() || g.drive.eq_ignore_ascii_case(scope)))
         .map(|g| g.estimate)
@@ -95,7 +107,7 @@ fn render(ui: &AppWindow, data: &[Game], q: &str, scope: &str, ds: bool) {
     let pot = metrics::summarize_potential(&ready_estimates);
     let saved = summary.total_saved;
     ui.set_savings(
-        if data.iter().any(|g| g.incomplete) {
+        if active_data.iter().any(|g| g.incomplete) {
             format!("{} *", iec(saved))
         } else {
             iec(saved)
@@ -107,21 +119,21 @@ fn render(ui: &AppWindow, data: &[Game], q: &str, scope: &str, ds: bool) {
     ui.set_available(ready_estimates.len() as i32);
     ui.set_total(metrics::iec_opt(Some(map.values().sum())).into());
     ui.set_count(summary.active_count as i32);
-    ui.set_ds(data.iter().filter(|g| !g.hints.is_empty()).count() as i32);
+    ui.set_ds(active_data.iter().filter(|g| !g.hints.is_empty()).count() as i32);
     ui.set_drives(rows(
         map.into_iter()
             .map(|(name, n)| Row {
                 name: name.into(),
                 meta: format!(
                     "Hemat {}",
-                    iec(data
+                    iec(active_data
                         .iter()
                         .filter(|g| g.drive == name)
                         .map(|g| g.saved)
                         .sum())
                 )
                 .into(),
-                saving: data
+                saving: active_data
                     .iter()
                     .filter(|g| g.drive == name)
                     .map(|g| g.saved)
@@ -133,23 +145,152 @@ fn render(ui: &AppWindow, data: &[Game], q: &str, scope: &str, ds: bool) {
             })
             .collect(),
     ));
-    let largest = data.first().map_or(1, |g| g.size.max(1)) as f32;
+    let largest = active_data.iter().map(|g| g.size).max().unwrap_or(1).max(1) as f32;
     let query = q.to_lowercase();
     let page = ui.get_page();
-    let list:Vec<Row>=data.iter().filter(|g| (page!=7 || g.managed&&g.ready())&&(page!=8||g.restore)&&(scope.is_empty()||g.drive==scope)&&(!ds||!g.hints.is_empty())&&g.title.to_lowercase().contains(&query)).map(|g|{
- let status=if g.hints.is_empty(){"DS belum diketahui"}else{"DS · Indikasi"};
- let meta=format!("{}   /   {}   /   {}{}",g.platform,g.drive,status,if g.incomplete{"   /   Parsial"}else{""});
- let estimate=g.estimate.map(|n|format!("≈ {}",iec(n))).unwrap_or_else(||"—".into());
- let full_meta=format!("{meta}   ·   Hemat {}   ·   Potensi {estimate}",iec(g.saved));
- let evidence=if g.hints.is_empty(){"Tidak ada petunjuk lokal. Dukungan belum diketahui.".into()}else{g.hints.iter().take(3).cloned().collect::<Vec<_>>().join("\n")};
- Row{key:g.path.to_string_lossy().as_ref().into(),saving:g.saved as f32/largest,can:g.ready(),restore:g.restore,name:g.title.as_str().into(),size:iec(g.size).into(),ratio:g.size as f32/largest,detail:format!("{full_meta}\n\n{}\n\nUkuran logis: {} · {} file WOF\nKandidat: {} file / {}\n\nDirectStorage\n{evidence}\n\nKeberadaan DLL tidak membuktikan penggunaan DirectStorage saat bermain atau dekompresi GPU aktif.",g.path.display(),iec(g.size),g.wof,g.candidates,iec(g.eligible)).into(),meta:meta.into(),saved_label:iec(g.saved).into(),estimate_label:estimate.into()}
- }).collect();
+    let plat_filter = ui.get_platform_filter();
+    let sort_mode = ui.get_sort_mode();
+    let mut filtered: Vec<&Game> = data
+        .iter()
+        .filter(|g| {
+            let plat_ok = match plat_filter {
+                1 => g.platform.contains("Steam"),
+                2 => g.platform.contains("Epic"),
+                3 => g.platform.contains("Manual"),
+                _ => true,
+            };
+            plat_ok
+                && (page != 7 || g.managed && g.ready())
+                && (page != 8 || g.restore || g.wof > 0)
+                && (scope.is_empty() || g.drive == scope)
+                && (!ds || !g.hints.is_empty())
+                && g.title.to_lowercase().contains(&query)
+        })
+        .collect();
+    match sort_mode {
+        1 => filtered.sort_by(|a, b| {
+            b.saved
+                .cmp(&a.saved)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        }),
+        2 => filtered.sort_by(|a, b| match (b.estimate, a.estimate) {
+            (Some(be), Some(ae)) => be
+                .cmp(&ae)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (None, None) => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+        }),
+        3 => filtered.sort_by(|a, b| {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        }),
+        _ => filtered.sort_by(|a, b| {
+            b.size
+                .cmp(&a.size)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        }),
+    }
+    let list: Vec<Row> = filtered
+        .iter()
+        .map(|g| {
+            let key_str = g.path.to_string_lossy().into_owned();
+            let status = if g.offline {
+                "Offline"
+            } else if let Some(reason) = &g.block_reason {
+                reason.as_str()
+            } else if g.hints.is_empty() {
+                "DS belum diketahui"
+            } else {
+                "DS · Indikasi"
+            };
+            let meta = format!(
+                "{}   /   {}   /   {}{}",
+                g.platform,
+                g.drive,
+                status,
+                if g.incomplete { "   /   Parsial" } else { "" }
+            );
+            let estimate = g
+                .estimate
+                .map(|n| format!("≈ {}", iec(n)))
+                .unwrap_or_else(|| "—".into());
+            let full_meta = format!(
+                "{meta}   ·   Hemat {}   ·   Potensi {estimate}",
+                iec(g.saved)
+            );
+            let evidence = if g.hints.is_empty() {
+                "Tidak ada petunjuk lokal. Dukungan belum diketahui.".into()
+            } else {
+                g.hints
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Row {
+                key: key_str.as_str().into(),
+                saving: g.saved as f32 / largest,
+                can: g.ready(),
+                restore: g.restore,
+                selected: selected.contains(&key_str),
+                name: g.title.as_str().into(),
+                size: if g.offline { "—".into() } else { iec(g.size).into() },
+                ratio: g.size as f32 / largest,
+                detail: format!(
+                    "{full_meta}\n\n{}\n\nUkuran logis: {} · Alokasi: {} · {} file WOF\nKandidat: {} file / {}\n\nDirectStorage\n{evidence}\n\nKeberadaan DLL tidak membuktikan penggunaan DirectStorage saat bermain atau dekompresi GPU aktif.",
+                    g.path.display(),
+                    iec(g.size),
+                    iec(g.allocated),
+                    g.wof,
+                    g.candidates,
+                    iec(g.eligible)
+                )
+                .into(),
+                meta: meta.into(),
+                saved_label: if g.offline { "—".into() } else { iec(g.saved).into() },
+                estimate_label: estimate.into(),
+            }
+        })
+        .collect();
+    let sel_games: Vec<&Game> = filtered
+        .iter()
+        .copied()
+        .filter(|g| g.ready() && selected.contains(g.path.to_string_lossy().as_ref()))
+        .collect();
+    ui.set_selected_count(sel_games.len() as i32);
+    if sel_games.is_empty() {
+        ui.set_selected_summary("".into());
+    } else {
+        let sel_pot: u128 = sel_games.iter().filter_map(|g| g.estimate).sum();
+        let has_est = sel_games.iter().any(|g| g.estimate.is_some());
+        ui.set_selected_summary(
+            format!(
+                "{} game dipilih  ·  Potensi {}",
+                sel_games.len(),
+                if has_est {
+                    format!("≈ {}", iec(sel_pot))
+                } else {
+                    "Belum dianalisis".into()
+                }
+            )
+            .into(),
+        );
+    }
     if page == 1 {
-        let games = data
+        let games = active_data
             .iter()
-            .filter(|g| g.size > 0 && !g.incomplete)
+            .copied()
+            .filter(|g| g.allocated > 0 && !g.incomplete)
             .collect::<Vec<_>>();
-        let mut weights = games.iter().take(20).map(|g| g.size).collect::<Vec<_>>();
+        let mut weights = games
+            .iter()
+            .take(20)
+            .map(|g| g.allocated)
+            .collect::<Vec<_>>();
         let mut tiles = games
             .iter()
             .take(20)
@@ -160,7 +301,7 @@ fn render(ui: &AppWindow, data: &[Game], q: &str, scope: &str, ds: bool) {
             })
             .collect::<Vec<_>>();
         if games.len() > 20 {
-            let rest = games.iter().skip(20).map(|g| g.size).sum();
+            let rest = games.iter().skip(20).map(|g| g.allocated).sum();
             weights.push(rest);
             tiles.push(Row {
                 name: "Lainnya".into(),
@@ -197,18 +338,63 @@ fn main() -> Result<(), slint::PlatformError> {
     };
     let ui = AppWindow::new()?;
     let data = Rc::new(RefCell::new(Vec::<Game>::new()));
+    let selected = Rc::new(RefCell::new(std::collections::HashSet::<String>::new()));
     let weak = ui.as_weak();
     wire_commands(&ui, data.clone());
     let cache = data.clone();
+    let sel_filter = selected.clone();
     ui.on_filter(move |q, scope, ds| {
         if let Some(u) = weak.upgrade() {
-            render(&u, &cache.borrow(), &q, &scope, ds)
+            render(&u, &cache.borrow(), &q, &scope, ds, &sel_filter.borrow())
+        }
+    });
+    let weak = ui.as_weak();
+    let sel_toggle = selected.clone();
+    ui.on_toggle_select(move |key| {
+        let k = key.to_string();
+        {
+            let mut s = sel_toggle.borrow_mut();
+            if !s.remove(&k) {
+                s.insert(k);
+            }
+        }
+        if let Some(u) = weak.upgrade() {
+            u.invoke_refresh();
+        }
+    });
+    let weak = ui.as_weak();
+    let sel_all = selected.clone();
+    ui.on_select_all_visible(move || {
+        use slint::Model;
+        if let Some(u) = weak.upgrade() {
+            let mut s = sel_all.borrow_mut();
+            s.clear();
+            let model = u.get_games();
+            for i in 0..model.row_count() {
+                if let Some(row) = model.row_data(i)
+                    && row.can
+                {
+                    s.insert(row.key.to_string());
+                }
+            }
+            drop(s);
+            u.invoke_refresh();
+        }
+    });
+    let weak = ui.as_weak();
+    let sel_clear = selected.clone();
+    ui.on_clear_selection(move || {
+        sel_clear.borrow_mut().clear();
+        if let Some(u) = weak.upgrade() {
+            u.invoke_refresh();
         }
     });
 
     let weak = ui.as_weak();
-    let (tx, rx) = std::sync::mpsc::channel::<(Vec<Game>, String)>();
+    let scan_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<Game>, String, String)>();
     let analysis_tx = tx.clone();
+    let scan_gen_for_scan = scan_gen.clone();
     let scan = Rc::new(move |added: Option<PathBuf>| {
         let Some(u) = weak.upgrade() else { return };
         if u.get_busy() {
@@ -221,6 +407,7 @@ fn main() -> Result<(), slint::PlatformError> {
             return;
         }
 
+        let gen_id = scan_gen_for_scan.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         u.set_busy(true);
         u.set_notice("".into());
         let tx = tx.clone();
@@ -233,7 +420,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     .map(|manual| {
                         entries
                             .iter()
-                            .map(|(p, _, _)| p)
+                            .map(|g| &g.path)
                             .chain(manual.iter())
                             .filter_map(|p| p.canonicalize().ok())
                             .collect::<Vec<_>>()
@@ -258,11 +445,13 @@ fn main() -> Result<(), slint::PlatformError> {
             });
             for path in paths {
                 if let Some(name) = path.file_name() {
-                    entries.push((
-                        path.clone(),
-                        name.to_string_lossy().into_owned(),
-                        "Manual".into(),
-                    ));
+                    entries.push(discovery::DiscoveredGame {
+                        path: path.clone(),
+                        title: name.to_string_lossy().into_owned(),
+                        platform: "Manual".into(),
+                        app_id: String::new(),
+                        build: None,
+                    });
                 }
             }
             if let Ok(days) = store::connect().and_then(|db| store::trend(&db)) {
@@ -316,18 +505,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 });
             }
             let db = store::connect().ok();
-            let mut seen = std::collections::HashSet::new();
             let mut games = vec![];
-            for (path, title, platform) in entries {
-                if path.file_name().is_none() || !path.is_absolute() {
+            for entry in entries {
+                if entry.path.file_name().is_none() || !entry.path.is_absolute() {
                     continue;
                 }
-                let Ok(path) = path.canonicalize() else {
+                let Ok(path) = entry.path.canonicalize() else {
                     continue;
                 };
-                if !seen.insert(path.clone()) {
-                    continue;
-                }
                 let mut g = catalog::inspect(&path);
                 if let Some(db) = &db
                     && let Ok((managed, restore)) = engine::managed(db, &path)
@@ -335,9 +520,26 @@ fn main() -> Result<(), slint::PlatformError> {
                     g.managed = managed;
                     g.restore = restore;
                 }
-                g.title = title;
-                g.platform = platform;
-                games.push(g);
+                g.title = entry.title;
+                g.platform = entry.platform;
+                g.app_id = (!entry.app_id.is_empty()).then_some(entry.app_id);
+                g.build = entry.build;
+                catalog::merge_alias(&mut games, g);
+            }
+            if let Some(db) = &db {
+                let mut active_ids = std::collections::HashSet::new();
+                for g in &games {
+                    active_ids.insert(g.id.clone());
+                    let _ = store::save_game(db, g, gen_id as i64);
+                }
+                let offline = store::cached_offline_games(db, &active_ids);
+                if !offline.is_empty() && notice.is_empty() {
+                    notice = format!(
+                        "{} instalasi berada di drive offline dan dikeluarkan dari total aktif.",
+                        offline.len()
+                    );
+                }
+                games.extend(offline);
             }
             let mut volumes = std::collections::BTreeMap::new();
             for g in &games {
@@ -387,7 +589,16 @@ fn main() -> Result<(), slint::PlatformError> {
                 notice =
                     "* Sebagian file tidak terukur. Total hanya mencakup data yang terbaca.".into();
             }
-            if tx.send((games, notice)).is_ok() {
+            let stamp = db
+                .as_ref()
+                .and_then(|c| {
+                    c.query_row("SELECT strftime('%H.%M','now','localtime')", [], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .ok()
+                })
+                .unwrap_or_default();
+            if tx.send((gen_id, games, notice, stamp)).is_ok() {
                 let _ = weak.upgrade_in_event_loop(|u| u.invoke_ready());
             }
         });
@@ -477,7 +688,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let note = format!(
                 "{method} · ≈ Estimasi sampel (maks 8 aset berbobot per ekstensi & ukuran). Bukan jaminan."
             );
-            if tx.send((games, note)).is_ok() {
+            if tx.send((0, games, note, String::new())).is_ok() {
                 let _ = weak.upgrade_in_event_loop(|u| {
                     u.set_analyzing(false);
                     u.invoke_ready();
@@ -485,9 +696,16 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     });
+    let scan_gen_ready = scan_gen.clone();
     ui.on_ready(move || {
-        if let (Some(u), Ok((games, notice))) = (weak.upgrade(), rx.try_recv()) {
+        if let (Some(u), Ok((gen_id, games, notice, stamp))) = (weak.upgrade(), rx.try_recv()) {
+            if gen_id != 0 && gen_id < scan_gen_ready.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             data.replace(games);
+            if !stamp.is_empty() {
+                u.set_scanned_at(stamp.into());
+            }
             u.set_notice(notice.into());
             u.invoke_refresh();
             u.set_busy(false);
@@ -555,6 +773,70 @@ fn main() -> Result<(), slint::PlatformError> {
     let pending = Arc::new(Mutex::new(None));
     let slot = pending.clone();
     let weak = ui.as_weak();
+    let slot_sel = pending.clone();
+    let weak_sel = ui.as_weak();
+    let lib_sel = library.clone();
+    let sel_for_review = selected.clone();
+    ui.on_review_selected(move |index| {
+        let Some(u) = weak_sel.upgrade() else { return };
+        if u.get_busy() {
+            return;
+        }
+        let Some(&method) = compact::MODES.get(index as usize) else {
+            return;
+        };
+        let picked = sel_for_review.borrow().clone();
+        let targets: Vec<_> = lib_sel
+            .borrow()
+            .iter()
+            .filter(|g| g.ready() && picked.contains(g.path.to_string_lossy().as_ref()))
+            .map(|g| (g.title.clone(), g.path.clone()))
+            .collect();
+        let slot = slot_sel.clone();
+        let weak = u.as_weak();
+        u.set_busy(true);
+        u.set_message("Memeriksa aset dan ruang kosong…".into());
+        std::thread::spawn(move || {
+            let mut plans = vec![];
+            let mut lines = vec![];
+            match store::connect() {
+                Ok(db) => {
+                    for (name, path) in targets {
+                        match engine::prepare(&db, &path, Some(method)) {
+                            Ok(plan) => {
+                                lines.push(format!(
+                                    "{name} · {} file · {}\n{}",
+                                    plan.count(),
+                                    iec(plan.total()),
+                                    path.display()
+                                ));
+                                plans.push(plan);
+                            }
+                            Err(e) => lines.push(format!("Lewati {name}: {e}")),
+                        }
+                    }
+                }
+                Err(err) => lines.push(err.to_string()),
+            }
+            let summary = format!(
+                "{method} · {} game · {} file · {}\n\nTutup game dan launcher sebelum mulai. Pembatalan tidak membatalkan file yang selesai.\n\n{}",
+                plans.len(),
+                plans.iter().map(engine::Plan::count).sum::<usize>(),
+                iec(plans.iter().map(engine::Plan::total).sum()),
+                lines.join("\n\n")
+            );
+            let _ = weak.upgrade_in_event_loop(move |u| {
+                u.set_busy(false);
+                u.set_message(summary.into());
+                if !plans.is_empty() {
+                    *slot.lock().unwrap() = Some(plans);
+                    u.set_reviewing(true);
+                } else {
+                    u.set_finished(true);
+                }
+            });
+        });
+    });
     ui.on_review(move|key,index|{
      let Some(u)=weak.upgrade() else{return};if u.get_busy(){return}
      let method=if index==-1{None}else{let Some(m)=compact::MODES.get(index as usize)else{return};Some(*m)};
@@ -867,7 +1149,8 @@ fn os_queue_view() {
             size: 1048576,
             ..Default::default()
         };
-        render(&app, &[sample], "", "", false);
+        let empty_sel = std::collections::HashSet::new();
+        render(&app, &[sample], "", "", false, &empty_sel);
         let row = app.get_games().row_data(0).unwrap();
         assert_eq!(row.saved_label, "0 B");
         assert_eq!(row.estimate_label, "—");
@@ -906,6 +1189,7 @@ fn os_queue_view() {
                 "",
                 "",
                 false,
+                &std::collections::HashSet::new(),
             );
             assert_eq!(app.get_savings(), "1,0 MiB");
             assert_eq!(app.get_games().row_data(0).unwrap().saved_label, "1,0 MiB");

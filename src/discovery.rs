@@ -57,9 +57,17 @@ fn steam_roots(primary: &Path) -> Vec<PathBuf> {
     roots
 }
 
-type Game = (PathBuf, String, String);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredGame {
+    pub path: PathBuf,
+    pub title: String,
+    pub platform: String,
+    pub app_id: String,
+    pub build: Option<String>,
+}
+
 /// Read launcher metadata only. Returned paths are not authorization to modify files.
-pub fn discover() -> Vec<(PathBuf, String, String)> {
+pub fn discover() -> Vec<DiscoveredGame> {
     let steam = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey(r"Software\Valve\Steam")
         .and_then(|key| key.get_value::<String, _>("SteamPath"))
@@ -83,23 +91,29 @@ fn manifests(dir: &Path, prefix: &str, extension: &str) -> impl Iterator<Item = 
         })
 }
 
-fn steam_game(apps: &Path, text: &str) -> Option<Game> {
+fn steam_game(apps: &Path, text: &str) -> Option<DiscoveredGame> {
     let vdf = keyvalues_parser::parse(text.trim_start_matches('\u{feff}')).ok()?;
     let state = vdf
         .value
         .get_obj()
         .filter(|_| vdf.key.eq_ignore_ascii_case("AppState"))?;
-    let _app_id = field(state, "appid")?.parse::<u32>().ok()?;
-    let _build = field(state, "buildid")?.parse::<u64>().ok()?;
+    let app_id = field(state, "appid")?.parse::<u32>().ok()?.to_string();
+    let build = field(state, "buildid")?.parse::<u64>().ok()?.to_string();
     let title = field(state, "name")?;
     let dir = field(state, "installdir")?;
     if dir.contains(['/', '\\', ':', '?', '*']) || dir.ends_with(['.', ' ']) {
         return None;
     }
-    Some((apps.join("common").join(dir), title.into(), "Steam".into()))
+    Some(DiscoveredGame {
+        path: apps.join("common").join(dir),
+        title: title.into(),
+        platform: "Steam".into(),
+        app_id,
+        build: Some(build),
+    })
 }
 
-fn epic_game(file: &Path) -> Option<Game> {
+fn epic_game(file: &Path) -> Option<DiscoveredGame> {
     let text = fs::read_to_string(file).ok()?;
     let item: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     if let Some(flag) = item.get("bIsIncompleteInstall")
@@ -107,15 +121,20 @@ fn epic_game(file: &Path) -> Option<Game> {
     {
         return None;
     }
-    let _app_id = item["AppName"].as_str()?;
-    let _build = item["AppVersionString"].as_str()?;
+    let app_id = item["AppName"].as_str()?.to_owned();
+    let build = item["AppVersionString"].as_str()?.to_owned();
     let title = item["DisplayName"].as_str()?.trim();
     let folder = PathBuf::from(item["InstallLocation"].as_str()?);
-    (!title.is_empty() && local_path(&folder) && folder.is_dir())
-        .then(|| (folder, title.into(), "Epic".into()))
+    (!title.is_empty() && local_path(&folder) && folder.is_dir()).then(|| DiscoveredGame {
+        path: folder,
+        title: title.into(),
+        platform: "Epic".into(),
+        app_id,
+        build: Some(build),
+    })
 }
 
-fn scan(steam: Option<&Path>, program_data: Option<&Path>) -> Vec<Game> {
+fn scan(steam: Option<&Path>, program_data: Option<&Path>) -> Vec<DiscoveredGame> {
     let mut games = Vec::new();
     if let Some(primary) = steam.filter(|p| local_path(p)) {
         for root in steam_roots(primary) {
@@ -125,7 +144,7 @@ fn scan(steam: Option<&Path>, program_data: Option<&Path>) -> Vec<Game> {
                     .ok()
                     .and_then(|text| steam_game(&apps, &text))
                 {
-                    Some(game) if game.0.is_dir() => games.push(game),
+                    Some(game) if game.path.is_dir() => games.push(game),
                     Some(_) => (),
                     None => eprintln!("Manifes Steam tidak valid: {}", file.display()),
                 }
@@ -166,7 +185,13 @@ mod tests {
         }
         assert_eq!(
             scan(None, Some(data)),
-            [(game, "Étoile".into(), "Epic".into())]
+            [DiscoveredGame {
+                path: game,
+                title: "Étoile".into(),
+                platform: "Epic".into(),
+                app_id: "Stars".into(),
+                build: Some("v1".into()),
+            }]
         );
     }
 
@@ -199,7 +224,13 @@ mod tests {
         }
         assert_eq!(
             scan(Some(root), None),
-            [(game, "Bintang ★".into(), "Steam".into())]
+            [DiscoveredGame {
+                path: game,
+                title: "Bintang ★".into(),
+                platform: "Steam".into(),
+                app_id: "2".into(),
+                build: Some("99".into()),
+            }]
         );
     }
 

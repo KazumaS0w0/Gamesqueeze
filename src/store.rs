@@ -23,6 +23,131 @@ fn newer_schema() {
     assert!(folders(&file, None).is_err());
 }
 
+#[test]
+fn b01_store() {
+    let mut db = Connection::open_in_memory().unwrap();
+    for _ in 0..2 {
+        let tx = db.transaction().unwrap();
+        let ver: i64 = tx
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        if ver == 0 {
+            tx.execute_batch(include_str!("schema.sql")).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let ver: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 1);
+    for tbl in ["games", "files", "jobs", "events", "settings", "samples"] {
+        let ok: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+                [tbl],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(ok, "missing table {tbl}");
+    }
+}
+
+pub fn save_game(db: &Connection, g: &crate::catalog::Game, generation: i64) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let root: Vec<u8> = g
+        .path
+        .as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let aliases = serde_json::to_string(&g.aliases)?;
+    db.execute(
+        "INSERT INTO games(id,root,title,aliases,build,generation,scanned,status) VALUES(?,?,?,?,?,?,unixepoch(),?)
+         ON CONFLICT(id) DO UPDATE SET root=excluded.root, title=excluded.title, aliases=excluded.aliases,
+         build=coalesce(excluded.build,games.build), generation=excluded.generation, scanned=excluded.scanned, status=excluded.status",
+        rusqlite::params![
+            g.id,
+            root,
+            g.title,
+            aliases,
+            g.build,
+            generation,
+            if g.offline { "offline" } else { "local" }
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn cached_offline_games(
+    db: &Connection,
+    active_ids: &std::collections::HashSet<String>,
+) -> Vec<crate::catalog::Game> {
+    use std::os::windows::ffi::OsStringExt;
+    let Ok(mut stmt) =
+        db.prepare("SELECT id, root, title, aliases, build, baseline_build FROM games")
+    else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        let (id, root_bytes, title, aliases_json, build, _baseline_build) = row;
+        if active_ids.contains(&id) || root_bytes.len() % 2 != 0 {
+            continue;
+        }
+        let words: Vec<u16> = root_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|x| u16::from_le_bytes([x[0], x[1]]))
+            .collect();
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&words));
+        if path.exists() {
+            continue;
+        }
+        let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
+        let platform = if aliases.is_empty() {
+            "Cache".to_owned()
+        } else {
+            aliases.join(" + ")
+        };
+        let drive = path
+            .components()
+            .next()
+            .map(|v| {
+                v.as_os_str()
+                    .to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .to_owned()
+            })
+            .unwrap_or_default();
+        out.push(crate::catalog::Game {
+            id,
+            title,
+            platform,
+            aliases,
+            build,
+            drive,
+            offline: true,
+            block_reason: Some("Drive offline atau folder tidak terjangkau".into()),
+            path,
+            ..Default::default()
+        });
+    }
+    out
+}
+
 pub fn load(add: Option<&Path>) -> Result<Vec<PathBuf>> {
     folders(&location()?, add)
 }

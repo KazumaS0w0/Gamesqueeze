@@ -42,13 +42,20 @@ pub fn manual(p: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
 }
 #[derive(Default, Debug, Clone)]
 pub struct Game {
+    pub id: String,
     pub title: String,
     pub platform: String,
+    pub aliases: Vec<String>,
+    pub app_id: Option<String>,
+    pub build: Option<String>,
     pub drive: String,
     pub size: u128,
+    pub allocated: u128,
     pub saved: u128,
     pub managed: bool,
     pub restore: bool,
+    pub offline: bool,
+    pub block_reason: Option<String>,
     pub samples: Vec<(u64, PathBuf)>,
     pub candidate_list: Vec<crate::estimate::Candidate>,
     pub estimate: Option<u128>,
@@ -59,6 +66,67 @@ pub struct Game {
     pub hints: Vec<String>,
     pub incomplete: bool,
     pub path: PathBuf,
+}
+
+pub fn dir_identity(path: &Path) -> Option<String> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+    };
+    let dir = fs::File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(dir.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    Some(format!(
+        "{}:{}:{}",
+        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+    ))
+}
+
+fn file_id(path: &Path) -> Option<(String, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let f = fs::File::open(path).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    Some((
+        format!(
+            "{}:{}:{}",
+            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+        ),
+        info.nNumberOfLinks,
+    ))
+}
+
+pub fn merge_alias(games: &mut Vec<Game>, mut incoming: Game) {
+    if !incoming.id.is_empty()
+        && let Some(existing) = games.iter_mut().find(|g| g.id == incoming.id)
+    {
+        if !existing.aliases.contains(&incoming.platform) {
+            existing.aliases.push(incoming.platform.clone());
+            existing.platform = existing.aliases.join(" + ");
+        }
+        if existing.build.is_none() {
+            existing.build = incoming.build;
+        }
+        if existing.app_id.is_none() {
+            existing.app_id = incoming.app_id;
+        }
+        return;
+    }
+    if incoming.aliases.is_empty() && !incoming.platform.is_empty() {
+        incoming.aliases.push(incoming.platform.clone());
+    }
+    games.push(incoming);
 }
 #[test]
 fn h01_evidence() {
@@ -77,6 +145,7 @@ fn h01_evidence() {
 
 pub fn inspect(path: &Path) -> Game {
     let mut g = Game {
+        id: dir_identity(path).unwrap_or_else(|| path.to_string_lossy().into_owned()),
         path: path.to_owned(),
         drive: path
             .components()
@@ -90,6 +159,10 @@ pub fn inspect(path: &Path) -> Game {
             .unwrap_or_default(),
         ..Default::default()
     };
+    if let Err(err) = crate::engine::check_root(path) {
+        g.block_reason = Some(err.to_string());
+    }
+    let mut seen_fids = std::collections::HashSet::new();
     let mut stack = vec![path.to_owned()];
     while let Some(p) = stack.pop() {
         let Ok(m) = fs::symlink_metadata(&p) else {
@@ -118,6 +191,12 @@ pub fn inspect(path: &Path) -> Game {
                 Err(_) => g.incomplete = true,
             }
         } else if m.is_file() {
+            if let Some((fid, links)) = file_id(&p)
+                && links > 1
+                && !seen_fids.insert(fid)
+            {
+                continue;
+            }
             g.size += m.len() as u128;
             if crate::engine::ordinary(m.file_attributes())
                 && p.strip_prefix(path)
@@ -125,6 +204,7 @@ pub fn inspect(path: &Path) -> Game {
             {
                 match crate::compact::probe(&p) {
                     Ok(None) => {
+                        g.allocated += u128::from(m.len());
                         g.eligible += m.len() as u128;
                         let rel = p.strip_prefix(path).unwrap_or(&p).display().to_string();
                         g.candidate_list.push(crate::estimate::Candidate {
@@ -144,6 +224,8 @@ pub fn inspect(path: &Path) -> Game {
                     Ok(Some(_)) => g.record_wof(&p, m.len()),
                     Err(_) => g.incomplete = true,
                 }
+            } else {
+                g.allocated += u128::from(m.len());
             }
             if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
                 ["dstorage.dll", "dstoragecore.dll"]
@@ -160,12 +242,45 @@ pub fn inspect(path: &Path) -> Game {
 impl Game {
     fn record_wof(&mut self, p: &Path, logical: u64) {
         self.wof += 1;
-        if let Some(s) = crate::metrics::saved(logical, crate::compact::allocation(p), true) {
+        let alloc = crate::compact::allocation(p);
+        if let Some(a) = alloc {
+            self.allocated += u128::from(a);
+        }
+        if let Some(s) = crate::metrics::saved(logical, alloc, true) {
             self.saved += u128::from(s);
         } else {
             self.incomplete = true;
         }
     }
+}
+
+#[test]
+fn b08_identity() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("SharedGame");
+    fs::create_dir(&dir).unwrap();
+    let mut a = inspect(&dir);
+    a.title = "Shared".into();
+    a.platform = "Steam".into();
+    let mut b = inspect(&dir);
+    b.title = "Shared".into();
+    b.platform = "Manual".into();
+    let mut list = Vec::new();
+    merge_alias(&mut list, a);
+    merge_alias(&mut list, b);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].platform, "Steam + Manual");
+}
+
+#[test]
+fn b09_walk() {
+    let t = tempfile::tempdir().unwrap();
+    let a = t.path().join("a.pak");
+    let b = t.path().join("b.pak");
+    fs::write(&a, vec![1u8; 70000]).unwrap();
+    fs::hard_link(&a, &b).unwrap();
+    let g = inspect(t.path());
+    assert_eq!(g.size, 70000);
 }
 
 #[test]
@@ -184,7 +299,9 @@ fn os_estimate() {
 }
 impl Game {
     pub fn ready(&self) -> bool {
-        self.candidates > 0
+        !self.offline
+            && self.block_reason.is_none()
+            && self.candidates > 0
             && !self.incomplete
             && self.hints.is_empty()
             && self.path.to_str().is_some()
