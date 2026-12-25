@@ -36,6 +36,7 @@ export component AppWindow inherits Window {
  changed running=>{root.point="";root.status();}changed paused=>{root.status();}changed stopping=>{root.status();}changed progress=>{root.status();}
  in-out property<bool> reviewing; in-out property<bool> running; in-out property<bool> finished; in-out property<string> message; in property<float> progress;
  in-out property<bool> paused;in-out property<bool> stopping;property<int> method:2; property<Row> chosen;
+ callback reorder(int,int);
  callback review(string,int); callback start(); callback control(int);
  out property<bool> drawer-open:root.detail!="";
  property<string> detail; property<string> heading; property<length> rail: root.width < 1000px ? 160px : 208px;
@@ -185,7 +186,13 @@ export component AppWindow inherits Window {
  if root.running:Action{x:parent.width - 146px;y:214px;width:128px;caption:root.stopping ? "Menunggu…" : "Batalkan";busy:root.stopping;run=>{root.stopping=true;root.control(2);}}
  }
  if root.queue.length>0:ListView{y:282px;height:parent.height - 282px;
- for item[i] in root.queue:Rectangle{height:52px;Label{x:12px;width:parent.width - 330px;text:item.name;}Hint{x:parent.width - 310px;width:160px;text:item.meta;}Label{x:parent.width - 144px;width:134px;text:i<root.current || root.success ? "Selesai" : !root.running ? (i==root.current ? "Terhenti" : "Tidak diproses") : i>root.current ? "Menunggu" : root.paused ? "Dijeda" : root.gaming-wait ? "Jeda Gaming" : "Memproses";}}}
+ for item[i] in root.queue:Rectangle{height:52px;
+    Label{x:12px;width:parent.width - 412px;text:item.name;}
+    Hint{x:parent.width - 390px;width:160px;text:item.meta;}
+    Label{x:parent.width - 226px;width:126px;text:i<root.current || root.success ? "Selesai" : !root.running ? (i==root.current ? "Terhenti" : "Tidak diproses") : i>root.current ? "Menunggu" : root.paused ? "Dijeda" : root.gaming-wait ? "Jeda Gaming" : "Memproses";}
+    if root.running && i>root.current:Action{x:parent.width - 94px;width:40px;caption:"↑";accessible-label:"Naikkan " + item.name;busy:root.stopping || i<=root.current + 1;run=>{root.reorder(i,-1);}}
+    if root.running && i>root.current:Action{x:parent.width - 48px;width:40px;caption:"↓";accessible-label:"Turunkan " + item.name;busy:root.stopping || i>=root.queue.length - 1;run=>{root.reorder(i,1);}}
+ }}
  }
  if root.page==3:Panel{y:92px;height:area.height - 114px;
  Label{x:22px;y:18px;height:30px;font-size:19px;font-weight:600;text:"Bandingkan empat metode";}

@@ -711,7 +711,7 @@ fn os_batch() {
 }
 pub fn batch(
     db: &mut Connection,
-    plans: Vec<Plan>,
+    plans: impl IntoIterator<Item = Plan>,
     ctrl: &AtomicU8,
     mut gate: impl FnMut() -> Result<()>,
     notify: impl Fn(usize, u128, usize),

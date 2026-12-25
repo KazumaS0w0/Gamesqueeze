@@ -7,6 +7,7 @@ mod engine;
 mod metrics;
 mod monitor;
 mod performance;
+mod queue;
 mod recommend;
 mod storage;
 mod store;
@@ -18,6 +19,29 @@ slint::include_modules!();
 
 fn rows(v: Vec<Row>) -> ModelRc<Row> {
     Rc::new(VecModel::from(v)).into()
+}
+fn bind_order(ui: &AppWindow, order: queue::Order) {
+    use slint::Model;
+    let weak = ui.as_weak();
+    ui.on_reorder(move |index, delta| {
+        let Some(u) = weak.upgrade() else { return };
+        if !u.get_running() || u.get_stopping() || index <= u.get_current() {
+            return;
+        }
+        let model = u.get_queue();
+        let Some(from) = usize::try_from(index).ok() else {
+            return;
+        };
+        let Some(to) = from.checked_add_signed(delta as isize) else {
+            return;
+        };
+        if let (Some(a), Some(b)) = (model.row_data(from), model.row_data(to))
+            && order.shift(from, delta)
+        {
+            model.set_row_data(from, b);
+            model.set_row_data(to, a);
+        }
+    });
 }
 fn wire_commands(ui: &AppWindow, data: Rc<RefCell<Vec<Game>>>) {
     use slint::Model;
@@ -508,6 +532,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 })
                 .collect(),
         ));
+        let (order, plan) = queue::schedule(plan);
+        bind_order(&u, order);
         u.set_current(0);
         u.set_rate("—".into());
         u.set_eta("—".into());
@@ -715,13 +741,27 @@ fn os_queue_view() {
             );
         }
         app.set_theme(0);
-        app.set_queue(rows(vec![Row {
-            name: "Test".into(),
+        let items = ["Test", "Beta", "Gamma"].map(|name| Row {
+            name: name.into(),
             ..Default::default()
-        }]));
+        });
+        app.set_queue(rows(items.to_vec()));
+        let (order, mut jobs) = queue::schedule(vec![0, 1, 2]);
+        bind_order(&app, order);
+        assert_eq!(jobs.next(), Some(0));
         app.set_running(true);
         click(90., 474.);
         assert_eq!(app.get_page(), 9);
+        click(1125., 450.);
+        assert_eq!(app.get_queue().row_data(1).unwrap().name, "Gamma");
+        click(1080., 450.);
+        assert_eq!(app.get_queue().row_data(0).unwrap().name, "Test");
+        click(1080., 502.);
+        assert_eq!(app.get_queue().row_data(1).unwrap().name, "Beta");
+        assert_eq!(jobs.next(), Some(1));
+        click(1125., 450.);
+        assert_eq!(app.get_queue().row_data(1).unwrap().name, "Beta");
+        assert_eq!(jobs.next(), Some(2));
         let mut live = monitor::Live::new(4194304);
         live.done = 1048576;
         live.refresh(&app);
