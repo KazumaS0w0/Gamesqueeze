@@ -189,16 +189,66 @@ fn os_saved() {
     assert_eq!(crate::catalog::inspect(t.path()).saved, 0);
 }
 
+/// Inspect NTFS alternate stream `:WofCompressedData:$DATA` size if present.
+pub fn wof_backing_allocation(path: &Path) -> Option<u64> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    let mut data = WIN32_FIND_STREAM_DATA::default();
+    let h = unsafe {
+        FindFirstStreamW(
+            wide(path).as_ptr(),
+            FindStreamInfoStandard,
+            (&raw mut data).cast(),
+            0,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut found = None;
+    loop {
+        let end = data
+            .cStreamName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.cStreamName.len());
+        let name = String::from_utf16_lossy(&data.cStreamName[..end]);
+        if name.eq_ignore_ascii_case(":WofCompressedData:$DATA") && data.StreamSize > 0 {
+            found = Some(data.StreamSize as u64);
+            break;
+        }
+        if unsafe { FindNextStreamW(h, (&raw mut data).cast()) } == 0 {
+            break;
+        }
+    }
+    unsafe { FindClose(h) };
+    found
+}
+
 pub fn allocation(path: &Path) -> Option<u64> {
     use windows_sys::Win32::Foundation::{GetLastError, NO_ERROR, SetLastError};
     let mut high = 0;
     unsafe { SetLastError(NO_ERROR) };
     let low = unsafe { GetCompressedFileSizeW(wide(path).as_ptr(), &mut high) };
     if low == u32::MAX && unsafe { GetLastError() } != NO_ERROR {
-        return None;
+        return wof_backing_allocation(path);
     }
     let n = (u64::from(high) << 32) | u64::from(low);
-    (n > 0).then_some(n)
+    if n > 0 {
+        Some(n)
+    } else {
+        wof_backing_allocation(path)
+    }
+}
+
+#[test]
+fn c06_alloc() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("plain.bin");
+    std::fs::write(&p, vec![9u8; 65536]).unwrap();
+    let a = allocation(&p).unwrap();
+    assert!(a >= 65536);
+    assert_eq!(wof_backing_allocation(&p), None);
+    assert_eq!(allocation(&t.path().join("missing.bin")), None);
 }
 
 pub fn cleanup_stale_scratch() {

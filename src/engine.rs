@@ -240,34 +240,93 @@ pub fn prepare_undo_job(db: &Connection, job_id: i64) -> Result<Plan> {
 }
 
 pub fn eligible(rel: &Path, len: u64) -> bool {
-    len >= 65536
-        && rel.components().all(|part| {
-            matches!(part, std::path::Component::Normal(_))
-                && part.as_os_str().to_str().is_some_and(|s| {
-                    let n = s.to_lowercase();
-                    ![
-                        "save",
-                        "mod",
-                        "cache",
-                        "log",
-                        "anticheat",
-                        "anti-cheat",
-                        "battleye",
-                        "config",
-                        "profile",
-                        ":",
-                    ]
-                    .iter()
-                    .any(|key| n.contains(key))
-                })
-        })
-        && rel.extension().and_then(|x| x.to_str()).is_some_and(|ext| {
-            [
-                "pak", "ucas", "utoc", "vpk", "bundle", "assets", "bsa", "ba2",
-            ]
-            .iter()
-            .any(|v| ext.eq_ignore_ascii_case(v))
-        })
+    const EXCLUDED_NAMES: [&str; 13] = [
+        "save",
+        "mod",
+        "cache",
+        "log",
+        "anticheat",
+        "anti-cheat",
+        "battleye",
+        "easyanticheat",
+        "config",
+        "profile",
+        "crash",
+        "dump",
+        "shader",
+    ];
+    const EXCLUDED_EXTS: [&str; 34] = [
+        "exe", "dll", "sys", "drv", "ocx", "cpl", "scr", "com", "bat", "cmd", "ps1", "vbs", "msi",
+        "pdb", "ini", "cfg", "sav", "save", "log", "tmp", "bak", "lock", "lck", "db", "sqlite",
+        "json", "xml", "yaml", "yml", "toml", "txt", "md", "lnk", "url",
+    ];
+    if len < 65536 {
+        return false;
+    }
+    let components_ok = rel.components().all(|part| {
+        matches!(part, std::path::Component::Normal(_))
+            && part.as_os_str().to_str().is_some_and(|s| {
+                if s.contains([':', '*', '?']) {
+                    return false;
+                }
+                let n = s.to_lowercase();
+                !EXCLUDED_NAMES.iter().any(|key| n.contains(key))
+            })
+    });
+    if !components_ok {
+        return false;
+    }
+    let ext_blocked = rel
+        .extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|ext| EXCLUDED_EXTS.iter().any(|v| ext.eq_ignore_ascii_case(v)));
+    !ext_blocked
+}
+
+#[test]
+fn c04_attributes() {
+    assert!(eligible(Path::new("data.pak"), 1 << 20));
+    assert!(eligible(Path::new("content/textures.rpf"), 1 << 20));
+    assert!(eligible(Path::new("movies/intro.bk2"), 1 << 20));
+    for blocked in [
+        "user.sav",
+        "EasyAntiCheat/data.bin",
+        "mods/custom.dat",
+        "logs/run.bin",
+        "cache/tex.bin",
+        "settings.ini",
+        "game.exe",
+        "engine.dll",
+        "x:ads.pak",
+    ] {
+        assert!(
+            !eligible(Path::new(blocked), 1 << 20),
+            "should reject {blocked}"
+        );
+    }
+    assert!(!ordinary(FILE_ATTRIBUTE_HIDDEN));
+    assert!(!ordinary(FILE_ATTRIBUTE_SYSTEM));
+    assert!(!ordinary(FILE_ATTRIBUTE_ENCRYPTED));
+    assert!(!ordinary(FILE_ATTRIBUTE_SPARSE_FILE));
+    assert!(!ordinary(FILE_ATTRIBUTE_COMPRESSED));
+    assert!(!ordinary(FILE_ATTRIBUTE_READONLY));
+    assert!(ordinary(FILE_ATTRIBUTE_ARCHIVE));
+}
+
+#[test]
+fn c02_boundary() {
+    for bad in [
+        Path::new(r"\\server\share\game"),
+        Path::new(r"C:\"),
+        Path::new(r"C:\Windows"),
+        Path::new(r"C:\Windows\System32"),
+        Path::new(r"\\.\PhysicalDrive0"),
+    ] {
+        assert!(check_root(bad).is_err(), "should reject {}", bad.display());
+    }
+    assert!(!eligible(Path::new(r"..\B\data.pak"), 1 << 20));
+    assert!(!eligible(Path::new("x:ads"), 1 << 20));
+    assert!(!eligible(Path::new("*.pak"), 1 << 20));
 }
 pub fn ordinary(attrs: u32) -> bool {
     attrs
@@ -293,32 +352,59 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[ignore = "NTFS local only"]
 fn os_lifecycle() {
     let t = tempfile::tempdir().unwrap();
-    let root = t.path().join("Example");
-    fs::create_dir(&root).unwrap();
-    let root = root.canonicalize().unwrap();
-    let p = root.join("assets.pak");
-    let other = root.join("external.pak");
-    let data = vec![8; 1 << 20];
-    fs::write(&p, &data).unwrap();
-    fs::write(&other, &data).unwrap();
-    change(&File::open(&other).unwrap(), Some("LZX")).unwrap();
+    let root1 = t.path().join("GameOne");
+    let root2 = t.path().join("GameTwo");
+    fs::create_dir(&root1).unwrap();
+    fs::create_dir(&root2).unwrap();
+    let root1 = root1.canonicalize().unwrap();
+    let root2 = root2.canonicalize().unwrap();
+    let p1 = root1.join("assets.pak");
+    let other1 = root1.join("external.pak");
+    let p2 = root2.join("world.pak");
+    let data = vec![8u8; 1 << 20];
+    let patched = vec![42u8; 1 << 20];
+    fs::write(&p1, &data).unwrap();
+    fs::write(&other1, &data).unwrap();
+    fs::write(&p2, &data).unwrap();
+    change(&File::open(&other1).unwrap(), Some("LZX")).unwrap();
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute_batch(include_str!("schema.sql")).unwrap();
+    crate::store::migrate(&mut db).unwrap();
     let control = AtomicU8::new(0);
-    let plan = prepare(&db, &root, Some("XPRESS8K")).unwrap();
-    assert_eq!(plan.items.len(), 1);
-    assert_eq!(run(&mut db, plan, &control, |_, _| {}).unwrap(), 1);
-    assert_eq!(probe(&p).unwrap(), Some("XPRESS8K"));
-    let undo = prepare(&db, &root, None).unwrap();
+    // Compress both games
+    let plan1 = prepare(&db, &root1, Some("XPRESS8K")).unwrap();
+    let plan2 = prepare(&db, &root2, Some("XPRESS8K")).unwrap();
+    assert_eq!(plan1.items.len(), 1);
+    assert_eq!(plan2.items.len(), 1);
+    assert_eq!(run(&mut db, plan1, &control, |_, _| {}).unwrap(), 1);
+    assert_eq!(run(&mut db, plan2, &control, |_, _| {}).unwrap(), 1);
+    assert_eq!(probe(&p1).unwrap(), Some("XPRESS8K"));
+    assert_eq!(probe(&p2).unwrap(), Some("XPRESS8K"));
+    let p2_mtime = p2.metadata().unwrap().modified().unwrap();
+
+    // Simulate patch replacing p1 with plain post-patch content
+    fs::write(&p1, &patched).unwrap();
+    assert_eq!(probe(&p1).unwrap(), None);
+    let delta = prepare(&db, &root1, Some("XPRESS8K")).unwrap();
+    assert_eq!(delta.items.len(), 1);
+    assert!(prepare(&db, &root2, Some("XPRESS8K")).is_err());
+    assert_eq!(run(&mut db, delta, &control, |_, _| {}).unwrap(), 1);
+    assert_eq!(probe(&p1).unwrap(), Some("XPRESS8K"));
+    // GameTwo untouched
+    assert_eq!(p2.metadata().unwrap().modified().unwrap(), p2_mtime);
+
+    // Restore GameOne -> matches post-patch content, external WOF untouched
+    let undo = prepare(&db, &root1, None).unwrap();
     assert_eq!(undo.items.len(), 1);
     run(&mut db, undo, &control, |_, _| {}).unwrap();
-    assert_eq!(probe(&p).unwrap(), None);
-    assert_eq!(fs::read(&p).unwrap(), data);
-    assert_eq!(probe(&other).unwrap(), Some("LZX"));
-    let stale = prepare(&db, &root, Some("LZX")).unwrap();
-    fs::write(&p, b"updated").unwrap();
+    assert_eq!(probe(&p1).unwrap(), None);
+    assert_eq!(fs::read(&p1).unwrap(), patched);
+    assert_eq!(probe(&other1).unwrap(), Some("LZX"));
+
+    // Stale plan rejected if file changes after preview
+    let stale = prepare(&db, &root1, Some("LZX")).unwrap();
+    fs::write(&p1, b"updated").unwrap();
     assert!(run(&mut db, stale, &control, |_, _| {}).is_err());
-    assert_eq!(fs::read(&p).unwrap(), b"updated");
+    assert_eq!(fs::read(&p1).unwrap(), b"updated");
 }
 
 #[derive(PartialEq)]
@@ -656,7 +742,7 @@ fn run_guarded(
     )?;
     let drv = drive_label(&root);
     db.execute(
-        "INSERT INTO jobs(game,batch,action,drive_label,method,state,started) VALUES(?,'single',?,?,?,'started',unixepoch())",
+        "INSERT INTO jobs(game,batch,action,drive_label,method,state,started) VALUES(?,'single',?,?,?,'planned',unixepoch())",
         params![
             key,
             if method.is_some() {
@@ -669,6 +755,7 @@ fn run_guarded(
         ],
     )?;
     let job = db.last_insert_rowid();
+    db.execute("UPDATE jobs SET state='started' WHERE id=?", [job])?;
     let mut skipped = false;
     let result = (|| -> Result<usize> {
         let mut totals = Some((0i64, 0i64));
@@ -879,6 +966,9 @@ fn os_cancel() {
 }
 
 fn idle(root: &Path) -> Result<()> {
+    if crate::discovery::steam_patching(root) {
+        return Err("Steam sedang memperbarui atau mengunduh game ini".into());
+    }
     if playing([root])? {
         return Err("Tutup game sebelum melanjutkan".into());
     }

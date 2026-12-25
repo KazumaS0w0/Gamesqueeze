@@ -198,11 +198,147 @@ pub fn cached_offline_games(
     out
 }
 
+pub fn load_cached_snapshot(db: &Connection) -> (Vec<crate::catalog::Game>, String) {
+    use std::os::windows::ffi::OsStringExt;
+    let stamp: String = db
+        .query_row(
+            "SELECT coalesce(strftime('%H.%M', max(scanned), 'unixepoch', 'localtime'), '') FROM games",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    let Ok(mut stmt) = db.prepare(
+        "SELECT id, root, title, aliases, build, status FROM games ORDER BY title COLLATE NOCASE",
+    ) else {
+        return (Vec::new(), stamp);
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    }) else {
+        return (Vec::new(), stamp);
+    };
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        let (id, root_bytes, title, aliases_json, build, status) = row;
+        if !root_bytes.len().is_multiple_of(2) {
+            continue;
+        }
+        let words: Vec<u16> = root_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|x| u16::from_le_bytes([x[0], x[1]]))
+            .collect();
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&words));
+        let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
+        let platform = if aliases.is_empty() {
+            "Cache".to_owned()
+        } else {
+            aliases.join(" + ")
+        };
+        let drive = path
+            .components()
+            .next()
+            .map(|v| {
+                v.as_os_str()
+                    .to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .to_owned()
+            })
+            .unwrap_or_default();
+        let offline = status == "offline" || !path.exists();
+        let mut g = crate::catalog::Game {
+            id: id.clone(),
+            title,
+            platform,
+            aliases,
+            build,
+            drive,
+            offline,
+            block_reason: offline.then(|| "Drive offline atau folder tidak terjangkau".into()),
+            path,
+            ..Default::default()
+        };
+        if let Ok(Some((complete, checked_at, files))) =
+            crate::direct_storage::load_evidence(db, &id)
+        {
+            g.hints = files.clone();
+            g.ds = crate::direct_storage::classify(files, None, complete, Some(checked_at));
+        }
+        out.push(g);
+    }
+    (out, stamp)
+}
+
 pub fn recover_interrupted(db: &Connection) -> rusqlite::Result<usize> {
-    db.execute(
-        "UPDATE jobs SET state='Terputus', ended=unixepoch(), reason=coalesce(reason,'Aplikasi berhenti sebelum pekerjaan selesai; pindai ulang untuk verifikasi.') WHERE state='started'",
-        [],
+    use std::os::windows::ffi::OsStringExt;
+    let mut stmt = db.prepare(
+        "SELECT j.id, g.root, j.action FROM jobs j JOIN games g ON g.id=j.game WHERE j.state IN ('planned','started')",
+    )?;
+    let stale: Vec<(i64, Vec<u8>, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .flatten()
+        .collect();
+    drop(stmt);
+    let mut count = 0usize;
+    for (job_id, root_bytes, action) in stale {
+        let mut reason =
+            "Aplikasi berhenti sebelum pekerjaan selesai; pindai ulang untuk verifikasi."
+                .to_owned();
+        if root_bytes.len().is_multiple_of(2) {
+            let words: Vec<u16> = root_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|x| u16::from_le_bytes([x[0], x[1]]))
+                .collect();
+            let root = PathBuf::from(std::ffi::OsString::from_wide(&words));
+            let last_rel: Option<String> = db
+                .query_row(
+                    "SELECT detail FROM events WHERE job=? AND state='started' ORDER BY id DESC LIMIT 1",
+                    [job_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(rel) = last_rel {
+                let candidate = root.join(&rel);
+                if action == "Kompresi" && matches!(crate::compact::probe(&candidate), Ok(Some(_)))
+                {
+                    reason = format!(
+                        "Terputus (Perlu tinjau): '{rel}' sudah terkompres WOF tanpa verifikasi penuh."
+                    );
+                }
+            }
+        }
+        count += db.execute(
+            "UPDATE jobs SET state='Terputus', ended=unixepoch(), reason=coalesce(reason,?) WHERE id=?",
+            rusqlite::params![reason, job_id],
+        )?;
+    }
+    Ok(count)
+}
+
+#[test]
+fn d05_journal() {
+    let mut db = Connection::open_in_memory().unwrap();
+    migrate(&mut db).unwrap();
+    db.execute_batch(
+        "INSERT INTO games(id,root,title,aliases,status) VALUES('g1',x'01','Game','[]','local');
+         INSERT INTO jobs(game,batch,action,state,started) VALUES('g1','b1','Kompresi','planned',10);",
     )
+    .unwrap();
+    assert_eq!(recover_interrupted(&db).unwrap(), 1);
+    let st: String = db
+        .query_row("SELECT state FROM jobs WHERE game='g1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(st, "Terputus");
 }
 
 #[test]

@@ -20,6 +20,7 @@ mod storage;
 mod store;
 mod telemetry_local;
 mod updates;
+mod worker;
 use catalog::Game;
 use metrics::iec;
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -434,6 +435,7 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     };
     let ui = AppWindow::new()?;
+    let worker = Rc::new(worker::Worker::spawn());
     let data = Rc::new(RefCell::new(Vec::<Game>::new()));
     let selected = Rc::new(RefCell::new(std::collections::HashSet::<String>::new()));
     let weak = ui.as_weak();
@@ -490,8 +492,22 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = ui.as_weak();
     let scan_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<Game>, String, String)>();
+    // Load cached snapshot immediately before any live scan completes (b10_refresh)
+    {
+        let cache_tx = tx.clone();
+        let cache_weak = ui.as_weak();
+        worker.send(move |db| {
+            if let Some(conn) = db {
+                let (cached, stamp) = store::load_cached_snapshot(conn);
+                if !cached.is_empty() && cache_tx.send((0, cached, String::new(), stamp)).is_ok() {
+                    let _ = cache_weak.upgrade_in_event_loop(|u| u.invoke_ready());
+                }
+            }
+        });
+    }
     let analysis_tx = tx.clone();
     let scan_gen_for_scan = scan_gen.clone();
+    let worker_scan = worker.clone();
     let scan = Rc::new(move |added: Option<PathBuf>| {
         let Some(u) = weak.upgrade() else { return };
         if u.get_busy() {
@@ -504,12 +520,13 @@ fn main() -> Result<(), slint::PlatformError> {
             return;
         }
 
+        worker_scan.cancel_idle_analysis();
         let gen_id = scan_gen_for_scan.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         u.set_busy(true);
         u.set_notice("".into());
         let tx = tx.clone();
         let weak = u.as_weak();
-        std::thread::spawn(move || {
+        worker_scan.send(move |_worker_db| {
             let mut entries = discovery::discover();
             let mut notice = String::new();
             let added = if let Some(path) = added {
@@ -798,8 +815,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let library = data.clone();
     let analysis = data.clone();
     let w = ui.as_weak();
-    let analysis_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let analysis_cancel = worker.cancel_flag();
     let cancel_for_analyze = analysis_cancel.clone();
+    let worker_analyze = worker.clone();
     ui.on_analyze(move || {
         let Some(u) = w.upgrade() else { return };
         if u.get_busy() {
@@ -820,8 +838,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = u.as_weak();
         let cancel = cancel_for_analyze.clone();
         cancel.store(false, std::sync::atomic::Ordering::Release);
-        std::thread::spawn(move || {
-            let db = store::connect().ok();
+        worker_analyze.send(move |worker_db| {
+            let db = worker_db.as_ref();
             for game in &mut games {
                 if cancel.load(std::sync::atomic::Ordering::Acquire) {
                     break;
@@ -831,7 +849,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 let fp = estimate::fingerprint(&game.candidate_list);
                 let gid = game.path.to_string_lossy().into_owned();
-                if let Some(db) = &db
+                if let Some(db) = db
                     && let Ok(Some(cached)) = estimate::load_cache(db, &gid, &fp, method)
                 {
                     game.covered = cached.covered;
@@ -839,7 +857,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     continue;
                 }
                 game.analyze_with(method, &cancel);
-                if let (Some(db), Some(potential)) = (&db, game.estimate) {
+                if let (Some(db), Some(potential)) = (db, game.estimate) {
                     let _ = db.execute(
                         "INSERT OR IGNORE INTO games(id,root,title,aliases,status) VALUES(?,?,?,'[]','local')",
                         rusqlite::params![&gid, gid.as_bytes(), &game.title],
@@ -880,6 +898,14 @@ fn main() -> Result<(), slint::PlatformError> {
             u.set_notice(notice.into());
             u.invoke_refresh();
             u.set_busy(false);
+            if gen_id > 0
+                && u.get_auto_estimate()
+                && !u.get_running()
+                && !u.get_in_tray()
+                && u.get_available() > 0
+            {
+                u.invoke_analyze();
+            }
         }
     });
     let weak = ui.as_weak();
@@ -1232,11 +1258,13 @@ fn main() -> Result<(), slint::PlatformError> {
     let ctrl = signal.clone();
     ui.on_control(move |value| ctrl.store(value as u8, Ordering::Release));
     let weak = ui.as_weak();
+    let worker_start = worker.clone();
     ui.on_start(move || {
         let Some(u) = weak.upgrade() else { return };
         if u.get_busy() || !u.get_reviewing() {
             return;
         }
+        worker_start.cancel_idle_analysis();
         let Some(plan) = pending.lock().unwrap().take() else {
             return;
         };
@@ -1343,7 +1371,9 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         });
     });
-    desktop::run(&ui, instance, silent)
+    let res = desktop::run(&ui, instance, silent);
+    drop(worker);
+    res
 }
 #[test]
 fn drive_totals() {

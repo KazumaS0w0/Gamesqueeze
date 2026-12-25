@@ -66,6 +66,58 @@ pub struct DiscoveredGame {
     pub build: Option<String>,
 }
 
+pub fn steam_patching(root: &Path) -> bool {
+    let Some(common) = root.parent() else {
+        return false;
+    };
+    if !common
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("common"))
+    {
+        return false;
+    }
+    let Some(apps) = common.parent() else {
+        return false;
+    };
+    let Some(folder_name) = root.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    for file in manifests(apps, "appmanifest_", ".acf") {
+        let Ok(text) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(vdf) = keyvalues_parser::parse(text.trim_start_matches('\u{feff}')) else {
+            continue;
+        };
+        let Some(state) = vdf
+            .value
+            .get_obj()
+            .filter(|_| vdf.key.eq_ignore_ascii_case("AppState"))
+        else {
+            continue;
+        };
+        let Some(dir) = field(state, "installdir") else {
+            continue;
+        };
+        if !dir.eq_ignore_ascii_case(folder_name) {
+            continue;
+        }
+        if let Some(flags) = field(state, "StateFlags").and_then(|v| v.parse::<u32>().ok()) {
+            // 4 = FullyInstalled; bits >= 256 (0x100) represent active Update/Download/Staging/Verify
+            if (flags & 0x3FF00) != 0 || flags != 4 {
+                return true;
+            }
+        }
+        if let Some(app_id) = field(state, "appid")
+            && apps.join("downloading").join(app_id).exists()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Read launcher metadata only. Returned paths are not authorization to modify files.
 pub fn discover() -> Vec<DiscoveredGame> {
     let steam = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
@@ -162,6 +214,34 @@ fn scan(steam: Option<&Path>, program_data: Option<&Path>) -> Vec<DiscoveredGame
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn d03_steam_patch() {
+        let temp = tempfile::tempdir().unwrap();
+        let apps = temp.path().join("steamapps");
+        let game = apps.join("common").join("Alpha");
+        fs::create_dir_all(&game).unwrap();
+        let acf = apps.join("appmanifest_77.acf");
+        fs::write(
+            &acf,
+            r#""AppState" { "appid" "77" "name" "Alpha" "installdir" "Alpha" "buildid" "10" "StateFlags" "4" }"#,
+        )
+        .unwrap();
+        assert!(!steam_patching(&game));
+        fs::write(
+            &acf,
+            r#""AppState" { "appid" "77" "name" "Alpha" "installdir" "Alpha" "buildid" "10" "StateFlags" "1026" }"#,
+        )
+        .unwrap();
+        assert!(steam_patching(&game));
+        fs::write(
+            &acf,
+            r#""AppState" { "appid" "77" "name" "Alpha" "installdir" "Alpha" "buildid" "10" "StateFlags" "4" }"#,
+        )
+        .unwrap();
+        fs::create_dir_all(apps.join("downloading").join("77")).unwrap();
+        assert!(steam_patching(&game));
+    }
 
     #[test]
     fn b06_epic() {
