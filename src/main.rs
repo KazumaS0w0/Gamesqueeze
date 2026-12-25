@@ -7,6 +7,7 @@ mod engine;
 mod metrics;
 mod monitor;
 mod recommend;
+mod storage;
 mod store;
 use catalog::Game;
 use metrics::iec;
@@ -79,14 +80,56 @@ fn render(ui: &AppWindow, data: &[Game], q: &str, scope: &str, ds: bool) {
     let largest = data.first().map_or(1, |g| g.size.max(1)) as f32;
     let query = q.to_lowercase();
     let page = ui.get_page();
-    ui.set_games(rows(data.iter().filter(|g| (page!=7 || g.managed&&g.ready())&&(page!=8||g.restore)&&(scope.is_empty()||g.drive==scope)&&(!ds||!g.hints.is_empty())&&g.title.to_lowercase().contains(&query)).map(|g|{
+    let list:Vec<Row>=data.iter().filter(|g| (page!=7 || g.managed&&g.ready())&&(page!=8||g.restore)&&(scope.is_empty()||g.drive==scope)&&(!ds||!g.hints.is_empty())&&g.title.to_lowercase().contains(&query)).map(|g|{
  let status=if g.hints.is_empty(){"DS belum diketahui"}else{"DS · Indikasi"};
  let meta=format!("{}   /   {}   /   {}{}",g.platform,g.drive,status,if g.incomplete{"   /   Parsial"}else{""});
  let estimate=g.estimate.map(|n|format!("≈ {}",iec(n))).unwrap_or_else(||"—".into());
  let meta=format!("{meta}   ·   Hemat {}   ·   Potensi {estimate}",iec(g.saved));
  let evidence=if g.hints.is_empty(){"Tidak ada petunjuk lokal. Dukungan belum diketahui.".into()}else{g.hints.iter().take(3).cloned().collect::<Vec<_>>().join("\n")};
  Row{key:g.path.to_string_lossy().as_ref().into(),saving:g.saved as f32/largest,can:g.ready(),restore:g.restore,name:g.title.as_str().into(),size:iec(g.size).into(),ratio:g.size as f32/largest,detail:format!("{meta}\n\n{}\n\nUkuran logis: {} · {} file WOF\nKandidat: {} file / {}\n\nDirectStorage\n{evidence}\n\nKeberadaan DLL tidak membuktikan penggunaan DirectStorage saat bermain atau dekompresi GPU aktif.",g.path.display(),iec(g.size),g.wof,g.candidates,iec(g.eligible)).into(),meta:meta.into()}
- }).collect()));
+ }).collect();
+    if page == 1 {
+        let games = data
+            .iter()
+            .filter(|g| g.size > 0 && !g.incomplete)
+            .collect::<Vec<_>>();
+        let mut weights = games.iter().take(20).map(|g| g.size).collect::<Vec<_>>();
+        let mut tiles = games
+            .iter()
+            .take(20)
+            .filter_map(|g| {
+                list.iter()
+                    .find(|row| row.key.as_str() == g.path.to_string_lossy().as_ref())
+                    .cloned()
+            })
+            .collect::<Vec<_>>();
+        if games.len() > 20 {
+            let rest = games.iter().skip(20).map(|g| g.size).sum();
+            weights.push(rest);
+            tiles.push(Row {
+                name: "Lainnya".into(),
+                size: iec(rest).into(),
+                ..Default::default()
+            })
+        }
+        ui.set_tiles(
+            Rc::new(VecModel::from(
+                tiles
+                    .into_iter()
+                    .zip(storage::layout(&weights))
+                    .map(|(game, b)| Tile {
+                        game,
+                        left: b.x,
+                        top: b.y,
+                        span: b.w,
+                        depth: b.h,
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+            .into(),
+        );
+    }
+    ui.set_games(rows(list));
 }
 fn main() -> Result<(), slint::PlatformError> {
     let silent = std::env::args_os().skip(1).any(|v| v == "--tray");
@@ -222,6 +265,39 @@ fn main() -> Result<(), slint::PlatformError> {
                 g.platform = platform;
                 games.push(g);
             }
+            let mut volumes = std::collections::BTreeMap::new();
+            for g in &games {
+                if g.drive.len() == 2 {
+                    volumes
+                        .entry(g.drive.clone())
+                        .or_insert_with(|| storage::capacity(&format!("{}\\", g.drive)));
+                }
+            }
+            let _ = weak.upgrade_in_event_loop(move |u| {
+                u.set_volumes(rows(
+                    volumes
+                        .into_iter()
+                        .map(|(drive, values)| {
+                            let mut row = Row {
+                                name: drive.into(),
+                                meta: "Kapasitas tidak tersedia".into(),
+                                ..Default::default()
+                            };
+                            if let Some((total, free)) = values {
+                                row.ratio = (total - free) as f32 / total as f32;
+                                row.meta = format!(
+                                    "{} tersedia dari {}",
+                                    iec(free.into()),
+                                    iec(total.into())
+                                )
+                                .into();
+                                row.can = true;
+                            }
+                            row
+                        })
+                        .collect(),
+                ));
+            });
             let roots = games.iter().map(|g| g.path.clone()).collect::<Vec<_>>();
             for g in &mut games {
                 if overlap(&g.path, &roots) {
@@ -503,6 +579,27 @@ fn os_queue_view() {
         click(90., 138.);
         assert_eq!(app.get_page(), 1);
         click(1100., 120.);
+        let sample = Game {
+            title: "Fixture".into(),
+            path: PathBuf::from(r"D:\Fixture"),
+            drive: "D:".into(),
+            size: 1048576,
+            ..Default::default()
+        };
+        render(&app, &[sample], "", "", false);
+        click(438., 334.);
+        assert_eq!(app.get_view(), 1);
+        assert_eq!(app.get_tiles().row_count(), 1);
+        click(560., 334.);
+        assert_eq!(app.get_view(), 2);
+        app.set_volumes(rows(vec![Row {
+            name: "D:".into(),
+            can: true,
+            ratio: 0.6,
+            ..Default::default()
+        }]));
+        click(425., 400.);
+        assert_eq!(app.get_page(), 2);
         click(1020., 43.);
         assert_eq!(app.get_page(), 9);
         app.hide().unwrap();
