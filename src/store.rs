@@ -222,6 +222,44 @@ fn d09_recover() {
     assert_eq!(recover_interrupted(&db).unwrap(), 0);
 }
 
+pub fn remove_manual(path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let db = connect()?;
+    let bytes: Vec<u8> = path
+        .as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    db.execute("DELETE FROM manual WHERE root=?", [bytes])?;
+    Ok(())
+}
+
+pub fn reset_preferences(db: &Connection) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM settings", [])?;
+    Ok(())
+}
+
+#[test]
+fn e04_folders() {
+    let mut db = Connection::open_in_memory().unwrap();
+    migrate(&mut db).unwrap();
+    db.execute_batch(
+        "INSERT INTO games(id,root,title,aliases,status) VALUES('g1',x'01','A','[]','local');
+         INSERT INTO jobs(game,batch,action,state,started) VALUES('g1','b','Kompresi','Selesai',1);
+         INSERT INTO settings(key,value) VALUES('theme','oled'),('worker_mode','2');",
+    )
+    .unwrap();
+    reset_preferences(&db).unwrap();
+    let settings_left: i64 = db
+        .query_row("SELECT count(*) FROM settings", [], |r| r.get(0))
+        .unwrap();
+    let jobs_left: i64 = db
+        .query_row("SELECT count(*) FROM jobs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(settings_left, 0);
+    assert_eq!(jobs_left, 1);
+}
+
 pub fn load(add: Option<&Path>) -> Result<Vec<PathBuf>> {
     folders(&location()?, add)
 }
@@ -284,13 +322,112 @@ fn history_order() {
     db.execute_batch("INSERT INTO games(id,root,title,aliases,status) VALUES('x',x'01','Example','[]','local');INSERT INTO jobs(game,batch,action,state,started) VALUES('x','single','Kompresi','Selesai',1),('x','single','Dekompresi','Terhenti',2)").unwrap();
     let rows = history(&db).unwrap();
     assert_eq!(rows.len(), 2);
-    assert!(rows[0].1.contains("Dekompresi"));
+    assert!(rows[0].summary.contains("Dekompresi"));
 }
-pub fn history(db: &Connection) -> Result<Vec<(String, String)>> {
-    let mut stmt=db.prepare("SELECT title, datetime(j.started,'unixepoch','localtime') || '   ·   ' || action || '   ' || coalesce(method,'') || '   ·   ' || CASE WHEN state='started' THEN 'Belum terverifikasi' ELSE state END || '   ·   ' || (SELECT count(*) FROM events WHERE job=j.id AND state='verified') || ' file' || coalesce('   ·   ' || reason,'') FROM jobs j JOIN games g ON g.id=j.game ORDER BY j.id DESC LIMIT 50")?;
-    Ok(stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+#[derive(Clone, Debug)]
+pub struct HistoryEntry {
+    pub id: i64,
+    pub title: String,
+    pub state: String,
+    pub summary: String,
+}
+
+pub fn history(db: &Connection) -> Result<Vec<HistoryEntry>> {
+    let mut stmt = db.prepare(
+        "SELECT j.id, g.title,
+         CASE WHEN j.state='started' THEN 'Belum terverifikasi' ELSE j.state END,
+         datetime(j.started,'unixepoch','localtime'),
+         coalesce(j.drive_label,''),
+         j.action,
+         coalesce(j.method,''),
+         CASE WHEN j.ended IS NOT NULL AND j.ended >= j.started THEN (j.ended - j.started) ELSE NULL END,
+         j.before_bytes,
+         j.after_bytes,
+         (SELECT count(*) FROM events WHERE job=j.id AND state='verified'),
+         coalesce(j.reason,'')
+         FROM jobs j JOIN games g ON g.id=j.game ORDER BY j.id DESC LIMIT 50",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let id: i64 = r.get(0)?;
+        let title: String = r.get(1)?;
+        let state: String = r.get(2)?;
+        let started: String = r.get(3)?;
+        let drive: String = r.get(4)?;
+        let action: String = r.get(5)?;
+        let method: String = r.get(6)?;
+        let dur: Option<i64> = r.get(7)?;
+        let before: Option<i64> = r.get(8)?;
+        let after: Option<i64> = r.get(9)?;
+        let count: i64 = r.get(10)?;
+        let reason: String = r.get(11)?;
+        let mut parts = vec![started];
+        if !drive.is_empty() {
+            parts.push(drive);
+        }
+        parts.push(if method.is_empty() {
+            action
+        } else {
+            format!("{action} {method}")
+        });
+        if let Some(s) = dur {
+            parts.push(format!("{s} dtk"));
+        }
+        if let (Some(b), Some(a)) = (before, after) {
+            let delta = b - a;
+            let lbl = if delta >= 0 {
+                format!("Hemat {}", crate::metrics::iec(delta as u128))
+            } else {
+                format!(
+                    "Bertambah {}",
+                    crate::metrics::iec(delta.unsigned_abs() as u128)
+                )
+            };
+            parts.push(format!(
+                "{} → {} ({lbl})",
+                crate::metrics::iec(b.max(0) as u128),
+                crate::metrics::iec(a.max(0) as u128)
+            ));
+        }
+        parts.push(format!("{state} · {count} file"));
+        if !reason.is_empty() {
+            parts.push(reason);
+        }
+        Ok(HistoryEntry {
+            id,
+            title,
+            state,
+            summary: parts.join("   ·   "),
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn job_detail(db: &Connection, job_id: i64) -> Result<String> {
+    let header: String = db.query_row(
+        "SELECT g.title || '\n' || datetime(j.started,'unixepoch','localtime') || ' · ' || j.action || ' ' || coalesce(j.method,'') || ' · ' || j.state || coalesce('\nAlasan: ' || j.reason, '')
+         FROM jobs j JOIN games g ON g.id=j.game WHERE j.id=?",
+        [job_id],
+        |r| r.get(0),
+    )?;
+    let mut stmt =
+        db.prepare("SELECT state, detail FROM events WHERE job=? ORDER BY id ASC LIMIT 200")?;
+    let events: Vec<String> = stmt
+        .query_map([job_id], |r| {
+            let st: String = r.get(0)?;
+            let det: String = r.get(1)?;
+            Ok(format!("[{st}] {det}"))
+        })?
+        .flatten()
+        .collect();
+    Ok(format!(
+        "{header}\n\nRincian berkas ({} catatan):\n{}",
+        events.len(),
+        if events.is_empty() {
+            "Tidak ada catatan berkas.".to_owned()
+        } else {
+            events.join("\n")
+        }
+    ))
 }
 #[test]
 fn net_days() {

@@ -200,12 +200,46 @@ fn system_reduce() -> bool {
     };
     ok != 0 && enabled == 0
 }
+#[test]
+fn e03_settings() {
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    crate::store::migrate(&mut db).unwrap();
+    assert_eq!(default_method(&db, None).unwrap(), 2);
+    default_method(&db, Some(1)).unwrap();
+    assert_eq!(default_method(&db, None).unwrap(), 1);
+    assert!(pref(&db, "scan_on_open", true, None).unwrap());
+    pref(&db, "scan_on_open", true, Some(false)).unwrap();
+    assert!(!pref(&db, "scan_on_open", true, None).unwrap());
+}
+
+fn default_method(db: &rusqlite::Connection, update: Option<i32>) -> rusqlite::Result<i32> {
+    if let Some(m @ 0..=3) = update {
+        db.execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('default_method',?)",
+            [m.to_string()],
+        )?;
+    }
+    db.query_row(
+        "SELECT coalesce((SELECT value FROM settings WHERE key='default_method'),'2')",
+        [],
+        |r| {
+            Ok(r.get::<_, String>(0)?
+                .parse::<i32>()
+                .unwrap_or(2)
+                .clamp(0, 3))
+        },
+    )
+}
+
 fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::error::Error>> {
     if update.is_none() {
         store::load(None)?;
     }
     let db = store::connect()?;
     db.busy_timeout(std::time::Duration::from_millis(50))?;
+    if update == Some(18) {
+        store::reset_preferences(&db)?;
+    }
     ui.set_theme(theme(
         &db,
         update.filter(|i| (7..=11).contains(i)).map(|i| i - 7),
@@ -213,6 +247,22 @@ fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::erro
     ui.set_worker_mode(crate::performance::preference(
         &db,
         update.filter(|i| (3..=6).contains(i)).map(|i| i - 3),
+    )?);
+    ui.set_method(default_method(
+        &db,
+        update.filter(|i| (12..=15).contains(i)).map(|i| i - 12),
+    )?);
+    ui.set_scan_on_open(pref(
+        &db,
+        "scan_on_open",
+        true,
+        (update == Some(16)).then(|| !ui.get_scan_on_open()),
+    )?);
+    ui.set_auto_estimate(pref(
+        &db,
+        "auto_estimate",
+        true,
+        (update == Some(17)).then(|| !ui.get_auto_estimate()),
     )?);
     ui.set_minimize(
         pref(
@@ -352,7 +402,7 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
             let _ = u.show();
             u.set_in_tray(false);
             u.window().set_minimized(false);
-            if first.replace(false) {
+            if first.replace(false) && u.get_scan_on_open() {
                 u.invoke_scan(false);
             }
         }

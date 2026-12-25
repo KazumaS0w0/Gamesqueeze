@@ -131,26 +131,37 @@ fn render(
     );
     ui.set_drives(rows(
         map.into_iter()
-            .map(|(name, n)| Row {
-                name: name.into(),
-                meta: format!(
-                    "Hemat {}",
-                    iec(active_data
-                        .iter()
-                        .filter(|g| g.drive == name)
-                        .map(|g| g.saved)
-                        .sum())
-                )
-                .into(),
-                saving: active_data
+            .map(|(name, n)| {
+                let drv_saved: u128 = active_data
                     .iter()
                     .filter(|g| g.drive == name)
                     .map(|g| g.saved)
-                    .sum::<u128>() as f32
-                    / max,
-                size: iec(n).into(),
-                ratio: n as f32 / max,
-                ..Default::default()
+                    .sum();
+                let drv_pot: u128 = active_data
+                    .iter()
+                    .filter(|g| g.drive == name)
+                    .filter_map(|g| g.estimate)
+                    .sum();
+                let drv_has_pot = active_data
+                    .iter()
+                    .any(|g| g.drive == name && g.estimate.is_some());
+                Row {
+                    name: name.into(),
+                    meta: format!(
+                        "Hemat {}   ·   {}",
+                        iec(drv_saved),
+                        if drv_has_pot {
+                            format!("≈ {} lagi", iec(drv_pot))
+                        } else {
+                            "Belum dianalisis".into()
+                        }
+                    )
+                    .into(),
+                    saving: drv_saved as f32 / max,
+                    size: iec(n).into(),
+                    ratio: n as f32 / max,
+                    ..Default::default()
+                }
             })
             .collect(),
     ));
@@ -519,6 +530,17 @@ fn main() -> Result<(), slint::PlatformError> {
                 notice = format!("Folder manual tidak tersimpan: {e}");
                 added.into_iter().collect()
             });
+            let manual_rows: Vec<Row> = paths
+                .iter()
+                .map(|p| Row {
+                    name: p.display().to_string().into(),
+                    key: p.to_string_lossy().as_ref().into(),
+                    ..Default::default()
+                })
+                .collect();
+            let _ = weak.upgrade_in_event_loop(move |u| {
+                u.set_manual_folders(rows(manual_rows));
+            });
             for path in paths {
                 if let Some(name) = path.file_name() {
                     entries.push(discovery::DiscoveredGame {
@@ -568,12 +590,20 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             if let Ok(history) = store::connect().and_then(|db| store::history(&db)) {
                 let _ = weak.upgrade_in_event_loop(move |u| {
+                    let flt = u.get_history_filter();
                     u.set_history(rows(
                         history
                             .into_iter()
-                            .map(|(title, meta)| Row {
-                                name: title.into(),
-                                meta: meta.into(),
+                            .filter(|h| match flt {
+                                1 => h.state == "Selesai",
+                                2 => h.state == "Parsial",
+                                3 => h.state == "Terhenti" || h.state == "Terputus",
+                                _ => true,
+                            })
+                            .map(|h| Row {
+                                key: h.id.to_string().into(),
+                                name: h.title.into(),
+                                meta: h.summary.into(),
                                 ..Default::default()
                             })
                             .collect(),
@@ -950,6 +980,49 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             });
         });
+    });
+    let weak_hist = ui.as_weak();
+    ui.on_filter_history(move |flt| {
+        let Some(u) = weak_hist.upgrade() else { return };
+        if let Ok(history) = store::connect().and_then(|db| store::history(&db)) {
+            u.set_history(rows(
+                history
+                    .into_iter()
+                    .filter(|h| match flt {
+                        1 => h.state == "Selesai",
+                        2 => h.state == "Parsial",
+                        3 => h.state == "Terhenti" || h.state == "Terputus",
+                        _ => true,
+                    })
+                    .map(|h| Row {
+                        key: h.id.to_string().into(),
+                        name: h.title.into(),
+                        meta: h.summary.into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ));
+        }
+    });
+    let weak_job = ui.as_weak();
+    ui.on_open_job(move |id_str| {
+        let Some(u) = weak_job.upgrade() else { return };
+        let Ok(job_id) = id_str.parse::<i64>() else {
+            return;
+        };
+        if let Ok(text) = store::connect().and_then(|db| store::job_detail(&db, job_id)) {
+            u.set_heading(format!("Detail pekerjaan #{job_id}").into());
+            u.set_chosen(Row::default());
+            u.set_detail(text.into());
+        }
+    });
+    let weak_rm = ui.as_weak();
+    ui.on_remove_folder(move |path| {
+        if store::remove_manual(Path::new(path.as_str())).is_ok()
+            && let Some(u) = weak_rm.upgrade()
+        {
+            u.invoke_scan(false);
+        }
     });
     ui.on_open_folder(move |path| {
         let p = PathBuf::from(path.as_str());
