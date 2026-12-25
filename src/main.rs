@@ -2,6 +2,7 @@
 mod catalog;
 mod compact;
 mod discovery;
+mod engine;
 mod metrics;
 mod store;
 use catalog::Game;
@@ -35,7 +36,7 @@ fn render(ui: &AppWindow, data: &[Game], q: &str, scope: &str, ds: bool) {
  let status=if g.hints.is_empty(){"DS belum diketahui"}else{"DS · Indikasi"};
  let meta=format!("{}   /   {}   /   {}{}",g.platform,g.drive,status,if g.incomplete{"   /   Parsial"}else{""});
  let evidence=if g.hints.is_empty(){"Tidak ada petunjuk lokal. Dukungan belum diketahui.".into()}else{g.hints.iter().take(3).cloned().collect::<Vec<_>>().join("\n")};
- Row{name:g.title.as_str().into(),size:iec(g.size).into(),ratio:g.size as f32/largest,detail:format!("{meta}\n\n{}\n\nUkuran logis terukur: {}\n\nDirectStorage\n{evidence}\n\nKeberadaan DLL tidak membuktikan penggunaan DirectStorage saat bermain atau dekompresi GPU aktif.",g.path.display(),iec(g.size)).into(),meta:meta.into()}
+ Row{key:g.path.to_string_lossy().as_ref().into(),can:g.candidates>0&&!g.incomplete&&g.hints.is_empty(),restore:g.wof>0,name:g.title.as_str().into(),size:iec(g.size).into(),ratio:g.size as f32/largest,detail:format!("{meta}\n\n{}\n\nUkuran logis: {} · {} file WOF\nKandidat: {} file / {}\n\nDirectStorage\n{evidence}\n\nKeberadaan DLL tidak membuktikan penggunaan DirectStorage saat bermain atau dekompresi GPU aktif.",g.path.display(),iec(g.size),g.wof,g.candidates,iec(g.eligible)).into(),meta:meta.into()}
  }).collect()));
 }
 fn main() -> Result<(), slint::PlatformError> {
@@ -91,6 +92,20 @@ fn main() -> Result<(), slint::PlatformError> {
                     ));
                 }
             }
+            if let Ok(history) = store::connect().and_then(|db| store::history(&db)) {
+                let _ = weak.upgrade_in_event_loop(move |u| {
+                    u.set_history(rows(
+                        history
+                            .into_iter()
+                            .map(|(title, meta)| Row {
+                                name: title.into(),
+                                meta: meta.into(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    ))
+                });
+            }
             let mut seen = std::collections::HashSet::new();
             let mut games = vec![];
             for (path, title, platform) in entries {
@@ -115,6 +130,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
     let weak = ui.as_weak();
+    let library = data.clone();
     ui.on_ready(move || {
         if let (Some(u), Ok((games, notice))) = (weak.upgrade(), rx.try_recv()) {
             data.replace(games);
@@ -176,6 +192,75 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             });
         });
+    });
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    };
+    let pending = Arc::new(Mutex::new(None));
+    let slot = pending.clone();
+    let weak = ui.as_weak();
+    ui.on_review(move|key,index|{
+    let Some(u)=weak.upgrade() else{return};if u.get_busy(){return}
+    let data=library.borrow();let Some(game)=data.iter().find(|g|g.path.to_str()==Some(key.as_str())) else{return};let path=game.path.clone();let method=if index == -1{None}else{let Some(m)=compact::MODES.get(index as usize)else{return};Some(*m)};
+    let slot=slot.clone();let weak=u.as_weak();u.set_busy(true);u.set_message("Memeriksa aset dan ruang kosong…".into());
+    std::thread::spawn(move||{
+    let result=store::connect().and_then(|db|engine::prepare(&db,&path,method)).map_err(|e|e.to_string());
+    let _=weak.upgrade_in_event_loop(move|u|{u.set_busy(false);match result{Ok(plan)=>{
+    u.set_message(format!("{} · {} file · {}\n{}\n\nTutup game dan launcher. Jangan jalankan pembaruan selama proses. Batalkan hanya menghentikan file berikutnya.",method.unwrap_or("Dekompresi"),plan.count(),iec(plan.total()),path.display()).into());*slot.lock().unwrap()=Some(plan);u.set_reviewing(true)},Err(err)=>u.set_message(err.into())}});});});
+    let signal = Arc::new(AtomicU8::new(0));
+    let ctrl = signal.clone();
+    ui.on_control(move |value| ctrl.store(value as u8, Ordering::Release));
+    let weak = ui.as_weak();
+    ui.on_start(move || {
+        let Some(u) = weak.upgrade() else { return };
+        if u.get_busy() || !u.get_reviewing() {
+            return;
+        }
+        let Some(plan) = pending.lock().unwrap().take() else {
+            return;
+        };
+        u.set_busy(true);
+        u.set_reviewing(false);
+        u.set_running(true);
+        u.set_progress(0.);
+        u.set_message("Memeriksa ulang…".into());
+        let control = signal.clone();
+        control.store(0, Ordering::Release);
+        let weak = u.as_weak();
+        std::thread::spawn(move || {
+            let last = std::cell::Cell::new(std::time::Instant::now());
+            let result = store::connect().and_then(|mut db| {
+                engine::run(&mut db, plan, &control, |done, total| {
+                    if done == total || last.get().elapsed().as_millis() >= 100 {
+                        last.set(std::time::Instant::now());
+                        let _ = weak.upgrade_in_event_loop(move |u| {
+                            u.set_progress(done as f32 / total as f32);
+                            u.set_message(format!("{done} / {total} file terverifikasi").into());
+                        });
+                    }
+                })
+            });
+            let msg = match result {
+                Ok(n) => format!("Selesai · {n} file terverifikasi"),
+                Err(e) => format!("Terhenti · {e}. File yang sudah selesai tetap berubah."),
+            };
+            let _ = weak.upgrade_in_event_loop(move |u| {
+                u.set_running(false);
+                u.set_busy(false);
+                u.set_finished(true);
+                u.set_message(msg.into());
+                u.invoke_scan(false);
+            });
+        });
+    });
+    let weak = ui.as_weak();
+    ui.window().on_close_requested(move || {
+        if weak.upgrade().is_some_and(|u| u.get_running()) {
+            slint::CloseRequestResponse::KeepWindowShown
+        } else {
+            slint::CloseRequestResponse::HideWindow
+        }
     });
     ui.invoke_scan(false);
     ui.run()

@@ -1,5 +1,5 @@
 import { ListView, LineEdit } from "std-widgets.slint";
-export struct Row { name:string, meta:string, size:string, ratio:float, detail:string }
+export struct Row { name:string, meta:string, size:string, ratio:float, detail:string,key:string,can:bool,restore:bool }
 component Label inherits Text { color:#f3f6fa; font-size:14px; vertical-alignment:center; overflow:elide; }
 component Hint inherits Label { color:#abb7c8; font-size:13px; }
 component Panel inherits Rectangle { background:#191f28; border-radius:14px; border-width:1px; border-color:#303a48; }
@@ -18,19 +18,22 @@ export component AppWindow inherits Window {
  title:"GameSqueeze"; background:#0d1015; preferred-width:1180px; preferred-height:760px; min-width:800px; min-height:540px; default-font-family:"Segoe UI";
  in property<[Row]> drives; in property<[Row]> games; in property<string> total; in property<int> count; in property<int> ds; in-out property<bool> busy;
  in property<string> notice;
- in property<[Row]> results; in property<string> sample; in property<bool> testing; callback benchmark();
+ in property<[Row]> history; in property<[Row]> results; in property<string> sample; in property<bool> testing; callback benchmark();
  callback ready(); callback scan(bool); callback filter(string,string,bool);
  in-out property<int> page:0; property<string> scope:""; property<string> query:""; property<bool> onlyds:false; property<bool> reduce:false;
+ in-out property<bool> reviewing; in-out property<bool> running; in-out property<bool> finished; in-out property<string> message; in property<float> progress;
+ property<bool> paused;property<bool> stopping;property<int> method:2; property<Row> chosen;
+ callback review(string,int); callback start(); callback control(int);
  property<string> detail; property<string> heading; property<length> rail: root.width < 1000px ? 160px : 208px;
- property<[string]> pages:["Dashboard","Analitik","Library","Uji kompresi","Pengaturan","Tentang"];
+ property<[string]> pages:["Dashboard","Analitik","Library","Uji kompresi","Riwayat","Pengaturan","Tentang"];
  public function refresh(){root.filter(root.query,root.scope,root.onlyds);}
  Rectangle {width:root.rail;background:#12161d;
  Image {x:16px;y:25px;width:32px;height:32px;source:@image-url("mark.svg");}
  Label {x:55px;y:24px;height:34px;width:parent.width - 56px;font-size:root.width < 1000px ? 14px : 18px;font-weight:600;text:"GameSqueeze";}
  Hint{x:20px;y:96px;height:20px;text:"RUANG KERJA";font-size:11px;letter-spacing:1px;}
- for item[i] in root.pages:Action{x:12px;y:130px + i*49px;width:parent.width - 24px;caption:item;selected:i==root.page;run=>{root.page=i;root.scope="";root.query="";root.onlyds=false;root.refresh();}}
- Rectangle{x:0px;y:136px + root.page*49px;width:4px;height:28px;background:#a7b4ff;border-radius:2px;animate y{duration:root.reduce ? 0ms : 160ms;easing:ease-out;}}
- Label{x:20px;y:parent.height - 56px;height:22px;color:#55dfb2;text:"●  Hanya baca";}
+ for item[i] in root.pages:Action{x:12px;y:130px + i*46px;width:parent.width - 24px;caption:item;selected:i==root.page;run=>{root.page=i;root.scope="";root.query="";root.onlyds=false;root.refresh();}}
+ Rectangle{x:0px;y:136px + root.page*46px;width:4px;height:28px;background:#a7b4ff;border-radius:2px;animate y{duration:root.reduce ? 0ms : 160ms;easing:ease-out;}}
+ Label{x:20px;y:parent.height - 56px;height:22px;color:#55dfb2;text:"●  WOF lokal";}
  }
  area:=Rectangle{x:root.rail + 24px;width:root.width - root.rail - 48px;
  Label{y:24px;height:42px;width:parent.width - 290px;font-size:26px;font-weight:600;text:root.pages[root.page];}
@@ -54,7 +57,7 @@ export component AppWindow inherits Window {
  Hint{x:parent.width - 134px;y:4px;height:30px;width:122px;horizontal-alignment:right;text:item.size;}
  Rectangle{x:10px;y:41px;width:parent.width - 20px;height:9px;border-radius:5px;background:#313949;
  Rectangle{width:parent.width * item.ratio;border-radius:5px;background:hover.has-hover ? #55dfb2 : #a7b4ff;animate background{duration:root.reduce ? 0ms : 130ms;}}}
- hover:=TouchArea{mouse-cursor:pointer;clicked=>{if root.page==0 {root.scope=item.name;root.page=2;root.refresh();}else{root.heading=item.name;root.detail=item.detail;}}}
+ hover:=TouchArea{mouse-cursor:pointer;clicked=>{if root.page==0 {root.scope=item.name;root.page=2;root.refresh();}else{root.chosen=item;root.heading=item.name;root.detail=item.detail;}}}
  }} }
  }
  if root.page==2:Rectangle{y:94px;height:area.height - 114px;
@@ -68,7 +71,7 @@ export component AppWindow inherits Window {
  Label{x:12px;y:8px;height:26px;width:parent.width - 158px;font-weight:600;text:row.name;}
  Hint{x:12px;y:35px;height:22px;width:parent.width - 150px;text:row.meta;}
  Label{x:parent.width - 146px;width:130px;horizontal-alignment:right;text:row.size + "    ›";}
- touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.heading=row.name;root.detail=row.detail;}}
+ touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.chosen=row;root.heading=row.name;root.detail=row.detail;}}
  }}}}
  if root.page==3:Panel{y:92px;height:area.height - 114px;
  Label{x:22px;y:18px;height:30px;font-size:19px;font-weight:600;text:"Bandingkan empat metode";}
@@ -84,13 +87,29 @@ export component AppWindow inherits Window {
  Hint{x:parent.width - 192px;width:100px;text:r.size;}
  Label{x:parent.width - 84px;width:80px;color:#55dfb2;text:r.meta;}
  }}
- if root.page==4:Action{y:100px;width:280px;caption:root.reduce ? "Gerak dikurangi · Aktif" : "Gerak dikurangi · Nonaktif";run=>{root.reduce=!root.reduce;}}
- if root.page==5:Label{y:96px;height:150px;wrap:word-wrap;text:"GameSqueeze   /   0.1.0\n\nPratinjau hanya baca. Folder manual tersimpan di SQLite lokal. File yang tidak dapat dibaca atau berupa reparse point tidak dihitung.\n\nUji kompresi hanya menggunakan salinan. Kompresi instalasi belum aktif.";}
+ if root.page==4:Panel{y:94px;height:area.height - 118px;
+ Label{x:20px;y:12px;height:34px;font-size:17px;text:"50 pekerjaan terakhir";}
+ if root.history.length==0:Hint{horizontal-alignment:center;text:"Belum ada pekerjaan kompresi atau dekompresi.";}
+ ListView{x:20px;y:56px;height:parent.height - 72px;width:parent.width - 40px;
+ for job in root.history:Rectangle{height:88px;Label{height:26px;font-weight:600;text:job.name;}Hint{y:26px;height:56px;vertical-alignment:top;wrap:word-wrap;text:job.meta;}}}}
+ if root.page==5:Action{y:100px;width:280px;caption:root.reduce ? "Gerak dikurangi · Aktif" : "Gerak dikurangi · Nonaktif";run=>{root.reduce=!root.reduce;}}
+ if root.page==6:Label{y:96px;height:150px;wrap:word-wrap;text:"GameSqueeze   /   0.1.0\n\nFolder manual tersimpan di SQLite lokal. File yang tidak dapat dibaca atau berupa reparse point tidak dihitung.\n\nUji kompresi hanya menggunakan salinan. Kompresi instalasi terbatas pada arsip aset game.";}
  }
- if root.detail!="":Rectangle{background:#99000000;TouchArea{clicked=>{root.detail="";}}
+ if root.detail!="":Rectangle{background:#99000000;TouchArea{}
  Panel{x:parent.width - 430px;width:430px;TouchArea{}
  Label{x:24px;y:24px;height:38px;width:380px;font-size:20px;font-weight:600;text:root.heading;}
- Label{x:24px;y:72px;width:380px;height:parent.height - 152px;vertical-alignment:top;wrap:char-wrap;text:root.detail;}
- Action{x:24px;y:parent.height - 66px;width:382px;caption:"Tutup";run=>{root.detail="";}}
+ Label{x:24px;y:68px;width:380px;height:parent.height - 270px;vertical-alignment:top;wrap:char-wrap;text:root.message!="" ? root.message : root.detail;}
+ if !root.running && !root.reviewing && !root.finished:Rectangle{y:parent.height - 188px;height:118px;
+ for m[i] in ["XPRESS4K","LZX","XPRESS8K","XPRESS16K"]:Action{x:24px + i*97px;width:94px;caption:m;selected:root.method==i;busy:root.busy;run=>{root.method=i;}}
+ Action{x:24px;y:54px;width:185px;caption:"Tinjau kompresi";primary:true;busy:root.busy || !root.chosen.can;run=>{root.review(root.chosen.key,root.method);}}
+ Action{x:218px;y:54px;width:188px;caption:"Tinjau dekompresi";busy:root.busy || !root.chosen.restore;run=>{root.review(root.chosen.key,-1);}}
+ }
+ if root.reviewing:Action{x:24px;y:parent.height - 124px;width:382px;caption:"Setujui dan mulai";primary:true;run=>{root.paused=false;root.stopping=false;root.start();}}
+ if root.running:Rectangle{x:24px;y:parent.height - 132px;width:382px;height:108px;
+ Rectangle{height:9px;background:#303a48;border-radius:5px;Rectangle{width:parent.width*root.progress;background:#55dfb2;border-radius:5px;}}
+ Action{y:32px;width:184px;caption:root.paused ? "Lanjut" : "Jeda";busy:root.stopping;run=>{root.paused=!root.paused;root.control(root.paused ? 1 : 0);}}
+ Action{x:194px;y:32px;width:188px;caption:root.stopping ? "Menghentikan…" : "Batalkan";busy:root.stopping;run=>{root.stopping=true;root.control(2);}}
+ }
+ if !root.running:Action{x:24px;y:parent.height - 66px;width:382px;caption:root.reviewing ? "Batal" : "Tutup";busy:root.busy && !root.finished;run=>{root.message="";root.finished=false;root.reviewing=false;root.detail="";}}
  }}
 }

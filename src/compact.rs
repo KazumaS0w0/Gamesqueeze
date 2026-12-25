@@ -27,7 +27,7 @@ use windows_sys::Win32::{Storage::FileSystem::*, System::SystemInformation::GetS
 fn wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain([0]).collect()
 }
-fn probe(p: &Path) -> io::Result<Option<&'static str>> {
+pub(crate) fn probe(p: &Path) -> io::Result<Option<&'static str>> {
     let mut info = [0u32; 64];
     let mut length = std::mem::size_of_val(&info) as u32;
     let (mut ext, mut provider) = (0, 0);

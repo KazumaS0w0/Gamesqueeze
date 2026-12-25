@@ -1,0 +1,551 @@
+use crate::compact::{MODES, probe};
+use std::{
+    fs::{self, File},
+    io,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    path::Path,
+};
+use windows_sys::Win32::{
+    Storage::FileSystem::*,
+    System::{IO::DeviceIoControl, Ioctl::FSCTL_DELETE_EXTERNAL_BACKING},
+};
+#[test]
+#[ignore = "NTFS local only"]
+fn os_handle() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("world.pak");
+    let data = vec![88; 1024 * 1024];
+    fs::write(&p, &data).unwrap();
+    for m in MODES {
+        for mode in [Some(m), None] {
+            let f = File::options()
+                .read(true)
+                .write(false)
+                .share_mode(FILE_SHARE_READ)
+                .open(&p)
+                .unwrap();
+            change(&f, mode).unwrap();
+            drop(f);
+            assert_eq!(probe(&p).unwrap(), mode);
+            assert_eq!(fs::read(&p).unwrap(), data);
+        }
+    }
+}
+
+fn change(file: &File, method: Option<&str>) -> io::Result<()> {
+    // The checked file stays open throughout synchronous Windows I/O.
+    let h = file.as_raw_handle();
+    if let Some(m) = method {
+        let alg = MODES
+            .iter()
+            .position(|v| *v == m)
+            .ok_or(io::Error::other("Metode tidak valid"))? as u32;
+        let hr =
+            unsafe { WofSetFileDataLocation(h, WOF_PROVIDER_FILE, (&alg as *const u32).cast(), 4) };
+        if hr < 0 {
+            return Err(io::Error::other(format!("WOF {hr:x}")));
+        }
+    } else {
+        let mut n = 0;
+        if unsafe {
+            DeviceIoControl(
+                h,
+                FSCTL_DELETE_EXTERNAL_BACKING,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut n,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn candidates() {
+    for p in [
+        "mods/world.pak",
+        "SaveGames/level.pak",
+        "data.sav",
+        "logs/data.pak",
+        "../secret.pak",
+        "file.exe",
+        "cache/foo.pak",
+        "AntiCheat/a.pak",
+    ] {
+        assert!(!eligible(Path::new(p), 65536))
+    }
+    assert!(!eligible(Path::new("a.pak"), 65535));
+    assert!(eligible(Path::new("Data/A.PAK"), 65536));
+}
+#[test]
+#[ignore = "NTFS local only"]
+fn os_review() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("assets.pak");
+    let data = vec![8; 1 << 20];
+    fs::write(&p, &data).unwrap();
+    fs::write(t.path().join("user.sav"), &data).unwrap();
+    let g = crate::catalog::inspect(t.path());
+    assert_eq!(g.eligible, 1048576);
+    assert_eq!(g.candidates, 1);
+    assert_eq!(g.wof, 0);
+    change(&File::open(&p).unwrap(), Some("LZX")).unwrap();
+    let g = crate::catalog::inspect(t.path());
+    assert_eq!(g.candidates, 0);
+    assert_eq!(g.wof, 1);
+    assert_eq!(g.size, 2097152);
+    assert_eq!(fs::read(p).unwrap(), data);
+}
+
+pub fn eligible(rel: &Path, len: u64) -> bool {
+    len >= 65536
+        && rel.components().all(|part| {
+            matches!(part, std::path::Component::Normal(_))
+                && part.as_os_str().to_str().is_some_and(|s| {
+                    let n = s.to_lowercase();
+                    ![
+                        "save",
+                        "mod",
+                        "cache",
+                        "log",
+                        "anticheat",
+                        "anti-cheat",
+                        "battleye",
+                        "config",
+                        "profile",
+                        ":",
+                    ]
+                    .iter()
+                    .any(|key| n.contains(key))
+                })
+        })
+        && rel.extension().and_then(|x| x.to_str()).is_some_and(|ext| {
+            [
+                "pak", "ucas", "utoc", "vpk", "bundle", "assets", "bsa", "ba2",
+            ]
+            .iter()
+            .any(|v| ext.eq_ignore_ascii_case(v))
+        })
+}
+pub fn ordinary(attrs: u32) -> bool {
+    attrs
+        & (FILE_ATTRIBUTE_REPARSE_POINT
+            | FILE_ATTRIBUTE_ENCRYPTED
+            | FILE_ATTRIBUTE_COMPRESSED
+            | FILE_ATTRIBUTE_SPARSE_FILE
+            | FILE_ATTRIBUTE_READONLY
+            | FILE_ATTRIBUTE_HIDDEN
+            | FILE_ATTRIBUTE_SYSTEM
+            | FILE_ATTRIBUTE_OFFLINE)
+        == 0
+}
+
+use rusqlite::{Connection, params};
+use std::{
+    os::windows::{ffi::OsStrExt, fs::MetadataExt},
+    path::PathBuf,
+    sync::atomic::{AtomicU8, Ordering},
+};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+#[test]
+#[ignore = "NTFS local only"]
+fn os_lifecycle() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("Example");
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let p = root.join("assets.pak");
+    let other = root.join("external.pak");
+    let data = vec![8; 1 << 20];
+    fs::write(&p, &data).unwrap();
+    fs::write(&other, &data).unwrap();
+    change(&File::open(&other).unwrap(), Some("LZX")).unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    let control = AtomicU8::new(0);
+    let plan = prepare(&db, &root, Some("XPRESS8K")).unwrap();
+    assert_eq!(plan.items.len(), 1);
+    assert_eq!(run(&mut db, plan, &control, |_, _| {}).unwrap(), 1);
+    assert_eq!(probe(&p).unwrap(), Some("XPRESS8K"));
+    let undo = prepare(&db, &root, None).unwrap();
+    assert_eq!(undo.items.len(), 1);
+    run(&mut db, undo, &control, |_, _| {}).unwrap();
+    assert_eq!(probe(&p).unwrap(), None);
+    assert_eq!(fs::read(&p).unwrap(), data);
+    assert_eq!(probe(&other).unwrap(), Some("LZX"));
+    let stale = prepare(&db, &root, Some("LZX")).unwrap();
+    fs::write(&p, b"updated").unwrap();
+    assert!(run(&mut db, stale, &control, |_, _| {}).is_err());
+    assert_eq!(fs::read(&p).unwrap(), b"updated");
+}
+
+#[derive(PartialEq)]
+struct Item {
+    path: PathBuf,
+    id: String,
+    len: u64,
+    time: i64,
+    before: Option<&'static str>,
+}
+pub struct Plan {
+    root: PathBuf,
+    key: String,
+    method: Option<&'static str>,
+    items: Vec<Item>,
+}
+impl Plan {
+    pub fn count(&self) -> usize {
+        self.items.len()
+    }
+    pub fn total(&self) -> u128 {
+        self.items.iter().map(|x| x.len as u128).sum()
+    }
+}
+fn bytes(p: &Path) -> Vec<u8> {
+    p.as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+fn wide(p: &Path) -> Vec<u16> {
+    p.as_os_str().encode_wide().chain([0]).collect()
+}
+fn identity(f: &File) -> Result<String> {
+    let mut b = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut b) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if b.nNumberOfLinks != 1 && !f.metadata()?.is_dir() {
+        return Err("Hardlink tidak diizinkan".into());
+    }
+    Ok(format!(
+        "{}:{}:{}",
+        b.dwVolumeSerialNumber, b.nFileIndexHigh, b.nFileIndexLow
+    ))
+}
+fn check_root(p: &Path) -> Result<String> {
+    let s = p.to_str().ok_or("Path tidak didukung")?.to_lowercase();
+    if !s.starts_with(r"\\?\")
+        || s.as_bytes().get(5) != Some(&b':')
+        || p.file_name().is_none()
+        || p.canonicalize()? != p
+        || p.components().any(|c| {
+            matches!(
+                c.as_os_str().to_string_lossy().to_lowercase().as_str(),
+                "windows"
+                    | "windowsapps"
+                    | "system volume information"
+                    | "$recycle.bin"
+                    | "system32"
+            )
+        })
+        || matches!(
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_lowercase()
+                .as_str(),
+            "users"
+                | "steamapps"
+                | "common"
+                | "steam"
+                | "epic games"
+                | "program files"
+                | "program files (x86)"
+                | "games"
+                | "programdata"
+        )
+    {
+        return Err("Pilih folder satu game pada drive lokal".into());
+    }
+    for name in ["USERPROFILE", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(v) = std::env::var_os(name)
+            && let Ok(dir) = PathBuf::from(v).canonicalize()
+            && dir.starts_with(p)
+        {
+            return Err("Folder dilindungi".into());
+        }
+    }
+    let drive = wide(p.ancestors().last().ok_or("Drive salah")?);
+    let mut fmt = [0u16; 32];
+    let null = std::ptr::null_mut();
+    if unsafe { GetDriveTypeW(drive.as_ptr()) } != 3
+        || unsafe {
+            GetVolumeInformationW(
+                drive.as_ptr(),
+                null,
+                0,
+                null.cast(),
+                null.cast(),
+                null.cast(),
+                fmt.as_mut_ptr(),
+                32,
+            )
+        } == 0
+        || fmt[..5] != [78, 84, 70, 83, 0]
+    {
+        return Err("Butuh drive NTFS lokal".into());
+    }
+    let dir = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(p)?;
+    identity(&dir)
+}
+fn checked(path: &Path) -> Result<(File, Item)> {
+    // A writable open can itself detach WOF. Use a read handle denying delete/write sharing.
+    let f = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
+    let mut target = vec![0u16; 32768];
+    let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle(), target.as_mut_ptr(), 32768, 0) }
+        as usize;
+    if n == 0 || n >= target.len() || target[..=n] != wide(path) {
+        return Err("Target berubah".into());
+    }
+    let m = f.metadata()?;
+    let before = probe(path)?;
+    if !m.is_file() || before.is_none() && !ordinary(m.file_attributes()) {
+        return Err("Atribut tidak aman".into());
+    }
+    let item = Item {
+        path: path.into(),
+        id: identity(&f)?,
+        len: m.len(),
+        time: m.last_write_time() as i64,
+        before,
+    };
+    Ok((f, item))
+}
+fn available(root: &Path, need: u128) -> Result<()> {
+    let mut free = 0;
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            wide(root).as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || u128::from(free) < need + (512 << 20)
+    {
+        return Err("Ruang kosong tidak cukup atau tidak terukur".into());
+    }
+    Ok(())
+}
+fn cost(n: u64) -> u128 {
+    u128::from(n).div_ceil(65536) * 65536
+}
+pub fn prepare(db: &Connection, root: &Path, method: Option<&'static str>) -> Result<Plan> {
+    let key = check_root(root)?;
+    idle(root)?;
+    let mut dirs = vec![root.to_owned()];
+    let mut items = vec![];
+    while let Some(dir) = dirs.pop() {
+        for ent in fs::read_dir(dir)? {
+            let path = ent?.path();
+            let rel = path.strip_prefix(root)?;
+            let m = fs::symlink_metadata(&path)?;
+            let attr = m.file_attributes();
+            if m.is_dir() {
+                if attr & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err("Junction tidak didukung".into());
+                }
+                dirs.push(path);
+                continue;
+            }
+            if method.is_some()
+                && path.file_name().is_some_and(|n| {
+                    n.eq_ignore_ascii_case("dstorage.dll")
+                        || n.eq_ignore_ascii_case("dstoragecore.dll")
+                })
+            {
+                return Err("Indikasi DirectStorage: kompresi ditunda".into());
+            }
+            if method.is_some() {
+                if !eligible(rel, m.len()) || !ordinary(attr) {
+                    continue;
+                }
+            } else if !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE game=? AND rel=? AND owned=1)",
+                params![key, bytes(rel)],
+                |r| r.get::<_, bool>(0),
+            )? {
+                continue;
+            }
+            let (_, item) = checked(&path)?;
+            if method.is_some()&&item.before.is_none()||method.is_none()&&item.before.is_some()&&db.query_row("SELECT EXISTS(SELECT 1 FROM files WHERE game=? AND fid=? AND rel=? AND owned=1 AND logical=? AND mtime=? AND method=?)",params![key,item.id,bytes(rel),i64::try_from(item.len)?,item.time,item.before],|r|r.get::<_,bool>(0))?{items.push(item)}
+        }
+    }
+    items.sort_by(|a, b| a.path.cmp(&b.path));
+    if items.is_empty() {
+        return Err("Tidak ada aset yang memenuhi syarat".into());
+    }
+    if method.is_none() {
+        available(root, items.iter().map(|i| cost(i.len)).sum())?
+    }
+    Ok(Plan {
+        root: root.into(),
+        key,
+        method,
+        items,
+    })
+}
+pub fn run(
+    db: &mut Connection,
+    plan: Plan,
+    control: &AtomicU8,
+    progress: impl Fn(usize, usize),
+) -> Result<usize> {
+    let Plan {
+        root,
+        key,
+        method,
+        items,
+    } = plan;
+    let current = prepare(db, &root, method)?;
+    if current.key != key || current.items != items {
+        return Err("Game berubah. Pindai ulang.".into());
+    }
+    db.execute(
+        "INSERT OR IGNORE INTO games(id,root,title,aliases,status) VALUES(?,?,?,'[]','local')",
+        params![
+            key,
+            bytes(&root),
+            root.file_name().unwrap().to_string_lossy()
+        ],
+    )?;
+    db.execute("INSERT INTO jobs(game,batch,action,method,state,started) VALUES(?,'single',?,?,'started',unixepoch())",params![key,if method.is_some(){"Kompresi"}else{"Dekompresi"},method])?;
+    let job = db.last_insert_rowid();
+    let result = (|| -> Result<usize> {
+        let mut remaining = if method.is_none() {
+            items.iter().map(|i| cost(i.len)).sum()
+        } else {
+            0
+        };
+        for (idx, item) in items.iter().enumerate() {
+            while control.load(Ordering::Acquire) == 1 {
+                std::thread::sleep(std::time::Duration::from_millis(100))
+            }
+            if control.load(Ordering::Acquire) == 2 {
+                return Err("Dibatalkan setelah file aktif".into());
+            }
+            idle(&root)?;
+            available(&root, remaining)?;
+            if method.is_none() {
+                remaining -= cost(item.len)
+            }
+            let (f, now) = checked(&item.path)?;
+            if &now != item || check_root(&root)? != key {
+                return Err("Identitas berubah".into());
+            }
+            let rel = item.path.strip_prefix(&root)?;
+            db.execute(
+                "INSERT INTO events(job,at,fid,state,detail) VALUES(?,unixepoch(),?,'started',?)",
+                params![job, item.id, rel.to_string_lossy()],
+            )?;
+            change(&f, method)?;
+            let after = f.metadata()?;
+            if after.len() != item.len || identity(&f)? != item.id || probe(&item.path)? != method {
+                return Err("Verifikasi WOF gagal".into());
+            }
+            let tx = db.transaction()?;
+            tx.execute("INSERT OR REPLACE INTO files(game,fid,rel,logical,mtime,provider,method,owned,generation) VALUES(?,?,?,?,?,?,?,?,0)",params![key,item.id,bytes(rel),i64::try_from(item.len)?,after.last_write_time() as i64,if method.is_some(){"FILE"}else{"plain"},method,method.is_some()])?;
+            tx.execute(
+                "INSERT INTO events(job,at,fid,state,detail) VALUES(?,unixepoch(),?,'verified',?)",
+                params![job, item.id, rel.to_string_lossy()],
+            )?;
+            tx.commit()?;
+            progress(idx + 1, items.len());
+        }
+        Ok(items.len())
+    })();
+    db.execute(
+        "UPDATE jobs SET ended=unixepoch(),state=?,reason=? WHERE id=?",
+        params![
+            if result.is_ok() {
+                "Selesai"
+            } else {
+                "Terhenti"
+            },
+            result.as_ref().err().map(|e| e.to_string()),
+            job
+        ],
+    )?;
+    result
+}
+
+#[test]
+fn busy_process() {
+    let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+    assert!(idle(exe.parent().unwrap()).is_err());
+}
+#[test]
+#[ignore = "NTFS"]
+fn os_cancel() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    for n in ["a.pak", "b.pak"] {
+        fs::write(root.join(n), vec![1; 1048576]).unwrap()
+    }
+    let c = AtomicU8::new(0);
+    let plan = prepare(&db, &root, Some("LZX")).unwrap();
+    assert!(run(&mut db, plan, &c, |_, _| c.store(2, Ordering::Release)).is_err());
+    assert_eq!(probe(&root.join("a.pak")).unwrap(), Some("LZX"));
+    assert_eq!(probe(&root.join("b.pak")).unwrap(), None);
+}
+
+fn idle(root: &Path) -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::{Diagnostics::ToolHelp::*, Threading::*},
+    };
+    let prefix = format!("{}\\", root.display())
+        .trim_start_matches(r"\\?\")
+        .to_lowercase();
+    // All owned handles are closed before leaving the snapshot walk.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut proc = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snap, &mut proc);
+        let mut busy = more == 0;
+        let mut buf = vec![0u16; 32768];
+        while more != 0 {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, proc.th32ProcessID);
+            if !h.is_null() {
+                let mut n = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n);
+                CloseHandle(h);
+                if ok != 0
+                    && String::from_utf16_lossy(&buf[..n as usize])
+                        .to_lowercase()
+                        .starts_with(&prefix)
+                {
+                    busy = true;
+                    break;
+                }
+            }
+            more = Process32NextW(snap, &mut proc);
+        }
+        CloseHandle(snap);
+        if busy {
+            return Err("Tutup game sebelum melanjutkan".into());
+        }
+    }
+    Ok(())
+}

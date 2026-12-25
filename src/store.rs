@@ -24,11 +24,22 @@ fn newer_schema() {
 }
 
 pub fn load(add: Option<&Path>) -> Result<Vec<PathBuf>> {
+    folders(&location()?, add)
+}
+pub fn connect() -> Result<Connection> {
+    let db = Connection::open_with_flags(location()?, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.execute_batch("PRAGMA foreign_keys=ON")?;
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 1 {
+        return Err("Versi database tidak cocok".into());
+    }
+    Ok(db)
+}
+fn location() -> Result<PathBuf> {
     let root =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA tidak ditemukan")?)
             .join("GameSqueeze");
     std::fs::create_dir_all(&root)?;
-    folders(&root.join("library.db"), add)
+    Ok(root.join("library.db"))
 }
 fn folders(file: &Path, add: Option<&Path>) -> Result<Vec<PathBuf>> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -67,4 +78,19 @@ fn folders(file: &Path, add: Option<&Path>) -> Result<Vec<PathBuf>> {
     }
     tx.commit()?;
     Ok(paths)
+}
+#[test]
+fn history_order() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    db.execute_batch("INSERT INTO games(id,root,title,aliases,status) VALUES('x',x'01','Example','[]','local');INSERT INTO jobs(game,batch,action,state,started) VALUES('x','single','Kompresi','Selesai',1),('x','single','Dekompresi','Terhenti',2)").unwrap();
+    let rows = history(&db).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].1.contains("Dekompresi"));
+}
+pub fn history(db: &Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt=db.prepare("SELECT title, datetime(j.started,'unixepoch','localtime') || '   ·   ' || action || '   ' || coalesce(method,'') || '   ·   ' || CASE WHEN state='started' THEN 'Belum terverifikasi' ELSE state END || '   ·   ' || (SELECT count(*) FROM events WHERE job=j.id AND state='verified') || ' file' || coalesce('   ·   ' || reason,'') FROM jobs j JOIN games g ON g.id=j.game ORDER BY j.id DESC LIMIT 50")?;
+    Ok(stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
 }

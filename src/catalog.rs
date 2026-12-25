@@ -9,6 +9,9 @@ pub struct Game {
     pub platform: String,
     pub drive: String,
     pub size: u128,
+    pub eligible: u128,
+    pub candidates: usize,
+    pub wof: usize,
     pub hints: Vec<String>,
     pub incomplete: bool,
     pub path: PathBuf,
@@ -49,7 +52,12 @@ pub fn inspect(path: &Path) -> Game {
             g.incomplete = true;
             continue;
         };
-        if m.file_attributes() & 0x400 != 0 {
+        if m.file_attributes() & 0x400 != 0 || m.file_attributes() & 0x200 != 0 {
+            if !m.is_dir() && matches!(crate::compact::probe(&p), Ok(Some(_))) {
+                g.wof += 1;
+                g.size += m.len() as u128;
+                continue;
+            }
             g.incomplete = true;
             continue;
         }
@@ -67,6 +75,19 @@ pub fn inspect(path: &Path) -> Game {
             }
         } else if m.is_file() {
             g.size += m.len() as u128;
+            if crate::engine::ordinary(m.file_attributes())
+                && p.strip_prefix(path)
+                    .is_ok_and(|r| crate::engine::eligible(r, m.len()))
+            {
+                match crate::compact::probe(&p) {
+                    Ok(None) => {
+                        g.eligible += m.len() as u128;
+                        g.candidates += 1
+                    }
+                    Ok(Some(_)) => g.wof += 1,
+                    Err(_) => g.incomplete = true,
+                }
+            }
             if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
                 ["dstorage.dll", "dstoragecore.dll"]
                     .iter()
