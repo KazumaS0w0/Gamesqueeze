@@ -28,6 +28,18 @@ export component DetailReviewDrawer inherits Rectangle {
     callback close();
 
     background: #99000000;
+    FocusScope {
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape && !root.busy {
+                root.close();
+                return accept;
+            }
+            if e.text == Key.Tab {
+                return accept;
+            }
+            return reject;
+        }
+    }
     TouchArea {
         clicked => {
             if !root.busy {

@@ -231,6 +231,98 @@ fn j14_notify() {
     assert!(!should_notify(true, 3));
 }
 
+pub fn notify_balloon(title: &str, body: &str) {
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::{
+            Shell::{
+                NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+                Shell_NotifyIconW,
+            },
+            WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE},
+        },
+    };
+    let title = title.to_owned();
+    let body = body.to_owned();
+    std::thread::spawn(move || {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let hwnd: HWND = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return;
+        }
+        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = hwnd;
+        data.uID = 0x4753;
+        data.uFlags = NIF_INFO | NIF_TIP;
+        data.dwInfoFlags = NIIF_INFO;
+        for (dst, ch) in data.szTip.iter_mut().zip("GameSqueeze".encode_utf16()) {
+            *dst = ch;
+        }
+        for (dst, ch) in data.szInfoTitle.iter_mut().zip(title.encode_utf16()) {
+            *dst = ch;
+        }
+        for (dst, ch) in data.szInfo.iter_mut().zip(body.encode_utf16()) {
+            *dst = ch;
+        }
+        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
+        if added {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &data);
+            }
+        }
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+    });
+}
+
+pub fn register_taskbar_restart_message() -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+    let msg: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+    unsafe { RegisterWindowMessageW(msg.as_ptr()) }
+}
+
+#[test]
+fn f09_restart_msg() {
+    assert_ne!(register_taskbar_restart_message(), 0);
+}
+
+fn motion_mode(db: &rusqlite::Connection, update: Option<i32>) -> rusqlite::Result<i32> {
+    if let Some(m @ 0..=2) = update {
+        db.execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('motion_mode',?)",
+            [m.to_string()],
+        )?;
+    }
+    db.query_row(
+        "SELECT coalesce((SELECT value FROM settings WHERE key='motion_mode'),'0')",
+        [],
+        |r| {
+            Ok(r.get::<_, String>(0)?
+                .parse::<i32>()
+                .unwrap_or(0)
+                .clamp(0, 2))
+        },
+    )
+}
+
 fn default_method(db: &rusqlite::Connection, update: Option<i32>) -> rusqlite::Result<i32> {
     if let Some(m @ 0..=3) = update {
         db.execute(
@@ -320,12 +412,23 @@ fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::erro
         )? && ui.get_supported(),
     );
     ui.set_system_reduce(system_reduce());
-    ui.set_reduce(pref(
+    let mm = motion_mode(
         &db,
-        "reduce_motion",
-        false,
-        (update == Some(2)).then(|| !ui.get_reduce()),
-    )?);
+        update.filter(|i| (21..=23).contains(i)).map(|i| i - 21),
+    )?;
+    ui.set_motion_mode(mm);
+    ui.set_reduce(if mm == 2 {
+        true
+    } else if mm == 1 {
+        false
+    } else {
+        pref(
+            &db,
+            "reduce_motion",
+            false,
+            (update == Some(2)).then(|| !ui.get_reduce()),
+        )?
+    });
     ui.set_autostart(startup((update == Some(0)).then(|| !ui.get_autostart()))?);
     Ok(())
 }
@@ -421,12 +524,13 @@ fn exit(u: &AppWindow) {
     save_window_bounds(u);
     if u.get_running() || u.get_testing() || u.get_analyzing() {
         u.invoke_reveal();
-        u.set_notice("Tunggu proses selesai atau batalkan pekerjaan sebelum keluar.".into())
+        u.set_exit_confirm_open(true);
     } else {
         let _ = slint::quit_event_loop();
     }
 }
 pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), PlatformError> {
+    let _taskbar_msg = register_taskbar_restart_message();
     let tray = DesktopTray::new().ok().filter(|t| t.show().is_ok());
     let supported = tray.is_some();
     ui.set_supported(supported);
@@ -448,6 +552,7 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
             }
             let _ = u.show();
             u.set_in_tray(false);
+            u.set_minimized(false);
             u.window().set_minimized(false);
             if first.replace(false) && u.get_scan_on_open() {
                 u.invoke_scan(false);
@@ -472,6 +577,15 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
             save_window_bounds(&u);
             if supported && u.get_minimize() {
                 u.set_in_tray(true);
+                if let Ok(db) = store::connect()
+                    && !pref(&db, "first_tray_hint", false, None).unwrap_or(true)
+                {
+                    let _ = pref(&db, "first_tray_hint", false, Some(true));
+                    notify_balloon(
+                        "GameSqueeze berjalan di system tray",
+                        "Klik ikon tray untuk membuka kembali, atau klik kanan → Keluar untuk menutup.",
+                    );
+                }
                 return CloseRequestResponse::HideWindow;
             }
             exit(&u)

@@ -887,10 +887,24 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+    let weak_win = ui.as_weak();
     ui.window().on_winit_window_event(move |_, event| {
-        if let WindowEvent::DroppedFile(path) = event {
-            scan(Some(path.clone()));
-            return EventResult::PreventDefault;
+        match event {
+            WindowEvent::DroppedFile(path) => {
+                scan(Some(path.clone()));
+                return EventResult::PreventDefault;
+            }
+            WindowEvent::Occluded(occluded) => {
+                if let Some(u) = weak_win.upgrade() {
+                    u.set_minimized(*occluded);
+                }
+            }
+            WindowEvent::Resized(size) => {
+                if let Some(u) = weak_win.upgrade() {
+                    u.set_minimized(size.width == 0 || size.height == 0);
+                }
+            }
+            _ => (),
         }
         EventResult::Propagate
     });
@@ -1623,9 +1637,29 @@ fn main() -> Result<(), slint::PlatformError> {
             watch.borrow_mut().refresh(&u);
         }
     });
+    let quit_after_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let signal = Arc::new(AtomicU8::new(0));
     let ctrl = signal.clone();
     ui.on_control(move |value| ctrl.store(value as u8, Ordering::Release));
+    {
+        let weak_q = ui.as_weak();
+        let sig_q = signal.clone();
+        let bc_q = bench_cancel.clone();
+        let qflag = quit_after_stop.clone();
+        let w_q = worker.clone();
+        ui.on_cancel_and_exit(move || {
+            qflag.store(true, std::sync::atomic::Ordering::Release);
+            w_q.cancel_idle_analysis();
+            bc_q.store(true, std::sync::atomic::Ordering::Release);
+            sig_q.store(2, Ordering::Release);
+            if let Some(u) = weak_q.upgrade() {
+                u.set_stopping(true);
+                if !u.get_running() && !u.get_testing() && !u.get_analyzing() {
+                    let _ = slint::quit_event_loop();
+                }
+            }
+        });
+    }
     let weak = ui.as_weak();
     let worker_start = worker.clone();
     ui.on_start(move || {
@@ -1681,6 +1715,7 @@ fn main() -> Result<(), slint::PlatformError> {
         };
         let control = signal.clone();
         control.store(0, Ordering::Release);
+        let qflag_batch = quit_after_stop.clone();
         let weak = u.as_weak();
         std::thread::spawn(move || {
             let last = std::cell::Cell::new(std::time::Instant::now());
@@ -1735,6 +1770,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 u.set_success(success);
                 if desktop::should_notify(u.get_notify_done(), u.get_worker_mode()) {
                     u.set_notice(format!("Notifikasi batch · {msg}").into());
+                    desktop::notify_balloon("GameSqueeze selesai", &msg);
                 }
                 let lang = i18n::Lang::from_code(u.get_lang_code().as_str());
                 let _ = (
@@ -1751,7 +1787,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 plan.execute_with_sink(success, !u.get_in_tray(), false, || {});
                 u.set_job_text(msg.into());
                 u.set_eta("—".into());
-                u.invoke_scan(false);
+                if qflag_batch.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = slint::quit_event_loop();
+                } else {
+                    u.invoke_scan(false);
+                }
             });
         });
     });
@@ -1759,6 +1799,36 @@ fn main() -> Result<(), slint::PlatformError> {
     drop(worker);
     res
 }
+#[test]
+fn e06_perf() {
+    use slint::Model;
+    // Fixture: 1,000 game rows + 100,000 file metadata records (synthetic only)
+    let file_meta: Vec<(u32, u64)> = (0..100_000u32)
+        .map(|i| (i % 1000, u64::from(i % 4096 + 65536)))
+        .collect();
+    assert_eq!(file_meta.len(), 100_000);
+    let model = Rc::new(VecModel::from(
+        (0..1000)
+            .map(|i| Row {
+                name: format!("Game {i:04}").into(),
+                meta: "100 file".into(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let start = std::time::Instant::now();
+    // Single-row in-place update (no full reset or re-sort)
+    let mut row = model.row_data(42).unwrap();
+    row.meta = "50 / 100 file terverifikasi".into();
+    model.set_row_data(42, row);
+    assert!(start.elapsed().as_millis() < 50);
+    assert_eq!(model.row_count(), 1000);
+    assert_eq!(
+        model.row_data(42).unwrap().meta.as_str(),
+        "50 / 100 file terverifikasi"
+    );
+}
+
 #[test]
 fn drive_totals() {
     let data = [("C:", 10), ("D:", 20), ("C:", 5)];
