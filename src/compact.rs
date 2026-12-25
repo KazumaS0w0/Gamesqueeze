@@ -20,11 +20,8 @@ fn os_roundtrip() {
     }
 }
 
-use std::os::windows::{
-    ffi::{OsStrExt, OsStringExt},
-    process::CommandExt,
-};
-use windows_sys::Win32::{Storage::FileSystem::*, System::SystemInformation::GetSystemDirectoryW};
+use std::os::windows::ffi::OsStrExt;
+use windows_sys::Win32::Storage::FileSystem::*;
 fn wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain([0]).collect()
 }
@@ -60,7 +57,7 @@ pub(crate) fn probe(p: &Path) -> io::Result<Option<&'static str>> {
         .map(Some)
         .ok_or(io::Error::other("Unknown method"))
 }
-// Private: only call on a file created by us inside a scratch directory.
+#[cfg(test)]
 pub(crate) fn arguments(p: &Path, method: Option<&str>) -> io::Result<[std::ffi::OsString; 4]> {
     let (a, b) = match method {
         Some(m) if MODES.contains(&m) => ("/C", format!("/EXE:{m}")),
@@ -70,7 +67,10 @@ pub(crate) fn arguments(p: &Path, method: Option<&str>) -> io::Result<[std::ffi:
     Ok([a.into(), b.into(), "/Q".into(), p.as_os_str().to_owned()])
 }
 
+#[cfg(test)]
 fn apply(p: &Path, method: Option<&str>) -> io::Result<()> {
+    use std::os::windows::{ffi::OsStringExt, process::CommandExt};
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buf = [0u16; 512];
     let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
     if n == 0 || n >= buf.len() {
@@ -146,6 +146,30 @@ pub fn samples_cancellable(
     modes: &[&'static str],
     cancel: &std::sync::atomic::AtomicBool,
 ) -> io::Result<Vec<Measurement>> {
+    let d = scratch_dir()?;
+    let res = samples_in_dir(src, modes, cancel, d.path(), true);
+    let _ = d.close();
+    res
+}
+
+/// Fast scratch estimation using a caller-owned shared TempDir and WofSetFileDataLocation
+/// handle API (no compact.exe child process spawn, no redundant 1 MiB readback).
+pub fn samples_for_estimate(
+    src: &Path,
+    modes: &[&'static str],
+    cancel: &std::sync::atomic::AtomicBool,
+    scratch_root: &Path,
+) -> io::Result<Vec<Measurement>> {
+    samples_in_dir(src, modes, cancel, scratch_root, false)
+}
+
+fn samples_in_dir(
+    src: &Path,
+    modes: &[&'static str],
+    cancel: &std::sync::atomic::AtomicBool,
+    scratch_root: &Path,
+    verify_content: bool,
+) -> io::Result<Vec<Measurement>> {
     use std::io::{Read, Seek, SeekFrom};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::sync::atomic::Ordering;
@@ -158,7 +182,7 @@ pub fn samples_cancellable(
         .open(src)?;
     let m = f.metadata()?;
     if !m.is_file()
-        || m.len() < 1048576
+        || m.len() < 1_048_576
         || m.file_attributes()
             & (FILE_ATTRIBUTE_REPARSE_POINT
                 | FILE_ATTRIBUTE_ENCRYPTED
@@ -169,36 +193,55 @@ pub fn samples_cancellable(
     {
         return Err(io::Error::other("Pilih file data biasa minimal 1 MiB"));
     }
-    f.seek(SeekFrom::Start((m.len() - 1048576) / 2))?;
-    let mut data = vec![0; 1048576];
+    f.seek(SeekFrom::Start((m.len() - 1_048_576) / 2))?;
+    let mut data = vec![0; 1_048_576];
     f.read_exact(&mut data)?;
-    let d = scratch_dir()?;
     let mut results = vec![];
     for &mode in modes {
         if cancel.load(Ordering::Acquire) {
-            let _ = d.close();
             return Err(io::Error::other(
                 "Uji dibatalkan; salinan sementara dibersihkan",
             ));
         }
-        let file = d.path().join(format!("{mode}.bin"));
+        let file = scratch_root.join(format!("{mode}.bin"));
         std::fs::write(&file, &data)?;
         let start = std::time::Instant::now();
-        apply(&file, Some(mode))?;
+        let handle = std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&file)?;
+        let wof_res = crate::engine::apply_wof_handle(&handle, Some(mode));
+        drop(handle);
         let micros = start.elapsed().as_micros().max(1) as u64;
-        let actual = probe(&file)?;
-        if actual != Some(mode) || std::fs::read(&file)? != data {
-            return Err(io::Error::other(
-                "Metode atau isi salinan tidak terverifikasi",
-            ));
-        }
-        let size = unsafe { GetCompressedFileSizeW(wide(&file).as_ptr(), std::ptr::null_mut()) };
-        if size == 0 || size == u32::MAX {
-            return Err(io::Error::other(format!("Ukuran tidak valid: {size}")));
-        }
+        let size = match wof_res {
+            Ok(()) => {
+                let actual = probe(&file)?;
+                if actual != Some(mode) || (verify_content && std::fs::read(&file)? != data) {
+                    let _ = std::fs::remove_file(&file);
+                    return Err(io::Error::other(
+                        "Metode atau isi salinan tidak terverifikasi",
+                    ));
+                }
+                let measured =
+                    unsafe { GetCompressedFileSizeW(wide(&file).as_ptr(), std::ptr::null_mut()) };
+                if measured == 0 || measured == u32::MAX {
+                    let _ = std::fs::remove_file(&file);
+                    return Err(io::Error::other(format!("Ukuran tidak valid: {measured}")));
+                }
+                measured
+            }
+            Err(_) if matches!(probe(&file), Ok(None)) => {
+                // WOF rejected compression as not beneficial (incompressible asset): 0% savings.
+                1_048_576
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&file);
+                return Err(e);
+            }
+        };
+        let _ = std::fs::remove_file(&file);
         results.push(Measurement { mode, size, micros });
     }
-    d.close()?;
     Ok(results)
 }
 

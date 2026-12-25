@@ -25,6 +25,7 @@ fn newer_schema() {
 
 pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     db.execute_batch("PRAGMA foreign_keys=ON")?;
+    let _ = db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
     let tx = db.transaction()?;
     let ver = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
     match ver {
@@ -100,6 +101,53 @@ fn b01_store() {
             .unwrap();
         assert!(ok, "missing table {tbl}");
     }
+}
+
+/// Remove orphan duplicate `games` rows left by older builds that inserted raw UTF-8
+/// device paths as `games.id` during estimate caching. Preserves all rows with jobs/files.
+pub fn cleanup_corrupt_games(db: &Connection) -> rusqlite::Result<usize> {
+    db.execute(
+        "DELETE FROM samples WHERE game LIKE '\\\\?\\%'
+         AND game NOT IN (SELECT game FROM jobs)
+         AND game NOT IN (SELECT game FROM files)",
+        [],
+    )?;
+    db.execute(
+        "DELETE FROM ds_evidence WHERE game LIKE '\\\\?\\%'
+         AND game NOT IN (SELECT game FROM jobs)
+         AND game NOT IN (SELECT game FROM files)",
+        [],
+    )?;
+    db.execute(
+        "DELETE FROM games WHERE id LIKE '\\\\?\\%'
+         AND id NOT IN (SELECT game FROM jobs)
+         AND id NOT IN (SELECT game FROM files)",
+        [],
+    )
+}
+
+/// Persist all scanned games, DirectStorage evidence, and local-change alert deduplication
+/// in a single SQLite transaction instead of per-game autocommit fsyncs.
+pub fn save_scan_batch(
+    db: &mut Connection,
+    games: &[crate::catalog::Game],
+    generation: i64,
+    alert_opt_in: bool,
+) -> Result<Option<String>> {
+    let tx = db.transaction()?;
+    let mut alert_title: Option<String> = None;
+    for g in games {
+        save_game(&tx, g, generation)?;
+        crate::direct_storage::save_evidence(&tx, &g.id, generation, !g.incomplete, &g.hints)?;
+        if alert_title.is_none() && g.update_info.has_candidates() {
+            let fp = crate::estimate::fingerprint(&g.candidate_list);
+            if crate::updates::should_alert_change(&tx, alert_opt_in, &g.id, &fp).unwrap_or(false) {
+                alert_title = Some(g.title.clone());
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(alert_title)
 }
 
 pub fn save_game(db: &Connection, g: &crate::catalog::Game, generation: i64) -> Result<()> {
@@ -407,6 +455,7 @@ pub fn connect() -> Result<Connection> {
     let mut db =
         Connection::open_with_flags(location()?, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.execute_batch("PRAGMA foreign_keys=ON")?;
+    let _ = db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
     let ver = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
     if ver == 1 {
         migrate(&mut db)?;

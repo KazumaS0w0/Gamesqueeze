@@ -32,6 +32,10 @@ fn os_handle() {
     }
 }
 
+pub(crate) fn apply_wof_handle(file: &File, method: Option<&str>) -> io::Result<()> {
+    change(file, method)
+}
+
 fn change(file: &File, method: Option<&str>) -> io::Result<()> {
     // The checked file stays open throughout synchronous Windows I/O.
     let h = file.as_raw_handle();
@@ -1185,6 +1189,103 @@ pub fn batch(
     }
     Ok(done)
 }
+/// O(1) in-memory owned/restorable check matching SQLite `files(owned=1)` against the
+/// WOF entries already discovered during the current `catalog::inspect` walk (0 extra disk I/O).
+/// Actual compression/decompression still performs full handle validation in `prepare()`.
+pub fn managed_from_walk(
+    db: &Connection,
+    game_id: &str,
+    wof_files: &[crate::catalog::WofEntry],
+) -> Result<(bool, bool)> {
+    use std::collections::HashMap;
+    use std::os::windows::ffi::OsStringExt;
+    let owned = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM files WHERE game=? AND owned=1)",
+        [game_id],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if !owned {
+        return Ok((false, false));
+    }
+    if wof_files.is_empty() {
+        return Ok((true, false));
+    }
+    let by_fid: HashMap<&str, &crate::catalog::WofEntry> = wof_files
+        .iter()
+        .filter(|w| !w.fid.is_empty())
+        .map(|w| (w.fid.as_str(), w))
+        .collect();
+    let mut stmt =
+        db.prepare("SELECT rel,fid,logical,mtime,method FROM files WHERE game=? AND owned=1")?;
+    let mut rows = stmt.query([game_id])?;
+    while let Some(row) = rows.next()? {
+        let b: Vec<u8> = row.get(0)?;
+        let (chunks, tail) = b.as_chunks::<2>();
+        if !tail.is_empty() {
+            continue;
+        }
+        let words = chunks
+            .iter()
+            .map(|a| u16::from_le_bytes(*a))
+            .collect::<Vec<_>>();
+        let rel = PathBuf::from(std::ffi::OsString::from_wide(&words));
+        if !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        let fid: String = row.get(1)?;
+        let logical: i64 = row.get(2)?;
+        let mtime: i64 = row.get(3)?;
+        let method: Option<String> = row.get(4)?;
+        if let Some(entry) = by_fid.get(fid.as_str())
+            && entry.rel == rel
+            && i64::try_from(entry.logical).ok() == Some(logical)
+            && entry.mtime == mtime
+            && method.as_deref() == Some(entry.method)
+        {
+            return Ok((true, true));
+        }
+    }
+    Ok((true, false))
+}
+
+#[test]
+fn managed_walk_parity() {
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::store::migrate(&mut db).unwrap();
+    db.execute_batch(
+        "INSERT INTO games(id,root,title,aliases,status) VALUES('g1',x'0100','Alpha','[]','local');",
+    )
+    .unwrap();
+    assert_eq!(managed_from_walk(&db, "g1", &[]).unwrap(), (false, false));
+    let rel_bytes = bytes(Path::new("assets\\a.pak"));
+    db.execute(
+        "INSERT INTO files(game,fid,rel,logical,mtime,provider,method,owned,generation) VALUES('g1','1:0:9',?,1048576,42,'FILE','XPRESS8K',1,0)",
+        [rel_bytes],
+    )
+    .unwrap();
+    let entry = crate::catalog::WofEntry {
+        rel: PathBuf::from("assets\\a.pak"),
+        fid: "1:0:9".into(),
+        logical: 1_048_576,
+        mtime: 42,
+        method: "XPRESS8K",
+    };
+    assert_eq!(
+        managed_from_walk(&db, "g1", std::slice::from_ref(&entry)).unwrap(),
+        (true, true)
+    );
+    let mut modified = entry;
+    modified.mtime = 99;
+    assert_eq!(
+        managed_from_walk(&db, "g1", &[modified]).unwrap(),
+        (true, false)
+    );
+}
+
+#[allow(dead_code)]
 pub fn managed(db: &Connection, root: &Path) -> Result<(bool, bool)> {
     let key = check_root(root)?;
     let owned = db.query_row(

@@ -3,16 +3,17 @@
 ## Gate Otomatis (`v2.0.0`)
 - Format: `cargo fmt --all -- --check` — **LULUS**
 - Lint: `cargo clippy --locked --all-targets -- -D warnings` — **LULUS** (0 warning)
-- Unit suite: `cargo test --locked` — **LULUS** (`73 passed; 0 failed`)
+- Unit suite: `cargo test --locked` — **LULUS** (`76 passed; 0 failed`)
 - DirectStorage v1.0 gate: `cargo test --locked h0` — **LULUS** (`4 passed; 0 failed`)
-- Native NTFS & GUI OS suite: `cargo test --locked --bin gamesqueeze os_ -- --ignored --test-threads=1 --nocapture` — **LULUS** (`13 passed; 0 failed`)
+- Native NTFS & GUI OS suite: `cargo test --locked --bin gamesqueeze os_ -- --ignored --test-threads=1 --nocapture` — **LULUS** (`14 passed; 0 failed`)
 - Fallback renderer software (`SLINT_BACKEND=winit-software`): `os_queue_view` — **LULUS** (`1 passed; 0 failed`)
-- Release build: `cargo build --release --locked` — **LULUS** (`target/release/gamesqueeze.exe`, `24.842.240` byte)
+- Release build: `cargo build --release --locked` — **LULUS** (`target/release/gamesqueeze.exe`, `24.891.392` byte)
 
 ## Catatan Pengujian Native NTFS & OS
 - `compact::os_allocation`: memverifikasi penurunan alokasi `GetCompressedFileSizeW` terhadap kenaikan free bytes volume NTFS pada berkas repetitif 64 MiB.
 - `compact::os_roundtrip`: memverifikasi keempat metode WOF (`XPRESS4K`, `XPRESS8K`, `XPRESS16K`, `LZX`) + pemulihan `/U /EXE` dengan isi identik pada nama berkas Unicode `Ruang & ü.bin`.
-- `compact::os_sample` & `catalog::os_estimate`: memverifikasi sampling 1 MiB hanya menyentuh salinan scratch dan menjaga berkas sumber tidak berubah.
+- `compact::os_sample` & `catalog::os_estimate`: memverifikasi sampling 1 MiB (`WofSetFileDataLocation` handle API pada salinan scratch bersama: `XPRESS8K` turun dari `20,6 ms` → `6,0 ms`, 4 metode total `89,6 ms` → `29,3 ms`) menjaga berkas sumber tidak berubah.
+- `catalog::b09_fid_matches_handle`, `catalog::os_scan_perf_and_accuracy`, `engine::managed_walk_parity`, `estimate::c11_cache_by_game_id`: memverifikasi `FileIdBothDirectoryInfo` 64 KiB tanpa `File::open`, kesamaan format `FileId`, O(1) `managed_from_walk`, cache estimasi berbasis `game.id`, serta pemindaian 1.202 berkas (plain + hardlink + WOF + `dstorage.dll`) dalam **`14 ms`** (debug build).
 - `desktop::f05_icon_ico`, `desktop::f09_restart_msg`, `desktop::os_runkey`: memverifikasi frame multi-ukuran `16/20/24/32 px` pada `assets/gamesqueeze.ico`, paritas `assets/tray-icon.png`, registrasi pesan `TaskbarCreated` + retry pemulihan tray, dan tulis/baca/hapus registry uji `HKCU`.
 - `engine::os_handle`, `engine::os_review`, `engine::os_batch`, `engine::os_cancel`, `engine::os_lifecycle`, `engine::os_gaming_resume`, `engine::k02_any_game_running`: memverifikasi handle WOF, pembatalan di batas berkas, ownership, siklus 2 game pasca-patch, deteksi proses game aktif, dan jeda Gaming.
 - `os_queue_view`: memverifikasi navigasi keyboard (`Ctrl+K`, `Esc`), 5 tema (`Midnight/Graphite/OLED/Light/Sistem`), penyusunan ulang antrean, grafik CPU/IO proses lokal, gerak dikurangi (`reduce` & `system_reduce`), terjemahan terbundel ID/EN (`Analytics`/`Settings`), serta tangkapan screenshot visual.

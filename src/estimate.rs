@@ -224,12 +224,17 @@ pub fn analyze_candidates(
     if picks.is_empty() {
         return None;
     }
+    let Ok(scratch) = crate::compact::scratch_dir() else {
+        return None;
+    };
     let mut outcomes = Vec::new();
     for pick in picks {
         if cancel.load(Ordering::Acquire) {
+            let _ = scratch.close();
             return None;
         }
-        if let Ok(measured) = crate::compact::samples(&pick.path, &[method])
+        if let Ok(measured) =
+            crate::compact::samples_for_estimate(&pick.path, &[method], cancel, scratch.path())
             && let Some(m) = measured.first()
         {
             outcomes.push(SampleOutcome {
@@ -239,6 +244,7 @@ pub fn analyze_candidates(
             });
         }
     }
+    let _ = scratch.close();
     if outcomes.is_empty() {
         return None;
     }
@@ -345,5 +351,34 @@ mod tests {
         let fp2 = fingerprint(&cands);
         assert_ne!(fp1, fp2);
         assert_eq!(load_cache(&db, "g1", &fp2, "XPRESS8K").unwrap(), None);
+    }
+
+    #[test]
+    fn c11_cache_by_game_id() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::store::migrate(&mut db).unwrap();
+        let game = crate::catalog::Game {
+            id: "12345:0:6789".into(),
+            title: "CachedGame".into(),
+            path: PathBuf::from(r"\\?\D:\Games\CachedGame"),
+            aliases: vec!["Steam".into()],
+            ..Default::default()
+        };
+        crate::store::save_game(&db, &game, 1).unwrap();
+        let cands = vec![cand("data.pak", 4 << 20, 99, false)];
+        let fp = fingerprint(&cands);
+        let expected = EstimateResult {
+            covered: 4 << 20,
+            potential: 2 << 20,
+        };
+        save_cache(&db, &game.id, &fp, "XPRESS8K", expected).unwrap();
+        assert_eq!(
+            load_cache(&db, &game.id, &fp, "XPRESS8K").unwrap(),
+            Some(expected)
+        );
+        let row_count: i64 = db
+            .query_row("SELECT count(*) FROM games", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(row_count, 1);
     }
 }

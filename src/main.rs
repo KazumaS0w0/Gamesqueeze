@@ -652,6 +652,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let mut portable_moved = false;
     if let Ok(db) = store::connect() {
         let _ = store::recover_interrupted(&db);
+        let _ = store::cleanup_corrupt_games(&db);
         if portable {
             let fp = store::machine_fingerprint();
             if store::verify_portable_machine(&db, &fp) == Ok(false) {
@@ -892,45 +893,195 @@ fn main() -> Result<(), slint::PlatformError> {
                     });
                 }
             }
-            let db = worker_db.as_ref();
-            let excluded = db.map(engine::load_exclusions).unwrap_or_default();
+            let excluded = worker_db
+                .as_ref()
+                .map(engine::load_exclusions)
+                .unwrap_or_default();
             let ds_sources = direct_storage::bundled_sources();
-            let mut games = vec![];
+
+            // Canonicalize & deduplicate physical roots before walking so Steam+Manual aliases
+            // pointing to the same folder are walked only once.
+            let mut unique_groups: Vec<(PathBuf, Vec<discovery::DiscoveredGame>)> = Vec::new();
+            let mut key_to_idx: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
             for entry in entries {
                 if entry.path.file_name().is_none() || !entry.path.is_absolute() {
                     continue;
                 }
-                let Ok(path) = entry.path.canonicalize() else {
+                let Ok(canon) = entry.path.canonicalize() else {
                     continue;
                 };
-                let mut g = catalog::inspect_with_exclusions(&path, &excluded);
-                let doc = direct_storage::match_source(
-                    &ds_sources,
-                    &entry.platform,
-                    (!entry.app_id.is_empty()).then_some(entry.app_id.as_str()),
-                    entry.build.as_deref(),
-                );
-                g.ds = direct_storage::classify(g.hints.clone(), doc, !g.incomplete, None);
-                if let Some(db) = db {
-                    if let Ok((managed, restore)) = engine::managed(db, &path) {
-                        g.managed = managed;
-                        g.restore = restore;
-                    }
-                    if let Ok(info) =
-                        updates::detect(db, &g.id, entry.build.as_deref(), g.candidates)
-                    {
-                        g.update_info = info;
-                    }
-                    g.recent_jobs = store::recent_game_jobs(db, &g.id, 3);
+                let norm = canon.to_string_lossy().to_lowercase();
+                if let Some(&idx) = key_to_idx.get(&norm) {
+                    unique_groups[idx].1.push(entry);
+                } else {
+                    let idx = unique_groups.len();
+                    key_to_idx.insert(norm, idx);
+                    unique_groups.push((canon, vec![entry]));
                 }
-                g.title = entry.title;
-                g.platform = entry.platform;
-                g.app_id = (!entry.app_id.is_empty()).then_some(entry.app_id);
-                g.build = entry.build;
-                catalog::merge_alias(&mut games, g);
             }
-            if let Some(db) = db {
-                let mut active_ids = std::collections::HashSet::new();
+
+            // Bounded parallel NTFS inspection: max 4 threads total, max 2 per drive letter.
+            let total_unique = unique_groups.len();
+            let inspected: Vec<Option<catalog::Game>> = {
+                use std::collections::{HashMap, VecDeque};
+                use std::sync::{Condvar, Mutex};
+                struct WorkState {
+                    queue: VecDeque<usize>,
+                    active_per_drive: HashMap<String, usize>,
+                    done: usize,
+                }
+                let drives: Vec<String> = unique_groups
+                    .iter()
+                    .map(|(p, _)| {
+                        p.components()
+                            .next()
+                            .map(|v| {
+                                v.as_os_str()
+                                    .to_string_lossy()
+                                    .trim_start_matches(r"\\?\")
+                                    .to_ascii_uppercase()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let results: Mutex<Vec<Option<catalog::Game>>> =
+                    Mutex::new((0..total_unique).map(|_| None).collect());
+                let last_ui = Mutex::new(
+                    std::time::Instant::now() - std::time::Duration::from_millis(200),
+                );
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(2)
+                    .clamp(1, 4)
+                    .min(total_unique.max(1));
+                let state = Mutex::new(WorkState {
+                    queue: (0..total_unique).collect(),
+                    active_per_drive: HashMap::new(),
+                    done: 0,
+                });
+                let cv = Condvar::new();
+                let groups_ref = &unique_groups;
+                let drives_ref = &drives;
+                let excluded_ref = &excluded;
+                let results_ref = &results;
+                let state_ref = &state;
+                let cv_ref = &cv;
+                let last_ui_ref = &last_ui;
+                let weak_prog = weak.clone();
+
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let weak_w = weak_prog.clone();
+                        scope.spawn(move || {
+                            loop {
+                                let (idx, drv) = {
+                                    let mut st = state_ref.lock().unwrap();
+                                    loop {
+                                        if st.queue.is_empty() {
+                                            return;
+                                        }
+                                        let pick = st.queue.iter().position(|&i| {
+                                            st.active_per_drive
+                                                .get(&drives_ref[i])
+                                                .copied()
+                                                .unwrap_or(0)
+                                                < 2
+                                        });
+                                        if let Some(pos) = pick {
+                                            let i = st.queue.remove(pos).unwrap();
+                                            let d = drives_ref[i].clone();
+                                            *st.active_per_drive.entry(d.clone()).or_default() += 1;
+                                            break (i, d);
+                                        }
+                                        st = cv_ref.wait(st).unwrap();
+                                    }
+                                };
+
+                                let (ref canon, ref group_entries) = groups_ref[idx];
+                                let title = group_entries
+                                    .first()
+                                    .map(|e| e.title.as_str())
+                                    .unwrap_or_default();
+                                let game = catalog::inspect_with_exclusions(canon, excluded_ref);
+                                results_ref.lock().unwrap()[idx] = Some(game);
+
+                                let done_now = {
+                                    let mut st = state_ref.lock().unwrap();
+                                    if let Some(cnt) = st.active_per_drive.get_mut(&drv) {
+                                        *cnt = cnt.saturating_sub(1);
+                                    }
+                                    st.done += 1;
+                                    let d = st.done;
+                                    cv_ref.notify_all();
+                                    d
+                                };
+
+                                let should_emit = {
+                                    let mut last = last_ui_ref.lock().unwrap();
+                                    if done_now == total_unique || last.elapsed().as_millis() >= 100
+                                    {
+                                        *last = std::time::Instant::now();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if should_emit {
+                                    let label = if en {
+                                        format!("Scanning {done_now}/{total_unique} · {title}…")
+                                    } else {
+                                        format!("Memindai {done_now}/{total_unique} · {title}…")
+                                    };
+                                    let _ = weak_w.upgrade_in_event_loop(move |u| {
+                                        u.set_scan_progress(label.into());
+                                    });
+                                }
+                            }
+                        });
+                    }
+                });
+                results.into_inner().unwrap()
+            };
+
+            let mut games = vec![];
+            for (idx, (_, group_entries)) in unique_groups.into_iter().enumerate() {
+                let Some(base_game) = inspected[idx].clone() else {
+                    continue;
+                };
+                for entry in group_entries {
+                    let mut g = base_game.clone();
+                    let doc = direct_storage::match_source(
+                        &ds_sources,
+                        &entry.platform,
+                        (!entry.app_id.is_empty()).then_some(entry.app_id.as_str()),
+                        entry.build.as_deref(),
+                    );
+                    g.ds = direct_storage::classify(g.hints.clone(), doc, !g.incomplete, None);
+                    if let Some(db) = worker_db.as_ref() {
+                        if let Ok((managed, restore)) =
+                            engine::managed_from_walk(db, &g.id, &g.wof_files)
+                        {
+                            g.managed = managed;
+                            g.restore = restore;
+                        }
+                        if let Ok(info) =
+                            updates::detect(db, &g.id, entry.build.as_deref(), g.candidates)
+                        {
+                            g.update_info = info;
+                        }
+                        g.recent_jobs = store::recent_game_jobs(db, &g.id, 3);
+                    }
+                    g.title = entry.title;
+                    g.platform = entry.platform;
+                    g.app_id = (!entry.app_id.is_empty()).then_some(entry.app_id);
+                    g.build = entry.build;
+                    catalog::merge_alias(&mut games, g);
+                }
+            }
+            if let Some(db) = worker_db.as_mut() {
+                let active_ids: std::collections::HashSet<String> =
+                    games.iter().map(|g| g.id.clone()).collect();
                 let alert_opt_in = db
                     .query_row(
                         "SELECT value='1' FROM settings WHERE key='notify_done'",
@@ -938,29 +1089,15 @@ fn main() -> Result<(), slint::PlatformError> {
                         |r| r.get::<_, bool>(0),
                     )
                     .unwrap_or(false);
-                for g in &games {
-                    active_ids.insert(g.id.clone());
-                    let _ = store::save_game(db, g, gen_id as i64);
-                    let _ = direct_storage::save_evidence(
-                        db,
-                        &g.id,
-                        gen_id as i64,
-                        !g.incomplete,
-                        &g.hints,
-                    );
-                    if g.update_info.has_candidates() {
-                        let fp = estimate::fingerprint(&g.candidate_list);
-                        if updates::should_alert_change(db, alert_opt_in, &g.id, &fp)
-                            .unwrap_or(false)
-                            && notice.is_empty()
-                        {
-                            notice = if en {
-                                format!("Local file changes detected in {}.", g.title)
-                            } else {
-                                format!("Perubahan lokal terdeteksi pada {}.", g.title)
-                            };
-                        }
-                    }
+                if let Ok(Some(alert_title)) =
+                    store::save_scan_batch(db, &games, gen_id as i64, alert_opt_in)
+                    && notice.is_empty()
+                {
+                    notice = if en {
+                        format!("Local file changes detected in {alert_title}.")
+                    } else {
+                        format!("Perubahan lokal terdeteksi pada {alert_title}.")
+                    };
                 }
                 let mut offline = store::cached_offline_games(db, &active_ids);
                 for g in &mut offline {
@@ -986,6 +1123,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 games.extend(offline);
             }
+            let db = worker_db.as_ref();
             let mut volumes = std::collections::BTreeMap::new();
             for g in &games {
                 if g.drive.len() == 2 {
@@ -1140,48 +1278,96 @@ fn main() -> Result<(), slint::PlatformError> {
         cancel.store(false, std::sync::atomic::Ordering::Release);
         worker_analyze.send(move |worker_db| {
             let db = worker_db.as_ref();
-            for game in &mut games {
+            let en = metrics::is_english();
+            let mut uncached_indices = Vec::new();
+            let mut cached_hits = 0usize;
+
+            // Pass 1: instant SQLite cache lookup keyed by true `game.id` (vol:hi:lo)
+            for (idx, game) in games.iter_mut().enumerate() {
                 if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                    let _ = weak.upgrade_in_event_loop(|u| u.set_analyzing(false));
+                    let _ = weak.upgrade_in_event_loop(|u| {
+                        u.set_analyzing(false);
+                        u.set_scan_progress("".into());
+                    });
                     return;
                 }
-                if !game.ready() {
+                if !game.ready() || game.id.is_empty() {
                     continue;
                 }
                 let fp = estimate::fingerprint(&game.candidate_list);
-                let gid = game.path.to_string_lossy().into_owned();
                 if let Some(db) = db
-                    && let Ok(Some(cached)) = estimate::load_cache(db, &gid, &fp, method)
+                    && let Ok(Some(cached)) = estimate::load_cache(db, &game.id, &fp, method)
                 {
                     game.covered = cached.covered;
                     game.estimate = Some(cached.potential);
-                    continue;
+                    cached_hits += 1;
+                } else {
+                    uncached_indices.push((idx, fp));
                 }
-                game.analyze_with(method, &cancel);
-                if let (Some(db), Some(potential)) = (db, game.estimate) {
-                    let _ = db.execute(
-                        "INSERT OR IGNORE INTO games(id,root,title,aliases,status) VALUES(?,?,?,'[]','local')",
-                        rusqlite::params![&gid, gid.as_bytes(), &game.title],
-                    );
+            }
+
+            // Publish cache hits immediately before running disk sampling on uncached games
+            if cached_hits > 0
+                && !uncached_indices.is_empty()
+                && !cancel.load(std::sync::atomic::Ordering::Acquire)
+                && gen_ref.load(std::sync::atomic::Ordering::Acquire) == expected_gen
+                && tx.send((0, games.clone(), String::new(), String::new())).is_ok()
+            {
+                let _ = weak.upgrade_in_event_loop(|u| u.invoke_ready());
+            }
+
+            // Pass 2: sample only uncached games with per-game live progress & progressive UI publish
+            let total_uncached = uncached_indices.len();
+            for (step, (idx, fp)) in uncached_indices.into_iter().enumerate() {
+                if cancel.load(std::sync::atomic::Ordering::Acquire)
+                    || gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected_gen
+                {
+                    let _ = weak.upgrade_in_event_loop(|u| {
+                        u.set_analyzing(false);
+                        u.set_scan_progress("".into());
+                    });
+                    return;
+                }
+                let title = games[idx].title.clone();
+                let prog = if en {
+                    format!("Analyzing {}/{total_uncached} · {title}…", step + 1)
+                } else {
+                    format!("Analisis {}/{total_uncached} · {title}…", step + 1)
+                };
+                let _ = weak.upgrade_in_event_loop(move |u| u.set_scan_progress(prog.into()));
+
+                games[idx].analyze_with(method, &cancel);
+                if let (Some(db), Some(potential)) = (db, games[idx].estimate) {
                     let _ = estimate::save_cache(
                         db,
-                        &gid,
+                        &games[idx].id,
                         &fp,
                         method,
                         estimate::EstimateResult {
-                            covered: game.covered,
+                            covered: games[idx].covered,
                             potential,
                         },
                     );
                 }
+                if !cancel.load(std::sync::atomic::Ordering::Acquire)
+                    && gen_ref.load(std::sync::atomic::Ordering::Acquire) == expected_gen
+                    && step + 1 < total_uncached
+                    && tx.send((0, games.clone(), String::new(), String::new())).is_ok()
+                {
+                    let _ = weak.upgrade_in_event_loop(|u| u.invoke_ready());
+                }
             }
+
             if cancel.load(std::sync::atomic::Ordering::Acquire)
                 || gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected_gen
             {
-                let _ = weak.upgrade_in_event_loop(|u| u.set_analyzing(false));
+                let _ = weak.upgrade_in_event_loop(|u| {
+                    u.set_analyzing(false);
+                    u.set_scan_progress("".into());
+                });
                 return;
             }
-            let note = if metrics::is_english() {
+            let note = if en {
                 format!(
                     "{method} · ≈ Sample estimate (up to 8 weighted assets by extension & size). Not guaranteed."
                 )
@@ -1193,6 +1379,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if tx.send((0, games, note, String::new())).is_ok() {
                 let _ = weak.upgrade_in_event_loop(|u| {
                     u.set_analyzing(false);
+                    u.set_scan_progress("".into());
                     u.invoke_ready();
                 });
             }
@@ -1208,7 +1395,12 @@ fn main() -> Result<(), slint::PlatformError> {
             if !stamp.is_empty() {
                 u.set_scanned_at(stamp.into());
             }
-            u.set_notice(notice.into());
+            if !notice.is_empty() || gen_id > 0 {
+                u.set_notice(notice.into());
+            }
+            if gen_id > 0 {
+                u.set_scan_progress("".into());
+            }
             u.invoke_refresh();
             u.set_busy(false);
             if gen_id > 0
