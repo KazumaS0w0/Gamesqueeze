@@ -511,8 +511,15 @@ fn main() -> Result<(), slint::PlatformError> {
             .unwrap_or(false);
     store::set_portable(portable);
     compact::cleanup_stale_scratch();
+    let mut portable_moved = false;
     if let Ok(db) = store::connect() {
         let _ = store::recover_interrupted(&db);
+        if portable {
+            let fp = store::machine_fingerprint();
+            if store::verify_portable_machine(&db, &fp) == Ok(false) {
+                portable_moved = true;
+            }
+        }
     }
     let silent = std::env::args_os().skip(1).any(|v| v == "--tray");
     let Some(instance) =
@@ -521,6 +528,12 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     };
     let ui = AppWindow::new()?;
+    if portable_moved {
+        ui.set_notice(
+            "Mode portable dibuka di mesin baru: otorisasi jadwal direset untuk validasi ulang."
+                .into(),
+        );
+    }
     let worker = Rc::new(worker::Worker::spawn());
     let data = Rc::new(RefCell::new(Vec::<Game>::new()));
     let selected = Rc::new(RefCell::new(std::collections::HashSet::<String>::new()));
@@ -896,12 +909,12 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             WindowEvent::Occluded(occluded) => {
                 if let Some(u) = weak_win.upgrade() {
-                    u.set_minimized(*occluded);
+                    u.set_win_minimized(*occluded);
                 }
             }
             WindowEvent::Resized(size) => {
                 if let Some(u) = weak_win.upgrade() {
-                    u.set_minimized(size.width == 0 || size.height == 0);
+                    u.set_win_minimized(size.width == 0 || size.height == 0);
                 }
             }
             _ => (),
@@ -1637,6 +1650,68 @@ fn main() -> Result<(), slint::PlatformError> {
             watch.borrow_mut().refresh(&u);
         }
     });
+    {
+        let weak_sd = ui.as_weak();
+        ui.on_execute_shutdown(move || {
+            let Some(u) = weak_sd.upgrade() else { return };
+            let visible = !u.get_in_tray() && !u.get_win_minimized();
+            let plan = power::ShutdownPlan {
+                opt_in: true,
+                countdown_secs: 0,
+                cancelled: false,
+            };
+            plan.execute_with_sink(true, visible, false, || {
+                if let Err(e) = power::request_windows_shutdown() {
+                    u.set_notice(format!("Shutdown gagal: {e}").into());
+                }
+            });
+        });
+    }
+    {
+        let weak_sc = ui.as_weak();
+        let data_sc = watched.clone();
+        let last_sched_day = std::cell::Cell::new(None::<u32>);
+        ui.on_check_schedule(move || {
+            let Some(u) = weak_sc.upgrade() else { return };
+            if u.get_running() || u.get_busy() {
+                return;
+            }
+            let Ok(db) = store::connect() else { return };
+            let rule = schedule::load_rule(&db);
+            let Ok((hour, minute, today)) = db.query_row(
+                "SELECT CAST(strftime('%H','now','localtime') AS INTEGER), CAST(strftime('%M','now','localtime') AS INTEGER), CAST(strftime('%j','now','localtime') AS INTEGER)",
+                [],
+                |r| Ok((r.get::<_, u8>(0)?, r.get::<_, u8>(1)?, r.get::<_, u32>(2)?)),
+            ) else {
+                return;
+            };
+            if !rule.is_due(hour, minute, last_sched_day.get(), today) {
+                return;
+            }
+            let games = data_sc.borrow();
+            let approved: Vec<_> = games
+                .iter()
+                .filter(|g| rule.allows_game(&g.id) && g.ready())
+                .collect();
+            if approved.is_empty() {
+                return;
+            }
+            let cond = schedule::probe_windows_conditions(
+                false,
+                approved.iter().any(|g| discovery::steam_patching(&g.path)),
+                approved.iter().any(|g| !g.hints.is_empty() || g.ds.doc.is_some()),
+            );
+            match schedule::check_conditions(&rule, cond) {
+                Ok(()) => {
+                    last_sched_day.set(Some(today));
+                    u.set_notice("Jadwal otomatis terpenuhi; menyiapkan daftar game disetujui.".into());
+                }
+                Err(reason) => {
+                    u.set_notice(format!("Jadwal ditunda: {reason}").into());
+                }
+            }
+        });
+    }
     let quit_after_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let signal = Arc::new(AtomicU8::new(0));
     let ctrl = signal.clone();
@@ -1713,6 +1788,8 @@ fn main() -> Result<(), slint::PlatformError> {
         } else {
             Vec::new()
         };
+        let want_shutdown = u.get_shutdown_after();
+        u.set_shutdown_after(false);
         let control = signal.clone();
         control.store(0, Ordering::Release);
         let qflag_batch = quit_after_stop.clone();
@@ -1777,14 +1854,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     lang.game_count(u.get_count().max(0) as usize),
                     lang.format_decimal(0.0, "GiB"),
                 );
-                let sched = schedule::ScheduleRule::default();
-                let _ = (
-                    sched.is_due(0, 0, None, 0),
-                    sched.allows_game(""),
-                    schedule::check_conditions(&sched, schedule::Conditions::default()),
-                );
-                let plan = power::ShutdownPlan::default();
-                plan.execute_with_sink(success, !u.get_in_tray(), false, || {});
+                if want_shutdown && success && !u.get_in_tray() && !u.get_win_minimized() {
+                    u.set_shutdown_seconds(60);
+                    u.set_shutdown_modal_open(true);
+                }
                 u.set_job_text(msg.into());
                 u.set_eta("—".into());
                 if qflag_batch.load(std::sync::atomic::Ordering::Acquire) {

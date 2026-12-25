@@ -402,6 +402,39 @@ fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::erro
         current_lang
     };
     ui.set_lang_code(lang.code().to_uppercase().into());
+    let _ = slint::select_bundled_translation(lang.code());
+    crate::metrics::set_english_locale(lang == crate::i18n::Lang::En);
+    if update == Some(20) {
+        ui.invoke_refresh();
+    }
+    let mut sched = crate::schedule::load_rule(&db);
+    let mut sched_changed = false;
+    match update {
+        Some(24) => {
+            sched.enabled = !sched.enabled;
+            sched_changed = true;
+        }
+        Some(25) => {
+            sched.hour = (sched.hour + 1) % 24;
+            sched_changed = true;
+        }
+        Some(26) => {
+            sched.require_ac = !sched.require_ac;
+            sched_changed = true;
+        }
+        Some(27) => {
+            sched.require_idle = !sched.require_idle;
+            sched_changed = true;
+        }
+        _ => (),
+    }
+    if sched_changed {
+        let _ = crate::schedule::save_rule(&db, &sched);
+    }
+    ui.set_schedule_enabled(sched.enabled);
+    ui.set_schedule_hour(i32::from(sched.hour));
+    ui.set_schedule_ac(sched.require_ac);
+    ui.set_schedule_idle(sched.require_idle);
     ui.set_excluded_exts(crate::engine::load_exclusions(&db).join(",").into());
     ui.set_minimize(
         pref(
@@ -552,7 +585,7 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
             }
             let _ = u.show();
             u.set_in_tray(false);
-            u.set_minimized(false);
+            u.set_win_minimized(false);
             u.window().set_minimized(false);
             if first.replace(false) && u.get_scan_on_open() {
                 u.invoke_scan(false);

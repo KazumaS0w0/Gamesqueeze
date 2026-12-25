@@ -4,29 +4,116 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
+msgid "RINGKASAN"
+msgstr "OVERVIEW"
+
+msgid "KELOLA"
+msgstr "MANAGE"
+
+msgid "AKTIVITAS"
+msgstr "ACTIVITY"
+
 msgid "Dashboard"
 msgstr "Dashboard"
+
+msgid "Analitik"
+msgstr "Analytics"
 
 msgid "Library"
 msgstr "Library"
 
-msgid "Updates"
+msgid "Pembaruan"
 msgstr "Updates"
 
-msgid "Decompress"
+msgid "Dekompresi"
 msgstr "Decompress"
 
-msgid "Queue"
+msgid "Antrean"
 msgstr "Queue"
 
-msgid "History"
+msgid "Uji kompresi"
+msgstr "Benchmark"
+
+msgid "Riwayat"
 msgstr "History"
 
-msgid "Settings"
+msgid "Pengaturan"
 msgstr "Settings"
 
-msgid "About"
+msgid "Tentang"
 msgstr "About"
+
+msgid "Pindai ulang"
+msgstr "Rescan"
+
+msgid "+ Tambah folder"
+msgstr "+ Add folder"
+
+msgid "Ruang dihemat"
+msgstr "Space saved"
+
+msgid "Potensi tambahan"
+msgstr "Additional potential"
+
+msgid "Instalasi"
+msgstr "Installations"
+
+msgid "Analisis potensi"
+msgstr "Analyze potential"
+
+msgid "Lihat Library →"
+msgstr "View Library →"
+
+msgid "Perubahan ruang per hari"
+msgstr "Daily storage changes"
+
+msgid "7 hari"
+msgstr "7 days"
+
+msgid "30 hari"
+msgstr "30 days"
+
+msgid "Lihat tabel"
+msgstr "View table"
+
+msgid "Lihat grafik"
+msgstr "View chart"
+
+msgid "Cari game"
+msgstr "Search games"
+
+msgid "Reset filter"
+msgstr "Reset filters"
+
+msgid "Ekspor CSV"
+msgstr "Export CSV"
+
+msgid "Sistem dan tampilan"
+msgstr "System & display"
+
+msgid "Tema aplikasi"
+msgstr "App theme"
+
+msgid "Keluar GameSqueeze"
+msgstr "Quit GameSqueeze"
+
+msgid "Reset preferensi"
+msgstr "Reset preferences"
+
+msgid "Mematikan PC otomatis"
+msgstr "Automatic PC shutdown"
+
+msgid "Seluruh pekerjaan selesai tanpa error. PC akan dimatikan setelah hitungan mundur habis kecuali dibatalkan."
+msgstr "All jobs completed cleanly. PC will shut down after the countdown unless cancelled."
+
+msgid "Batalkan matikan PC"
+msgstr "Cancel shutdown"
+
+msgid "Matikan PC setelah batch sukses (khusus batch ini)"
+msgstr "Shut down PC after batch succeeds (this batch only)"
+
+msgid "Jadwal otomatis (opsional)"
+msgstr "Automatic schedule (optional)"
 
 msgid "{n} game"
 msgid_plural "{n} games"

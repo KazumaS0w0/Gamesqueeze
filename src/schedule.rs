@@ -57,6 +57,109 @@ pub fn check_conditions(rule: &ScheduleRule, c: Conditions) -> Result<(), &'stat
     Ok(())
 }
 
+pub fn probe_windows_conditions(
+    game_running: bool,
+    patching: bool,
+    has_direct_storage: bool,
+) -> Conditions {
+    use windows_sys::Win32::{
+        System::{
+            Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+            SystemInformation::GetTickCount,
+        },
+        UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+    };
+    let mut power = SYSTEM_POWER_STATUS::default();
+    let (on_ac, battery_saver) = if unsafe { GetSystemPowerStatus(&mut power) } != 0 {
+        let ac = match power.ACLineStatus {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        };
+        (ac, Some(power.SystemStatusFlag == 1))
+    } else {
+        (None, None)
+    };
+    let mut lii = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    let idle = if unsafe { GetLastInputInfo(&mut lii) } != 0 {
+        let now = unsafe { GetTickCount() };
+        let idle_ms = now.wrapping_sub(lii.dwTime);
+        Some(idle_ms >= 5 * 60 * 1000)
+    } else {
+        None
+    };
+    Conditions {
+        on_ac,
+        idle,
+        game_running: Some(game_running),
+        battery_saver,
+        patching: Some(patching),
+        has_direct_storage,
+    }
+}
+
+pub fn load_rule(db: &rusqlite::Connection) -> ScheduleRule {
+    use rusqlite::OptionalExtension;
+    let get = |k: &str| -> Option<String> {
+        db.query_row("SELECT value FROM settings WHERE key=?", [k], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    };
+    let enabled = get("schedule_enabled").as_deref() == Some("1");
+    let hour = get("schedule_hour")
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(23)
+        .min(23);
+    let minute = get("schedule_minute")
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(0)
+        .min(59);
+    let require_ac = get("schedule_ac").as_deref() != Some("0");
+    let require_idle = get("schedule_idle").as_deref() != Some("0");
+    let approved_games = get("schedule_approved")
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default();
+    ScheduleRule {
+        enabled,
+        hour,
+        minute,
+        approved_games,
+        require_ac,
+        require_idle,
+    }
+}
+
+pub fn save_rule(db: &rusqlite::Connection, rule: &ScheduleRule) -> rusqlite::Result<()> {
+    let approved = serde_json::to_string(&rule.approved_games).unwrap_or_else(|_| "[]".into());
+    for (k, v) in [
+        (
+            "schedule_enabled",
+            if rule.enabled { "1" } else { "0" }.to_owned(),
+        ),
+        ("schedule_hour", rule.hour.min(23).to_string()),
+        ("schedule_minute", rule.minute.min(59).to_string()),
+        (
+            "schedule_ac",
+            if rule.require_ac { "1" } else { "0" }.to_owned(),
+        ),
+        (
+            "schedule_idle",
+            if rule.require_idle { "1" } else { "0" }.to_owned(),
+        ),
+        ("schedule_approved", approved),
+    ] {
+        db.execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+            rusqlite::params![k, v],
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

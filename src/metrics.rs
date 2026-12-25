@@ -1,4 +1,11 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static ENGLISH_LOCALE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_english_locale(english: bool) {
+    ENGLISH_LOCALE.store(english, Ordering::Release);
+}
 
 pub fn saved(logical: u64, allocated: Option<u64>, wof_file: bool) -> Option<u64> {
     if !wof_file {
@@ -13,6 +20,8 @@ pub fn iec(n: u128) -> String {
         if v < 1024.0 {
             return if unit == "B" {
                 format!("{n} B")
+            } else if ENGLISH_LOCALE.load(Ordering::Acquire) {
+                format!("{v:.1} {unit}")
             } else {
                 format!("{v:.1} {unit}").replace('.', ",")
             };

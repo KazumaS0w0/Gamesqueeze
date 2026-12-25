@@ -51,9 +51,9 @@ export component DashboardView inherits ScrollView {
             height: 124px;
             spacing: 14px;
             for cell[i] in [
-                { k: "Ruang dihemat", v: root.savings, s: root.drive-scope == "" ? "Dari " + root.total + " · semua drive aktif" : "Drive " + root.drive-scope },
-                { k: "Potensi tambahan", v: root.potential, s: root.coverage },
-                { k: "Instalasi", v: root.count + " game", s: root.drives.length + " drive · " + root.ds + " indikasi DS" }
+                { k: @tr("Ruang dihemat"), v: root.savings, s: root.drive-scope == "" ? "Dari " + root.total + " · semua drive aktif" : "Drive " + root.drive-scope },
+                { k: @tr("Potensi tambahan"), v: root.potential, s: root.coverage },
+                { k: @tr("Instalasi"), v: @tr("{n} game" | "{n} games" % root.count), s: root.drives.length + " drive · " + root.ds + " indikasi DS" }
             ]: Panel {
                 horizontal-stretch: 1;
                 Rectangle { x: 16px; y: 8px; width: 28px * root.reveal-stats; height: 3px; border-radius: 1px; background: i == 0 ? Theme.positive : i == 1 ? Theme.accent : Theme.bar; }
@@ -78,9 +78,9 @@ export component DashboardView inherits ScrollView {
             height: 286px;
             spacing: 10px;
             for cell[i] in [
-                { k: "Ruang dihemat", v: root.savings, s: root.drive-scope == "" ? "Dari " + root.total : "Drive " + root.drive-scope },
-                { k: "Potensi tambahan", v: root.potential, s: root.coverage },
-                { k: "Instalasi", v: root.count + " game", s: root.drives.length + " drive · " + root.ds + " indikasi DS" }
+                { k: @tr("Ruang dihemat"), v: root.savings, s: root.drive-scope == "" ? "Dari " + root.total : "Drive " + root.drive-scope },
+                { k: @tr("Potensi tambahan"), v: root.potential, s: root.coverage },
+                { k: @tr("Instalasi"), v: @tr("{n} game" | "{n} games" % root.count), s: root.drives.length + " drive · " + root.ds + " indikasi DS" }
             ]: Panel {
                 height: 88px;
                 Hint { x: 16px; y: 10px; height: 20px; width: parent.width - 32px; text: cell.k; }
@@ -97,7 +97,7 @@ export component DashboardView inherits ScrollView {
             Action {
                 x: 0px;
                 width: 156px;
-                caption: "Analisis potensi";
+                caption: @tr("Analisis potensi");
                 busy: root.busy || root.available == 0;
                 run => { root.analyze(); }
             }

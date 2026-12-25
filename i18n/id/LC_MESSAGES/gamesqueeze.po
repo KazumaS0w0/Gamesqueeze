@@ -4,29 +4,116 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+msgid "RINGKASAN"
+msgstr "RINGKASAN"
+
+msgid "KELOLA"
+msgstr "KELOLA"
+
+msgid "AKTIVITAS"
+msgstr "AKTIVITAS"
+
 msgid "Dashboard"
 msgstr "Dashboard"
+
+msgid "Analitik"
+msgstr "Analitik"
 
 msgid "Library"
 msgstr "Library"
 
-msgid "Updates"
+msgid "Pembaruan"
 msgstr "Pembaruan"
 
-msgid "Decompress"
+msgid "Dekompresi"
 msgstr "Dekompresi"
 
-msgid "Queue"
+msgid "Antrean"
 msgstr "Antrean"
 
-msgid "History"
+msgid "Uji kompresi"
+msgstr "Uji kompresi"
+
+msgid "Riwayat"
 msgstr "Riwayat"
 
-msgid "Settings"
+msgid "Pengaturan"
 msgstr "Pengaturan"
 
-msgid "About"
+msgid "Tentang"
 msgstr "Tentang"
+
+msgid "Pindai ulang"
+msgstr "Pindai ulang"
+
+msgid "+ Tambah folder"
+msgstr "+ Tambah folder"
+
+msgid "Ruang dihemat"
+msgstr "Ruang dihemat"
+
+msgid "Potensi tambahan"
+msgstr "Potensi tambahan"
+
+msgid "Instalasi"
+msgstr "Instalasi"
+
+msgid "Analisis potensi"
+msgstr "Analisis potensi"
+
+msgid "Lihat Library →"
+msgstr "Lihat Library →"
+
+msgid "Perubahan ruang per hari"
+msgstr "Perubahan ruang per hari"
+
+msgid "7 hari"
+msgstr "7 hari"
+
+msgid "30 hari"
+msgstr "30 hari"
+
+msgid "Lihat tabel"
+msgstr "Lihat tabel"
+
+msgid "Lihat grafik"
+msgstr "Lihat grafik"
+
+msgid "Cari game"
+msgstr "Cari game"
+
+msgid "Reset filter"
+msgstr "Reset filter"
+
+msgid "Ekspor CSV"
+msgstr "Ekspor CSV"
+
+msgid "Sistem dan tampilan"
+msgstr "Sistem dan tampilan"
+
+msgid "Tema aplikasi"
+msgstr "Tema aplikasi"
+
+msgid "Keluar GameSqueeze"
+msgstr "Keluar GameSqueeze"
+
+msgid "Reset preferensi"
+msgstr "Reset preferensi"
+
+msgid "Mematikan PC otomatis"
+msgstr "Mematikan PC otomatis"
+
+msgid "Seluruh pekerjaan selesai tanpa error. PC akan dimatikan setelah hitungan mundur habis kecuali dibatalkan."
+msgstr "Seluruh pekerjaan selesai tanpa error. PC akan dimatikan setelah hitungan mundur habis kecuali dibatalkan."
+
+msgid "Batalkan matikan PC"
+msgstr "Batalkan matikan PC"
+
+msgid "Matikan PC setelah batch sukses (khusus batch ini)"
+msgstr "Matikan PC setelah batch sukses (khusus batch ini)"
+
+msgid "Jadwal otomatis (opsional)"
+msgstr "Jadwal otomatis (opsional)"
 
 msgid "{n} game"
 msgid_plural "{n} games"

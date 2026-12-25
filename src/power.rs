@@ -46,6 +46,69 @@ impl ShutdownPlan {
     }
 }
 
+/// Request a clean planned Windows shutdown after enabling SeShutdownPrivilege.
+/// Only invoked in production when opt-in per-batch countdown reaches 0 without cancellation.
+pub fn request_windows_shutdown() -> std::io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, LUID},
+        Security::{
+            AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+            SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+            TOKEN_QUERY,
+        },
+        System::{
+            Shutdown::{
+                InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED,
+                SHTDN_REASON_MAJOR_APPLICATION,
+            },
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+    };
+    let mut token = std::ptr::null_mut();
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut luid = LUID::default();
+    let priv_ok = unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_SHUTDOWN_NAME, &mut luid) };
+    if priv_ok != 0 {
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        unsafe {
+            AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut());
+        }
+    }
+    unsafe { CloseHandle(token) };
+    let msg: Vec<u16> = "GameSqueeze: seluruh pekerjaan selesai.\0"
+        .encode_utf16()
+        .collect();
+    let ok = unsafe {
+        InitiateSystemShutdownExW(
+            std::ptr::null(),
+            msg.as_ptr(),
+            0,
+            0,
+            0,
+            SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_FLAG_PLANNED,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

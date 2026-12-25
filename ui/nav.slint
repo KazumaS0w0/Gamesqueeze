@@ -40,7 +40,7 @@ export component NavRail inherits Rectangle {
         height: 18px;
         font-size: 11px;
         font-weight: 600;
-        text: "RINGKASAN";
+        text: @tr("RINGKASAN");
     }
     Action {
         icon: @image-url("icons/dashboard.svg");
@@ -48,7 +48,7 @@ export component NavRail inherits Rectangle {
         y: 90px;
         width: parent.width - 20px;
         compact: root.compact;
-        caption: "Dashboard";
+        caption: @tr("Dashboard");
         selected: root.current-page == 0;
         run => { root.navigate(0); }
     }
@@ -58,7 +58,7 @@ export component NavRail inherits Rectangle {
         y: 134px;
         width: parent.width - 20px;
         compact: root.compact;
-        caption: "Analitik";
+        caption: @tr("Analitik");
         selected: root.current-page == 1;
         run => { root.navigate(1); }
     }
@@ -70,7 +70,7 @@ export component NavRail inherits Rectangle {
         height: 18px;
         font-size: 11px;
         font-weight: 600;
-        text: "KELOLA";
+        text: @tr("KELOLA");
     }
     Action {
         icon: @image-url("icons/library.svg");
@@ -78,7 +78,7 @@ export component NavRail inherits Rectangle {
         y: 208px;
         width: parent.width - 20px;
         compact: root.compact;
-        caption: "Library";
+        caption: @tr("Library");
         selected: root.current-page == 2;
         run => { root.navigate(2); }
     }
@@ -88,7 +88,7 @@ export component NavRail inherits Rectangle {
         y: 252px;
         width: parent.width - 20px;
         compact: root.compact;
-        caption: root.updates-count > 0 ? "Pembaruan (" + root.updates-count + ")" : "Pembaruan";
+        caption: root.updates-count > 0 ? @tr("Pembaruan") + " (" + root.updates-count + ")" : @tr("Pembaruan");
         selected: root.current-page == 7;
         run => { root.navigate(7); }
     }
@@ -98,7 +98,7 @@ export component NavRail inherits Rectangle {
         y: 296px;
         width: parent.width - 20px;
         compact: root.compact;
-        caption: "Dekompresi";
+        caption: @tr("Dekompresi");
         selected: root.current-page == 8;
         run => { root.navigate(8); }
     }
@@ -108,7 +108,7 @@ export component NavRail inherits Rectangle {
         y: 340px;
         width: parent.width - 20px;
         compact: root.compact;
-        caption: root.running ? "Antrean (" + max(1, root.queue-remaining) + ")" : "Antrean";
+        caption: root.running ? @tr("Antrean") + " (" + max(1, root.queue-remaining) + ")" : @tr("Antrean");
         selected: root.current-page == 9;
         run => { root.navigate(9); }
     }
@@ -118,7 +118,7 @@ export component NavRail inherits Rectangle {
         y: 384px;
         width: parent.width - 20px;
         compact: root.compact;
-        caption: "Uji kompresi";
+        caption: @tr("Uji kompresi");
         selected: root.current-page == 3;
         run => { root.navigate(3); }
     }
@@ -130,7 +130,7 @@ export component NavRail inherits Rectangle {
         height: 18px;
         font-size: 11px;
         font-weight: 600;
-        text: "AKTIVITAS";
+        text: @tr("AKTIVITAS");
     }
     Action {
         icon: @image-url("icons/history.svg");
@@ -138,7 +138,7 @@ export component NavRail inherits Rectangle {
         y: 458px;
         width: parent.width - 20px;
         compact: root.compact;
-        caption: "Riwayat";
+        caption: @tr("Riwayat");
         selected: root.current-page == 4;
         run => { root.navigate(4); }
     }
@@ -157,7 +157,7 @@ export component NavRail inherits Rectangle {
         y: parent.height - 124px;
         width: parent.width - 20px;
         compact: root.compact;
-        caption: "Pengaturan";
+        caption: @tr("Pengaturan");
         selected: root.current-page == 5;
         run => { root.navigate(5); }
     }
@@ -167,7 +167,7 @@ export component NavRail inherits Rectangle {
         y: parent.height - 80px;
         width: parent.width - 20px;
         compact: root.compact;
-        caption: "Tentang";
+        caption: @tr("Tentang");
         selected: root.current-page == 6;
         run => { root.navigate(6); }
     }

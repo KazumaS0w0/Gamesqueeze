@@ -18,6 +18,7 @@ export component DetailReviewDrawer inherits Rectangle {
     in-out property <int> method: 2;
     in-out property <bool> ds-batch-override: false;
     in-out property <bool> ds-help-open: false;
+    in-out property <bool> shutdown-after: false;
 
     callback review(string, int);
     callback review-override(string, int);
@@ -179,6 +180,15 @@ export component DetailReviewDrawer inherits Rectangle {
                 width: 392px;
                 caption: "Buka folder di Explorer";
                 run => { root.open-folder(root.chosen.key); }
+            }
+            if root.reviewing: Action {
+                x: 24px;
+                y: 88px;
+                width: 392px;
+                height: 36px;
+                selected: root.shutdown-after;
+                caption: (root.shutdown-after ? "✓ " : "○ ") + @tr("Matikan PC setelah batch sukses (khusus batch ini)");
+                run => { root.shutdown-after = !root.shutdown-after; }
             }
             if root.reviewing: Action {
                 x: 24px;

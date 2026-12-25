@@ -421,6 +421,71 @@ pub fn is_portable() -> bool {
     PORTABLE.load(std::sync::atomic::Ordering::Acquire)
 }
 
+pub fn machine_fingerprint() -> String {
+    winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Microsoft\Cryptography")
+        .and_then(|k| k.get_value::<String, _>("MachineGuid"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .unwrap_or_else(|| "unknown-machine".to_owned())
+}
+
+/// In portable mode, detect when the DB moved to a different machine and clear
+/// inherited schedule/machine authorizations so identities must be re-validated.
+pub fn verify_portable_machine(db: &Connection, current_id: &str) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let prev: Option<String> = db
+        .query_row(
+            "SELECT value FROM settings WHERE key='portable_machine'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match prev {
+        Some(old) if old != current_id => {
+            db.execute(
+                "DELETE FROM settings WHERE key LIKE 'schedule_%' OR key='first_tray_hint'",
+                [],
+            )?;
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('portable_machine',?)",
+                [current_id],
+            )?;
+            Ok(false)
+        }
+        None => {
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('portable_machine',?)",
+                [current_id],
+            )?;
+            Ok(true)
+        }
+        Some(_) => Ok(true),
+    }
+}
+
+#[test]
+fn k06_machine_change() {
+    let mut db = Connection::open_in_memory().unwrap();
+    migrate(&mut db).unwrap();
+    assert!(verify_portable_machine(&db, "pc-a").unwrap());
+    db.execute(
+        "INSERT OR REPLACE INTO settings(key,value) VALUES('schedule_enabled','1')",
+        [],
+    )
+    .unwrap();
+    assert!(!verify_portable_machine(&db, "pc-b").unwrap());
+    let enabled: Option<String> = db
+        .query_row(
+            "SELECT value FROM settings WHERE key='schedule_enabled'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert_eq!(enabled, None);
+}
+
 pub fn db_location(
     portable: bool,
     exe_dir: Option<&Path>,

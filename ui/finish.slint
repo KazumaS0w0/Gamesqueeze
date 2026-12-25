@@ -1,0 +1,65 @@
+import { Theme } from "theme.slint";
+import { Action, Hint, Label, Panel } from "types.slint";
+
+export component ShutdownModal inherits Rectangle {
+    in-out property <int> seconds: 60;
+    callback cancel();
+    callback trigger-now();
+
+    background: #99000000;
+
+    FocusScope {
+        capture-key-pressed(e) => {
+            // Any keyboard interaction cancels automatic shutdown (k04_shutdown)
+            root.cancel();
+            return accept;
+        }
+    }
+
+    TouchArea {
+        clicked => { root.cancel(); }
+    }
+
+    Panel {
+        width: 460px;
+        height: 224px;
+        TouchArea {}
+
+        Label {
+            x: 24px;
+            y: 20px;
+            width: 412px;
+            height: 32px;
+            font-size: 18px;
+            font-weight: 600;
+            text: @tr("Mematikan PC otomatis");
+        }
+        Hint {
+            x: 24px;
+            y: 58px;
+            width: 412px;
+            height: 54px;
+            wrap: word-wrap;
+            text: @tr("Seluruh pekerjaan selesai tanpa error. PC akan dimatikan setelah hitungan mundur habis kecuali dibatalkan.");
+        }
+        Label {
+            x: 24px;
+            y: 112px;
+            width: 412px;
+            height: 36px;
+            font-size: 24px;
+            font-weight: 600;
+            color: Theme.warning;
+            horizontal-alignment: center;
+            text: root.seconds + " dtk";
+        }
+        Action {
+            x: 24px;
+            y: 162px;
+            width: 412px;
+            primary: true;
+            caption: @tr("Batalkan matikan PC");
+            run => { root.cancel(); }
+        }
+    }
+}
