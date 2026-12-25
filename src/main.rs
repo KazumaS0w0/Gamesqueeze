@@ -2,12 +2,13 @@
 mod catalog;
 mod discovery;
 mod metrics;
+mod store;
 use catalog::Game;
 use metrics::iec;
 use slint::{ComponentHandle, ModelRc, VecModel};
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 slint::include_modules!();
-type Entry = (PathBuf, String, String);
+
 fn rows(v: Vec<Row>) -> ModelRc<Row> {
     Rc::new(VecModel::from(v)).into()
 }
@@ -46,35 +47,49 @@ fn main() -> Result<(), slint::PlatformError> {
             render(&u, &cache.borrow(), &q, &scope, ds)
         }
     });
-    let manual = RefCell::new(Vec::<Entry>::new());
+
     let weak = ui.as_weak();
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<Game>>();
+    let (tx, rx) = std::sync::mpsc::channel::<(Vec<Game>, String)>();
     ui.on_scan(move |add| {
         let Some(u) = weak.upgrade() else { return };
         if u.get_busy() {
             return;
         }
-        if add {
-            let Some(path) = rfd::FileDialog::new()
+        let added = if add {
+            let Some(p) = rfd::FileDialog::new()
                 .set_title("Pilih folder satu game")
                 .pick_folder()
             else {
                 return;
             };
-            let Some(name) = path.file_name() else { return };
-            manual.borrow_mut().push((
-                path.clone(),
-                name.to_string_lossy().into_owned(),
-                "Manual".into(),
-            ));
-        }
+            if p.file_name().is_none() {
+                u.set_notice("Pilih satu folder, bukan seluruh drive".into());
+                return;
+            }
+            Some(p)
+        } else {
+            None
+        };
         u.set_busy(true);
-        let manual = manual.borrow().clone();
+        u.set_notice("".into());
         let tx = tx.clone();
         let weak = u.as_weak();
         std::thread::spawn(move || {
             let mut entries = discovery::discover();
-            entries.extend(manual);
+            let mut notice = String::new();
+            let paths = store::load(added.as_deref()).unwrap_or_else(|e| {
+                notice = format!("Folder manual tidak tersimpan: {e}");
+                added.into_iter().collect()
+            });
+            for path in paths {
+                if let Some(name) = path.file_name() {
+                    entries.push((
+                        path.clone(),
+                        name.to_string_lossy().into_owned(),
+                        "Manual".into(),
+                    ));
+                }
+            }
             let mut seen = std::collections::HashSet::new();
             let mut games = vec![];
             for (path, title, platform) in entries {
@@ -93,15 +108,16 @@ fn main() -> Result<(), slint::PlatformError> {
                 games.push(g);
             }
             games.sort_by_key(|g| std::cmp::Reverse(g.size));
-            if tx.send(games).is_ok() {
+            if tx.send((games, notice)).is_ok() {
                 let _ = weak.upgrade_in_event_loop(|u| u.invoke_ready());
             }
         });
     });
     let weak = ui.as_weak();
     ui.on_ready(move || {
-        if let (Some(u), Ok(games)) = (weak.upgrade(), rx.try_recv()) {
+        if let (Some(u), Ok((games, notice))) = (weak.upgrade(), rx.try_recv()) {
             data.replace(games);
+            u.set_notice(notice.into());
             u.invoke_refresh();
             u.set_busy(false);
         }
