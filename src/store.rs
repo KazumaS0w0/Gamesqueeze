@@ -91,6 +91,12 @@ pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
                  );",
             )?;
             tx.execute_batch(V3_SCHEMA_SQL)?;
+            crate::applog::ok(
+                crate::applog::Category::Storage,
+                Some("SQLite"),
+                "Basis data baru dibuat (skema v3, mode WAL)",
+                None,
+            );
         }
         1 => {
             tx.execute_batch(
@@ -103,9 +109,21 @@ pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
                  );",
             )?;
             tx.execute_batch(V3_SCHEMA_SQL)?;
+            crate::applog::ok(
+                crate::applog::Category::Storage,
+                Some("SQLite"),
+                "Migrasi skema basis data v1 → v3 selesai",
+                None,
+            );
         }
         2 => {
             tx.execute_batch(V3_SCHEMA_SQL)?;
+            crate::applog::ok(
+                crate::applog::Category::Storage,
+                Some("SQLite"),
+                "Migrasi skema basis data v2 → v3 selesai (wof_cache + game_cache)",
+                None,
+            );
         }
         3 => (),
         _ => return Err(rusqlite::Error::InvalidQuery),
@@ -720,6 +738,13 @@ pub fn recover_interrupted(db: &Connection) -> rusqlite::Result<usize> {
             "UPDATE jobs SET state='Terputus', ended=unixepoch(), reason=coalesce(reason,?) WHERE id=?",
             rusqlite::params![reason, job_id],
         )?;
+        crate::applog::warn(
+            crate::applog::Category::Storage,
+            Some("JOB_RECOVERED"),
+            Some(&format!("Job #{job_id}")),
+            format!("Pekerjaan {action} yang terputus dipulihkan menjadi status Terputus"),
+            Some(reason),
+        );
     }
     Ok(count)
 }
@@ -905,6 +930,23 @@ pub fn db_location(
         .join("GameSqueeze");
     std::fs::create_dir_all(&root)?;
     Ok(root.join("library.db"))
+}
+
+pub fn logs_dir() -> Result<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let base = if is_portable() {
+        exe_dir.ok_or("Direktori aplikasi tidak ditemukan")?
+    } else {
+        local
+            .ok_or("LOCALAPPDATA tidak ditemukan")?
+            .join("GameSqueeze")
+    };
+    let dir = base.join("logs");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 #[test]

@@ -710,7 +710,16 @@ fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::erro
 fn sync(ui: &AppWindow, update: Option<i32>) {
     match settings(ui, update) {
         Ok(()) => ui.set_problem("".into()),
-        Err(e) => ui.set_problem(e.to_string().into()),
+        Err(e) => {
+            crate::applog::error(
+                crate::applog::Category::App,
+                Some("SETTINGS_ERR"),
+                Some("Pengaturan"),
+                format!("Gagal memuat atau menyimpan preferensi: {e}"),
+                update.map(|id| format!("preference_id={id}")),
+            );
+            ui.set_problem(e.to_string().into());
+        }
     }
 }
 #[test]
@@ -983,8 +992,21 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
     ui.on_recreate_tray(move || {
         if let Some(u) = weak_tb.upgrade() {
             if attach_tray(&u, &tray_tb) {
+                crate::applog::ok(
+                    crate::applog::Category::App,
+                    Some("System Tray"),
+                    "Ikon system tray berhasil didaftar ulang setelah Explorer restart",
+                    None,
+                );
                 sync(&u, None);
             } else {
+                crate::applog::error(
+                    crate::applog::Category::App,
+                    Some("TRAY_RESTART_FAIL"),
+                    Some("System Tray"),
+                    "Ikon tray gagal didaftar ulang setelah Explorer restart; jendela ditampilkan",
+                    None,
+                );
                 let en = u.get_lang_code().eq_ignore_ascii_case("en");
                 u.set_problem(
                     if en {

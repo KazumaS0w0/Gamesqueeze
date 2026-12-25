@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod applog;
 mod catalog;
 mod compact;
 mod desktop;
@@ -390,9 +391,36 @@ fn render(
             } else {
                 String::new()
             };
+            let issues_block = if g.issues.is_empty() {
+                String::new()
+            } else {
+                let extra = g.issue_count.saturating_sub(g.issues.len());
+                let suffix = if extra > 0 {
+                    if en {
+                        format!("\n… and {extra} more (see Log page)")
+                    } else {
+                        format!("\n… dan {extra} lainnya (lihat halaman Log)")
+                    }
+                } else {
+                    String::new()
+                };
+                if en {
+                    format!(
+                        "\n\nPartial scan issues ({})\n{}{suffix}",
+                        g.issue_count,
+                        g.issues.join("\n")
+                    )
+                } else {
+                    format!(
+                        "\n\nCatatan pindai parsial ({})\n{}{suffix}",
+                        g.issue_count,
+                        g.issues.join("\n")
+                    )
+                }
+            };
             let detail_text = if en {
                 format!(
-                    "{full_meta}\n\n{}\n\nHealth: {health_lbl} · Compression coverage: {cov_lbl}\nLogical size: {} · Allocated: {} · {} WOF files\nCandidates: {} files / {}\n\nDirectStorage ({})\n{evidence}\nRuntime usage: Unverified\nDLL presence does not prove DirectStorage is used at runtime or GPU decompression is active.\nReference: https://github.com/microsoft/DirectStorage\n\nRecent activity\n{recent}",
+                    "{full_meta}\n\n{}\n\nHealth: {health_lbl} · Compression coverage: {cov_lbl}\nLogical size: {} · Allocated: {} · {} WOF files\nCandidates: {} files / {}\n\nDirectStorage ({})\n{evidence}\nRuntime usage: Unverified\nDLL presence does not prove DirectStorage is used at runtime or GPU decompression is active.\nReference: https://github.com/microsoft/DirectStorage{issues_block}\n\nRecent activity\n{recent}",
                     g.path.display(),
                     iec(g.size),
                     iec(g.allocated),
@@ -403,7 +431,7 @@ fn render(
                 )
             } else {
                 format!(
-                    "{full_meta}\n\n{}\n\nKesehatan: {health_lbl} · Cakupan kompresi: {cov_lbl}\nUkuran logis: {} · Alokasi: {} · {} file WOF\nKandidat: {} file / {}\n\nDirectStorage ({})\n{evidence}\nPenggunaan saat bermain: Belum diverifikasi\nKeberadaan DLL tidak membuktikan penggunaan DirectStorage saat bermain atau dekompresi GPU aktif.\nReferensi: https://github.com/microsoft/DirectStorage\n\nAktivitas terakhir\n{recent}",
+                    "{full_meta}\n\n{}\n\nKesehatan: {health_lbl} · Cakupan kompresi: {cov_lbl}\nUkuran logis: {} · Alokasi: {} · {} file WOF\nKandidat: {} file / {}\n\nDirectStorage ({})\n{evidence}\nPenggunaan saat bermain: Belum diverifikasi\nKeberadaan DLL tidak membuktikan penggunaan DirectStorage saat bermain atau dekompresi GPU aktif.\nReferensi: https://github.com/microsoft/DirectStorage{issues_block}\n\nAktivitas terakhir\n{recent}",
                     g.path.display(),
                     iec(g.size),
                     iec(g.allocated),
@@ -1068,6 +1096,40 @@ fn run_profile_scan() {
     let ana_ms = t_ana.elapsed().as_millis();
     let total_ms = t_total.elapsed().as_millis();
 
+    for g in &games {
+        if g.incomplete && !g.issues.is_empty() {
+            let extra = g.issue_count.saturating_sub(g.issues.len());
+            let detail = if extra > 0 {
+                format!("{}\n… dan {extra} item lainnya", g.issues.join("\n"))
+            } else {
+                g.issues.join("\n")
+            };
+            applog::warn(
+                applog::Category::Scan,
+                Some("SCAN_PARTIAL"),
+                Some(&g.title),
+                format!(
+                    "Pemindaian parsial: {} folder/berkas tidak terukur atau dilewati",
+                    g.issue_count
+                ),
+                Some(detail),
+            );
+        }
+    }
+    applog::ok(
+        applog::Category::Scan,
+        Some("ProfileScan"),
+        format!(
+            "Profile scan selesai dalam {total_ms} ms (walk={walk_ms} ms, analyze={ana_ms} ms, {} game, {} berkas)",
+            games.len(),
+            total_stats.files
+        ),
+        Some(format!(
+            "discover={disc_ms}ms · cache_load={cache_load_ms}ms · db={db_ms}ms · method={method} · uncached={uncached_count} · computed={computed_hits} · wof_hits={} · wof_misses={}",
+            total_stats.wof_cache_hits, total_stats.wof_cache_misses
+        )),
+    );
+
     println!(
         "PROFILE total={}ms discover={}ms cache_load={}ms walk={}ms db={}ms analyze={}ms (method={} games={} uncached={} computed={} dirs={} files={} wof_hits={} wof_misses={})",
         total_ms,
@@ -1101,6 +1163,69 @@ fn run_profile_scan() {
     }
 }
 
+fn log_rows(entries: &[applog::LogEntry], en: bool) -> ModelRc<LogRow> {
+    let items: Vec<LogRow> = entries
+        .iter()
+        .map(|e| {
+            let mut preview_parts: Vec<String> = Vec::with_capacity(3);
+            if let Some(code) = &e.code {
+                preview_parts.push(format!("[{code}]"));
+            }
+            if let Some(target) = &e.target {
+                preview_parts.push(target.clone());
+            }
+            if let Some(detail) = &e.detail
+                && let Some(first_line) = detail.lines().next()
+                && !first_line.trim().is_empty()
+            {
+                preview_parts.push(first_line.trim().to_owned());
+            }
+            let preview = if preview_parts.is_empty() {
+                e.timestamp.clone()
+            } else {
+                preview_parts.join("  ·  ")
+            };
+            LogRow {
+                seq: e.seq.to_string().into(),
+                time: e.time_short.as_str().into(),
+                level: e.level.as_i32(),
+                level_label: e.level.badge().into(),
+                category: e.category.label_localized(en).into(),
+                code: e.code.as_deref().unwrap_or_default().into(),
+                target: e.target.as_deref().unwrap_or_default().into(),
+                message: e.message.as_str().into(),
+                preview: preview.into(),
+                detail: applog::format_entry_detail(e, en).into(),
+            }
+        })
+        .collect();
+    Rc::new(VecModel::from(items)).into()
+}
+
+fn sync_logs_ui(ui: &AppWindow, full_list: bool) {
+    let on_log_page = ui.get_page() == 10;
+    if on_log_page {
+        applog::mark_errors_read();
+    }
+    let level_flt = ui.get_log_level_filter();
+    let cat_flt = ui.get_log_category_filter();
+    let query = ui.get_log_query().to_string();
+    let (entries, counts) = applog::snapshot_filtered(level_flt, cat_flt, &query);
+    ui.set_log_total(counts.total as i32);
+    ui.set_log_errors(counts.errors as i32);
+    ui.set_log_warns(counts.warns as i32);
+    ui.set_log_oks(counts.oks as i32);
+    ui.set_log_infos(counts.infos as i32);
+    ui.set_log_unread_errors(if on_log_page {
+        0
+    } else {
+        counts.unread_errors as i32
+    });
+    if on_log_page || full_list {
+        ui.set_logs(log_rows(&entries, metrics::is_english()));
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let portable = std::env::args_os().skip(1).any(|v| v == "--portable")
         || std::env::current_exe()
@@ -1108,7 +1233,19 @@ fn main() -> Result<(), slint::PlatformError> {
             .and_then(|p| p.parent().map(|d| d.join("portable.flag").exists()))
             .unwrap_or(false);
     store::set_portable(portable);
+    if let Ok(log_dir) = store::logs_dir() {
+        applog::init(log_dir);
+    }
+    applog::install_panic_hook();
     if std::env::args_os().skip(1).any(|v| v == "--profile-scan") {
+        applog::info(
+            applog::Category::App,
+            Some("CLI"),
+            format!(
+                "Mode --profile-scan dimulai (v{}, portable={portable})",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
         run_profile_scan();
         return Ok(());
     }
@@ -1119,20 +1256,237 @@ fn main() -> Result<(), slint::PlatformError> {
     else {
         return Ok(());
     };
+    applog::info(
+        applog::Category::App,
+        Some("Startup"),
+        format!(
+            "GameSqueeze v{} dimulai (portable={portable}, tray={silent})",
+            env!("CARGO_PKG_VERSION")
+        ),
+    );
     compact::cleanup_stale_scratch();
-    let _ = store::load(None);
+    if let Err(e) = store::load(None) {
+        applog::error(
+            applog::Category::Storage,
+            Some("DB_INIT_ERR"),
+            Some("SQLite"),
+            format!("Gagal inisialisasi basis data: {e}"),
+            None,
+        );
+    }
     let mut portable_moved = false;
-    if let Ok(db) = store::connect() {
-        let _ = store::recover_interrupted(&db);
-        let _ = store::cleanup_corrupt_games(&db);
-        if portable {
-            let fp = store::machine_fingerprint();
-            if store::verify_portable_machine(&db, &fp) == Ok(false) {
-                portable_moved = true;
+    match store::connect() {
+        Ok(db) => {
+            let recovered = store::recover_interrupted(&db).unwrap_or(0);
+            let cleaned = store::cleanup_corrupt_games(&db).unwrap_or(0);
+            if cleaned > 0 {
+                applog::info(
+                    applog::Category::Storage,
+                    Some("SQLite"),
+                    format!("Membersihkan {cleaned} entri duplikat lama di tabel games"),
+                );
             }
+            if portable {
+                let fp = store::machine_fingerprint();
+                if store::verify_portable_machine(&db, &fp) == Ok(false) {
+                    portable_moved = true;
+                    applog::warn(
+                        applog::Category::App,
+                        Some("PORTABLE_MOVED"),
+                        Some("Portable"),
+                        "Mode portable dibuka di mesin baru: otorisasi jadwal direset",
+                        None,
+                    );
+                }
+            }
+            applog::ok(
+                applog::Category::Storage,
+                Some("SQLite"),
+                format!("Basis data siap (skema v3, WAL, job dipulihkan={recovered})"),
+                None,
+            );
+        }
+        Err(e) => {
+            applog::error(
+                applog::Category::Storage,
+                Some("DB_CONN_ERR"),
+                Some("SQLite"),
+                format!("Gagal membuka koneksi basis data: {e}"),
+                None,
+            );
         }
     }
     let ui = AppWindow::new()?;
+    if let Some(dir) = applog::current_dir() {
+        ui.set_log_dir(dir.display().to_string().into());
+    }
+    sync_logs_ui(&ui, false);
+    {
+        let weak_log = ui.as_weak();
+        applog::set_ui_notifier(move || {
+            let _ = weak_log.upgrade_in_event_loop(|u| {
+                applog::ack_ui_notify();
+                sync_logs_ui(&u, false);
+            });
+        });
+    }
+    {
+        let weak_log = ui.as_weak();
+        ui.on_refresh_logs(move || {
+            if let Some(u) = weak_log.upgrade() {
+                sync_logs_ui(&u, true);
+            }
+        });
+    }
+    {
+        let weak_log = ui.as_weak();
+        ui.on_open_logs_folder(move || {
+            let dir = applog::current_dir().or_else(|| store::logs_dir().ok());
+            if let Some(p) = dir {
+                let _ = std::fs::create_dir_all(&p);
+                if let Err(e) = std::process::Command::new("explorer.exe").arg(&p).spawn() {
+                    applog::error(
+                        applog::Category::App,
+                        Some("EXPLORER_ERR"),
+                        Some("Log"),
+                        format!("Gagal membuka folder log di Explorer: {e}"),
+                        Some(p.display().to_string()),
+                    );
+                }
+            } else if let Some(u) = weak_log.upgrade() {
+                u.set_notice("Folder log tidak tersedia.".into());
+            }
+        });
+    }
+    {
+        let weak_log = ui.as_weak();
+        ui.on_export_logs(move |as_jsonl| {
+            let Some(u) = weak_log.upgrade() else { return };
+            let en = metrics::is_english();
+            let default_name = if as_jsonl {
+                "gamesqueeze-log.jsonl"
+            } else {
+                "gamesqueeze-log.log"
+            };
+            let Some(dest) = rfd::FileDialog::new()
+                .set_title(if en {
+                    if as_jsonl {
+                        "Export logs as JSONL"
+                    } else {
+                        "Export logs as .log"
+                    }
+                } else if as_jsonl {
+                    "Simpan log JSONL"
+                } else {
+                    "Simpan log (.log)"
+                })
+                .set_file_name(default_name)
+                .save_file()
+            else {
+                return;
+            };
+            let (entries, _) = applog::snapshot_filtered(
+                u.get_log_level_filter(),
+                u.get_log_category_filter(),
+                u.get_log_query().as_str(),
+            );
+            let content = if as_jsonl {
+                applog::format_jsonl_export(&entries)
+            } else {
+                applog::format_plain_export(&entries)
+            };
+            match std::fs::write(&dest, content) {
+                Ok(()) => {
+                    applog::ok(
+                        applog::Category::Storage,
+                        Some("Export"),
+                        format!(
+                            "Berhasil mengekspor {} entri log ({})",
+                            entries.len(),
+                            if as_jsonl { "JSONL" } else { ".log" }
+                        ),
+                        Some(dest.display().to_string()),
+                    );
+                    u.set_notice(
+                        if en {
+                            format!("Logs exported to {}", dest.display())
+                        } else {
+                            format!("Log diekspor ke {}", dest.display())
+                        }
+                        .into(),
+                    );
+                }
+                Err(e) => {
+                    applog::error(
+                        applog::Category::Storage,
+                        Some("EXPORT_ERR"),
+                        Some("Export"),
+                        format!("Gagal mengekspor log: {e}"),
+                        Some(dest.display().to_string()),
+                    );
+                    u.set_notice(
+                        if en {
+                            format!("Export failed: {e}")
+                        } else {
+                            format!("Ekspor gagal: {e}")
+                        }
+                        .into(),
+                    );
+                }
+            }
+        });
+    }
+    {
+        let weak_log = ui.as_weak();
+        ui.on_clear_logs(move || {
+            applog::clear_session_view();
+            if let Some(u) = weak_log.upgrade() {
+                sync_logs_ui(&u, true);
+                u.set_notice(
+                    if metrics::is_english() {
+                        "Session log view cleared (daily .log files on disk remain preserved)."
+                    } else {
+                        "Tampilan log sesi dibersihkan (file .log harian di disk tetap aman)."
+                    }
+                    .into(),
+                );
+            }
+        });
+    }
+    {
+        let weak_copy = ui.as_weak();
+        ui.on_copy_detail(move |text| {
+            let Some(u) = weak_copy.upgrade() else { return };
+            let en = metrics::is_english();
+            match applog::copy_to_clipboard(text.as_str()) {
+                Ok(()) => u.set_notice(
+                    if en {
+                        "Log details copied to clipboard."
+                    } else {
+                        "Detail log disalin ke clipboard."
+                    }
+                    .into(),
+                ),
+                Err(e) => {
+                    applog::error(
+                        applog::Category::App,
+                        Some("CLIPBOARD_ERR"),
+                        Some("Clipboard"),
+                        format!("Gagal menyalin ke clipboard: {e}"),
+                        None,
+                    );
+                    u.set_notice(
+                        if en {
+                            format!("Copy failed: {e}")
+                        } else {
+                            format!("Gagal menyalin: {e}")
+                        }
+                        .into(),
+                    );
+                }
+            }
+        });
+    }
     if portable_moved {
         ui.set_notice(
             "Mode portable dibuka di mesin baru: otorisasi jadwal direset untuk validasi ulang."
@@ -1424,7 +1778,13 @@ fn main() -> Result<(), slint::PlatformError> {
             // - Up to 4 workers per SSD + intra-game subtree parallelism for large SSD games
             // - Persistent wof_cache hit = 0 syscalls on already-compressed games
             // - Progressive per-game streaming to UI so fast SSD games appear immediately
+            let scan_started = std::time::Instant::now();
             let total_unique = unique_groups.len();
+            applog::info(
+                applog::Category::Scan,
+                Some("Library"),
+                format!("Pemindaian dimulai ({total_unique} instalasi unik, metode {active_method})"),
+            );
             let all_wof_cache = worker_db
                 .as_ref()
                 .map(store::load_all_wof_cache)
@@ -1452,6 +1812,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
             let mut games: Vec<Game> = Vec::with_capacity(total_unique);
             let mut wof_deltas: Vec<(String, store::WofCacheDelta)> = Vec::new();
+            let mut scan_stats = catalog::WalkStats::default();
             {
                 use std::collections::HashMap;
                 use std::sync::{Condvar, Mutex, mpsc};
@@ -1565,6 +1926,10 @@ fn main() -> Result<(), slint::PlatformError> {
                         std::time::Instant::now() - std::time::Duration::from_millis(250);
                     while let Ok((idx, outcome)) = done_rx.recv() {
                         done_now += 1;
+                        scan_stats.dirs += outcome.stats.dirs;
+                        scan_stats.files += outcome.stats.files;
+                        scan_stats.wof_cache_hits += outcome.stats.wof_cache_hits;
+                        scan_stats.wof_cache_misses += outcome.stats.wof_cache_misses;
                         let mut base_game = outcome.game;
                         if let Some(db) = worker_db.as_ref()
                             && let Ok((managed, restore)) =
@@ -1666,15 +2031,29 @@ fn main() -> Result<(), slint::PlatformError> {
                         |r| r.get::<_, bool>(0),
                     )
                     .unwrap_or(false);
-                if let Ok(Some(alert_title)) =
-                    store::save_scan_batch(db, &games, &wof_deltas, gen_id as i64, alert_opt_in)
-                    && notice.is_empty()
-                {
-                    notice = if en {
-                        format!("Local file changes detected in {alert_title}.")
-                    } else {
-                        format!("Perubahan lokal terdeteksi pada {alert_title}.")
-                    };
+                match store::save_scan_batch(db, &games, &wof_deltas, gen_id as i64, alert_opt_in) {
+                    Ok(Some(alert_title)) => {
+                        applog::info(
+                            applog::Category::Scan,
+                            Some(&alert_title),
+                            "Perubahan berkas lokal terdeteksi setelah kompresi",
+                        );
+                        if notice.is_empty() {
+                            notice = if en {
+                                format!("Local file changes detected in {alert_title}.")
+                            } else {
+                                format!("Perubahan lokal terdeteksi pada {alert_title}.")
+                            };
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(e) => applog::error(
+                        applog::Category::Storage,
+                        Some("DB_SAVE_ERR"),
+                        Some("Scan"),
+                        format!("Gagal menyimpan hasil pemindaian ke basis data: {e}"),
+                        None,
+                    ),
                 }
                 let mut offline = store::cached_offline_games(db, &active_ids);
                 for g in &mut offline {
@@ -1684,6 +2063,19 @@ fn main() -> Result<(), slint::PlatformError> {
                         g.hints = files.clone();
                         g.ds = direct_storage::classify(files, None, complete, Some(checked_at));
                     }
+                }
+                if !offline.is_empty() {
+                    let titles: Vec<&str> = offline.iter().map(|g| g.title.as_str()).collect();
+                    applog::warn(
+                        applog::Category::Scan,
+                        Some("DRIVE_OFFLINE"),
+                        Some("Library"),
+                        format!(
+                            "{} instalasi berada di drive offline dan dikeluarkan dari total aktif",
+                            offline.len()
+                        ),
+                        Some(titles.join(", ")),
+                    );
                 }
                 if !offline.is_empty() && notice.is_empty() {
                     notice = if en {
@@ -1762,14 +2154,55 @@ fn main() -> Result<(), slint::PlatformError> {
                     g.incomplete = true;
                     g.size = 0;
                     g.saved = 0;
+                    applog::warn(
+                        applog::Category::Scan,
+                        Some("ROOT_OVERLAP"),
+                        Some(&g.title),
+                        "Folder game tumpang tindih dengan instalasi lain, dikeluarkan dari total",
+                        Some(g.path.display().to_string()),
+                    );
                     g.platform.push_str(if en {
                         " · Overlapping folder, excluded"
                     } else {
                         " · Folder tumpang tindih, tidak dihitung"
                     });
+                } else if g.incomplete && !g.issues.is_empty() {
+                    let extra = g.issue_count.saturating_sub(g.issues.len());
+                    let detail = if extra > 0 {
+                        format!("{}\n… dan {extra} item lainnya", g.issues.join("\n"))
+                    } else {
+                        g.issues.join("\n")
+                    };
+                    applog::warn(
+                        applog::Category::Scan,
+                        Some("SCAN_PARTIAL"),
+                        Some(&g.title),
+                        format!(
+                            "Pemindaian parsial: {} folder/berkas tidak terukur atau dilewati",
+                            g.issue_count
+                        ),
+                        Some(detail),
+                    );
                 }
             }
             games.sort_by_key(|g| std::cmp::Reverse(g.size));
+            let scan_ms = scan_started.elapsed().as_millis();
+            applog::ok(
+                applog::Category::Scan,
+                Some("Library"),
+                format!(
+                    "Pemindaian selesai dalam {scan_ms} ms ({} game, {} berkas, {} folder)",
+                    games.len(),
+                    scan_stats.files,
+                    scan_stats.dirs
+                ),
+                Some(format!(
+                    "wof_cache_hits={} · wof_cache_misses={} · parsial={}",
+                    scan_stats.wof_cache_hits,
+                    scan_stats.wof_cache_misses,
+                    games.iter().filter(|g| g.incomplete).count()
+                )),
+            );
             if games.iter().any(|g| g.incomplete) && notice.is_empty() {
                 notice = if en {
                     "* Some files could not be measured. Totals cover readable data only.".into()
@@ -1846,6 +2279,13 @@ fn main() -> Result<(), slint::PlatformError> {
             return;
         }
         if let Some(reason) = estimate::idle_deferred() {
+            applog::warn(
+                applog::Category::Analyze,
+                Some("ANALYZE_DEFERRED"),
+                Some("Analisis"),
+                reason,
+                None,
+            );
             u.set_notice(reason.into());
             return;
         }
@@ -1891,6 +2331,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let cancel = cancel_for_analyze.clone();
         cancel.store(false, std::sync::atomic::Ordering::Release);
         worker_analyze.send(move |worker_db| {
+            let ana_started = std::time::Instant::now();
             let en = metrics::is_english();
             let mut cached_deltas: Vec<(String, estimate::EstimateResult)> = Vec::new();
             let mut uncached: Vec<UncachedTarget> = Vec::new();
@@ -2093,19 +2534,44 @@ fn main() -> Result<(), slint::PlatformError> {
             // Persist any completed estimates even if cancelled mid-run so progress is never wasted.
             if let Some(db) = worker_db.as_mut()
                 && !computed_db.is_empty()
+                && let Err(e) = store::save_estimates_batch(db, method, &computed_db)
             {
-                let _ = store::save_estimates_batch(db, method, &computed_db);
+                applog::error(
+                    applog::Category::Storage,
+                    Some("DB_EST_ERR"),
+                    Some("Analisis"),
+                    format!("Gagal menyimpan cache estimasi: {e}"),
+                    None,
+                );
             }
 
             if cancel.load(std::sync::atomic::Ordering::Acquire)
                 || gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected_gen
             {
+                applog::warn(
+                    applog::Category::Analyze,
+                    Some("ANALYZE_CANCEL"),
+                    Some("Analisis"),
+                    "Analisis estimasi dibatalkan sebelum selesai",
+                    None,
+                );
                 let _ = weak.upgrade_in_event_loop(|u| {
                     u.set_analyzing(false);
                     u.set_scan_progress("".into());
                 });
                 return;
             }
+            let measured_ok = computed_db.iter().filter(|x| x.2.is_some()).count();
+            let unmeasurable = computed_db.len().saturating_sub(measured_ok);
+            applog::ok(
+                applog::Category::Analyze,
+                Some("Analisis"),
+                format!(
+                    "Analisis {method} selesai dalam {} ms ({measured_ok} terukur, {unmeasurable} tanpa sampel layak)",
+                    ana_started.elapsed().as_millis()
+                ),
+                None,
+            );
             let note = if en {
                 format!(
                     "{method} · ≈ Sample estimate (4–8 weighted assets by extension & size). Not guaranteed."
@@ -2326,14 +2792,23 @@ fn main() -> Result<(), slint::PlatformError> {
                                     .collect(),
                             ));
                         }
-                        Err(e) => u.set_sample(
-                            if en {
-                                format!("Test failed: {e}")
-                            } else {
-                                format!("Uji gagal: {e}")
-                            }
-                            .into(),
-                        ),
+                        Err(e) => {
+                            applog::error(
+                                applog::Category::Analyze,
+                                Some("BENCH_ERR"),
+                                Some(&file.file_name().unwrap_or_default().to_string_lossy()),
+                                format!("Uji kompresi gagal: {e}"),
+                                Some(file.display().to_string()),
+                            );
+                            u.set_sample(
+                                if en {
+                                    format!("Test failed: {e}")
+                                } else {
+                                    format!("Uji gagal: {e}")
+                                }
+                                .into(),
+                            );
+                        }
                     }
                 });
             });
@@ -2520,6 +2995,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .into(),
             );
             u.set_chosen(Row::default());
+            u.set_is_log_detail(false);
             u.set_active_job_id(id_str);
             u.set_active_job_failed(info.failed_count as i32);
             u.set_active_job_compress(info.is_compress);
@@ -3115,7 +3591,19 @@ fn main() -> Result<(), slint::PlatformError> {
                 cancelled: false,
             };
             plan.execute_with_sink(true, visible, false, || {
+                applog::info(
+                    applog::Category::App,
+                    Some("Shutdown"),
+                    "Meminta shutdown Windows terencana setelah batch selesai",
+                );
                 if let Err(e) = power::request_windows_shutdown() {
+                    applog::error(
+                        applog::Category::App,
+                        Some("SHUTDOWN_ERR"),
+                        Some("Shutdown"),
+                        format!("Shutdown Windows gagal: {e}"),
+                        None,
+                    );
                     u.set_notice(format!("Shutdown gagal: {e}").into());
                 }
             });
@@ -3217,6 +3705,13 @@ fn main() -> Result<(), slint::PlatformError> {
                     });
                 }
                 Err(reason) => {
+                    applog::warn(
+                        applog::Category::Schedule,
+                        Some("SCHED_DEFERRED"),
+                        Some("Jadwal"),
+                        format!("Jadwal otomatis ditunda: {reason}"),
+                        None,
+                    );
                     u.set_notice(
                         if en {
                             format!("Schedule deferred: {reason}")
@@ -3466,6 +3961,12 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
     let res = desktop::run(&ui, instance, silent);
+    applog::clear_ui_notifier();
+    applog::info(
+        applog::Category::App,
+        Some("Shutdown"),
+        "GameSqueeze ditutup secara bersih",
+    );
     drop(worker);
     res
 }
@@ -3997,9 +4498,49 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
                 let _ = slint::select_bundled_translation("id");
                 metrics::set_english_locale(false);
                 app.set_theme(0);
-                app.set_page(9);
-                app.hide().unwrap();
-                slint::quit_event_loop().unwrap();
+                // Render & capture Log viewer page with realistic mixed severity entries
+                applog::clear_session_view();
+                applog::info(
+                    applog::Category::App,
+                    Some("Startup"),
+                    "GameSqueeze v2.0.0 dimulai (portable=false, tray=false)",
+                );
+                applog::ok(
+                    applog::Category::Scan,
+                    Some("Library"),
+                    "Pemindaian selesai dalam 310 ms (35 game, 226113 berkas, 5431 folder)",
+                    Some("wof_cache_hits=36126 · wof_cache_misses=10 · parsial=1".into()),
+                );
+                applog::warn(
+                    applog::Category::Scan,
+                    Some("SCAN_PARTIAL"),
+                    Some("Wallpaper Engine"),
+                    "Pemindaian parsial: 2 folder/berkas tidak terukur atau dilewati",
+                    Some("Folder junction/reparse dilewati: projects\\workshop_link".into()),
+                );
+                applog::error(
+                    applog::Category::Engine,
+                    Some("WOF_JOB_ERR"),
+                    Some("Hades"),
+                    "Job #12 (Kompresi) terhenti: File sedang digunakan proses lain",
+                    Some("file=Content\\Win\\Packages.pkg · error=WOF 80070020".into()),
+                );
+                app.set_log_dir(r"C:\Users\ferym\AppData\Local\GameSqueeze\logs".into());
+                app.set_page(10);
+                sync_logs_ui(&app, true);
+                assert_eq!(app.get_log_errors(), 1);
+                assert_eq!(app.get_log_warns(), 1);
+                assert_eq!(app.get_log_oks(), 1);
+                assert_eq!(app.get_log_infos(), 1);
+                app.window().set_size(slint::LogicalSize::new(1240., 800.));
+                let w4 = app.as_weak();
+                slint::Timer::single_shot(std::time::Duration::from_millis(200), move || {
+                    capture("k07-logs-1240x800-id.png");
+                    let app = w4.unwrap();
+                    app.set_page(9);
+                    app.hide().unwrap();
+                    slint::quit_event_loop().unwrap();
+                });
             });
         });
     });

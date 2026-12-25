@@ -677,3 +677,84 @@ msgid "{n} game"
 msgid_plural "{n} games"
 msgstr[0] "{n} game"
 msgstr[1] "{n} games"
+
+msgid "Log"
+msgstr "Logs"
+
+msgid "error"
+msgstr "errors"
+
+msgid "Error"
+msgstr "Error"
+
+msgid "Peringatan"
+msgstr "Warning"
+
+msgid "Sukses"
+msgstr "Success"
+
+msgid "Info"
+msgstr "Info"
+
+msgid "Cari pesan, game, kode, atau path…"
+msgstr "Search message, game, code, or path…"
+
+msgid "Semua kat."
+msgstr "All cat."
+
+msgid "Aplikasi"
+msgstr "App"
+
+msgid "Pindai"
+msgstr "Scan"
+
+msgid "Analisis"
+msgstr "Analyze"
+
+msgid "Mesin"
+msgstr "Engine"
+
+msgid "Basis Data"
+msgstr "Storage"
+
+msgid "Jadwal"
+msgstr "Schedule"
+
+msgid "Buka folder"
+msgstr "Open folder"
+
+msgid "Ekspor .log"
+msgstr "Export .log"
+
+msgid "Ekspor JSON"
+msgstr "Export JSON"
+
+msgid "Bersihkan"
+msgstr "Clear"
+
+msgid "Menampilkan"
+msgstr "Showing"
+
+msgid "entri"
+msgstr "entries"
+
+msgid "Belum ada catatan log pada sesi ini."
+msgstr "No log entries recorded in this session yet."
+
+msgid "Tidak ada catatan log yang cocok dengan filter aktif."
+msgstr "No log entries match the active filter."
+
+msgid "Buka folder log"
+msgstr "Open logs folder"
+
+msgid "Salin detail ke clipboard"
+msgstr "Copy details to clipboard"
+
+msgid "Buka folder log di Explorer"
+msgstr "Open logs folder in Explorer"
+
+msgid "Log & diagnostik"
+msgstr "Logs & diagnostics"
+
+msgid "Lihat Log"
+msgstr "View Logs"

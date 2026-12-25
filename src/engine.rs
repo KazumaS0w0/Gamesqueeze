@@ -994,7 +994,27 @@ fn run_guarded(
     )?;
     let job = db.last_insert_rowid();
     db.execute("UPDATE jobs SET state='started' WHERE id=?", [job])?;
+    let game_title = root
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let action_lbl = if method.is_some() {
+        "Kompresi"
+    } else {
+        "Dekompresi"
+    };
+    crate::applog::info(
+        crate::applog::Category::Engine,
+        Some(&game_title),
+        format!(
+            "Job #{job} dimulai: {action_lbl} {} ({} file)",
+            method.unwrap_or("WOF"),
+            items.len()
+        ),
+    );
     let mut skipped = false;
+    let mut failed_rel: Option<String> = None;
     let result = (|| -> Result<usize> {
         let mut totals = Some((0i64, 0i64));
         let mut done_count = 0usize;
@@ -1018,14 +1038,16 @@ fn run_guarded(
                 let rem: Vec<u64> = items[idx..].iter().map(|i| i.len).collect();
                 available(&root, &rem)?;
             }
+            let rel = item.path.strip_prefix(&root)?;
+            let rel_str = rel.to_string_lossy().into_owned();
+            failed_rel = Some(rel_str.clone());
             let (f, now) = checked(&item.path)?;
             if &now != item || check_root(&root)? != key {
                 return Err("Identitas berubah".into());
             }
-            let rel = item.path.strip_prefix(&root)?;
             db.execute(
                 "INSERT INTO events(job,at,fid,state,detail) VALUES(?,unixepoch(),?,'started',?)",
-                params![job, item.id, rel.to_string_lossy()],
+                params![job, item.id, rel_str],
             )?;
             let before = crate::compact::allocation(&item.path);
             change(&f, method)?;
@@ -1033,6 +1055,7 @@ fn run_guarded(
             if after.len() != item.len || identity(&f)? != item.id || probe(&item.path)? != method {
                 return Err("Verifikasi WOF gagal".into());
             }
+            failed_rel = None;
             let after_alloc = crate::compact::allocation(&item.path);
             let file_delta = match (before, after_alloc) {
                 (Some(b), Some(a)) => i64::try_from(b)
@@ -1096,6 +1119,45 @@ fn run_guarded(
         "UPDATE jobs SET ended=unixepoch(),state=?,reason=? WHERE id=?",
         params![state, reason, job],
     )?;
+    if skipped {
+        crate::applog::warn(
+            crate::applog::Category::Engine,
+            Some("JOB_SKIP"),
+            Some(&game_title),
+            format!("Job #{job} dilewati pengguna (parsial)"),
+            reason,
+        );
+    } else if let Ok(done) = &result {
+        crate::applog::ok(
+            crate::applog::Category::Engine,
+            Some(&game_title),
+            format!("Job #{job} selesai: {action_lbl} {done} file terverifikasi"),
+            None,
+        );
+    } else if let Err(e) = &result {
+        let msg = e.to_string();
+        if msg.contains("Dibatalkan") {
+            crate::applog::warn(
+                crate::applog::Category::Engine,
+                Some("JOB_CANCEL"),
+                Some(&game_title),
+                format!("Job #{job} dibatalkan setelah file aktif"),
+                Some(msg),
+            );
+        } else {
+            let detail = match failed_rel {
+                Some(rel) => format!("file={rel} · error={msg} · root={}", root.display()),
+                None => format!("error={msg} · root={}", root.display()),
+            };
+            crate::applog::error(
+                crate::applog::Category::Engine,
+                Some("WOF_JOB_ERR"),
+                Some(&game_title),
+                format!("Job #{job} ({action_lbl}) terhenti: {msg}"),
+                Some(detail),
+            );
+        }
+    }
     result
 }
 
@@ -1228,9 +1290,33 @@ fn k02_any_game_running() {
 
 fn idle(root: &Path) -> Result<()> {
     if crate::discovery::steam_patching(root) {
+        let title = root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        crate::applog::warn(
+            crate::applog::Category::Engine,
+            Some("STEAM_PATCH"),
+            Some(&title),
+            "Operasi ditunda: Steam sedang memperbarui atau mengunduh game ini",
+            Some(root.display().to_string()),
+        );
         return Err("Steam sedang memperbarui atau mengunduh game ini".into());
     }
     if playing([root])? {
+        let title = root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        crate::applog::warn(
+            crate::applog::Category::Engine,
+            Some("GAME_RUNNING"),
+            Some(&title),
+            "Operasi ditunda: proses game sedang berjalan",
+            Some(root.display().to_string()),
+        );
         return Err("Tutup game sebelum melanjutkan".into());
     }
     Ok(())

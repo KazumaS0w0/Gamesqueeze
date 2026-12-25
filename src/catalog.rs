@@ -92,6 +92,8 @@ pub struct Game {
     pub wof: usize,
     pub hints: Vec<String>,
     pub incomplete: bool,
+    pub issues: Vec<String>,
+    pub issue_count: usize,
     pub path: PathBuf,
 }
 
@@ -313,6 +315,18 @@ fn h01_evidence() {
     assert_eq!(g.hints, [r"BIN\DStorage.dll"]);
     assert_eq!(g.size, 4);
     assert!(!g.incomplete);
+    assert!(g.issues.is_empty());
+    assert_eq!(g.issue_count, 0);
+}
+
+#[test]
+fn k07_partial_issue_capture() {
+    let missing = std::env::temp_dir().join(format!("gs-missing-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&missing);
+    let g = inspect(&missing);
+    assert!(g.incomplete);
+    assert_eq!(g.issue_count, 1);
+    assert_eq!(g.issues.len(), 1);
 }
 
 #[cfg(test)]
@@ -325,6 +339,8 @@ pub fn inspect_with_exclusions(path: &Path, excluded: &[String]) -> Game {
     inspect_with_cache(path, excluded, None, None, false, 1, None).game
 }
 
+const MAX_ISSUES_PER_GAME: usize = 10;
+
 #[derive(Default)]
 struct WalkAcc {
     size: u128,
@@ -335,6 +351,8 @@ struct WalkAcc {
     eligible: u128,
     candidates: usize,
     incomplete: bool,
+    issues: Vec<String>,
+    issue_count: usize,
     wof_files: Vec<WofEntry>,
     samples: Vec<(u64, PathBuf)>,
     candidate_list: Vec<crate::estimate::Candidate>,
@@ -345,6 +363,14 @@ struct WalkAcc {
 }
 
 impl WalkAcc {
+    fn record_issue(&mut self, make_msg: impl FnOnce() -> String) {
+        self.incomplete = true;
+        self.issue_count += 1;
+        if self.issues.len() < MAX_ISSUES_PER_GAME {
+            self.issues.push(make_msg());
+        }
+    }
+
     fn record_candidate(&mut self, full: PathBuf, rel: PathBuf, logical: u64, mtime: i64) {
         self.eligible += u128::from(logical);
         self.candidates += 1;
@@ -380,7 +406,8 @@ impl WalkAcc {
         if let Some(s) = crate::metrics::saved(logical, alloc, true) {
             self.saved += u128::from(s);
         } else {
-            self.incomplete = true;
+            let rel_disp = rel.display().to_string();
+            self.record_issue(|| format!("Ukuran alokasi WOF tidak terbaca: {rel_disp}"));
         }
         self.wof_files.push(WofEntry {
             rel,
@@ -400,6 +427,13 @@ impl WalkAcc {
         self.eligible += other.eligible;
         self.candidates += other.candidates;
         self.incomplete |= other.incomplete;
+        self.issue_count += other.issue_count;
+        for issue in other.issues {
+            if self.issues.len() >= MAX_ISSUES_PER_GAME {
+                break;
+            }
+            self.issues.push(issue);
+        }
         self.wof_files.append(&mut other.wof_files);
         self.candidate_list.append(&mut other.candidate_list);
         self.hints.append(&mut other.hints);
@@ -421,8 +455,9 @@ impl WalkAcc {
 
 fn read_dir_entries(
     dir: &Path,
+    rel_dir: &Path,
     buf: &mut [u64],
-    incomplete: &mut bool,
+    acc: &mut WalkAcc,
 ) -> Option<Vec<FastDirEntry>> {
     match read_dir_fast(dir, buf) {
         DirReadOutcome::Entries(list) => Some(list),
@@ -431,11 +466,18 @@ fn read_dir_entries(
                 let mut fallback = Vec::new();
                 for item in rd {
                     let Ok(e) = item else {
-                        *incomplete = true;
+                        acc.record_issue(|| {
+                            format!("Entri folder tidak terbaca: {}", rel_dir.display())
+                        });
                         continue;
                     };
                     let Ok(m) = e.path().symlink_metadata() else {
-                        *incomplete = true;
+                        acc.record_issue(|| {
+                            format!(
+                                "Metadata file tidak terbaca: {}",
+                                rel_dir.join(e.file_name()).display()
+                            )
+                        });
                         continue;
                     };
                     fallback.push(FastDirEntry {
@@ -450,13 +492,27 @@ fn read_dir_entries(
                 }
                 Some(fallback)
             }
-            Err(_) => {
-                *incomplete = true;
+            Err(e) => {
+                acc.record_issue(|| {
+                    let loc = if rel_dir.as_os_str().is_empty() {
+                        dir.display().to_string()
+                    } else {
+                        rel_dir.display().to_string()
+                    };
+                    format!("Gagal membaca folder: {loc} ({e})")
+                });
                 None
             }
         },
         DirReadOutcome::Failed => {
-            *incomplete = true;
+            acc.record_issue(|| {
+                let loc = if rel_dir.as_os_str().is_empty() {
+                    dir.display().to_string()
+                } else {
+                    rel_dir.display().to_string()
+                };
+                format!("Folder tidak dapat dibuka atau merupakan tautan/junction: {loc}")
+            });
             None
         }
     }
@@ -492,7 +548,12 @@ fn process_dir_entries(
         let attr = entry.attributes;
         if (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 {
             if (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SPARSE_FILE)) != 0 {
-                acc.incomplete = true;
+                acc.record_issue(|| {
+                    format!(
+                        "Folder junction/reparse dilewati: {}",
+                        make_rel(&entry.name).display()
+                    )
+                });
                 continue;
             }
             let child_excluded = dir_excluded || crate::engine::segment_excluded(&entry.name);
@@ -529,7 +590,12 @@ fn process_dir_entries(
                         acc.size += u128::from(entry.eof);
                         continue;
                     }
-                    acc.incomplete = true;
+                    acc.record_issue(|| {
+                        format!(
+                            "File reparse/sparse dilewati: {}",
+                            make_rel(&entry.name).display()
+                        )
+                    });
                     continue;
                 }
                 acc.stats.wof_cache_misses += 1;
@@ -565,7 +631,12 @@ fn process_dir_entries(
                     continue;
                 }
             }
-            acc.incomplete = true;
+            acc.record_issue(|| {
+                format!(
+                    "File reparse/sparse dilewati: {}",
+                    make_rel(&entry.name).display()
+                )
+            });
             continue;
         }
 
@@ -677,9 +748,14 @@ fn process_dir_entries(
                         acc.record_candidate(full, make_rel(&entry.name), entry.eof, entry.mtime);
                     }
                 }
-                Err(_) => {
+                Err(e) => {
                     if is_eligible {
-                        acc.incomplete = true;
+                        acc.record_issue(|| {
+                            format!(
+                                "Gagal periksa WOF pada {}: {e}",
+                                make_rel(&entry.name).display()
+                            )
+                        });
                     } else {
                         acc.allocated += u128::from(entry.eof);
                     }
@@ -752,7 +828,7 @@ pub(crate) fn inspect_with_cache(
             break;
         }
         acc.stats.dirs += 1;
-        let Some(entries) = read_dir_entries(&dir, &mut dir_buf, &mut acc.incomplete) else {
+        let Some(entries) = read_dir_entries(&dir, &rel_dir, &mut dir_buf, &mut acc) else {
             continue;
         };
         let keep_mask: Vec<bool> = entries
@@ -830,7 +906,8 @@ pub(crate) fn inspect_with_cache(
                             break;
                         };
                         local.stats.dirs += 1;
-                        if let Some(entries) = read_dir_entries(&dir, &mut buf, &mut local.incomplete)
+                        if let Some(entries) =
+                            read_dir_entries(&dir, &rel_dir, &mut buf, &mut local)
                         {
                             // Batch FileId deduplication ONCE per directory (zero per-file lock contention).
                             mask.clear();
@@ -901,6 +978,8 @@ pub(crate) fn inspect_with_cache(
     g.eligible = acc.eligible;
     g.candidates = acc.candidates;
     g.incomplete = acc.incomplete;
+    g.issues = acc.issues;
+    g.issue_count = acc.issue_count;
     g.wof_files = acc.wof_files;
     g.samples = acc.samples;
     g.candidate_list = Arc::new(acc.candidate_list);

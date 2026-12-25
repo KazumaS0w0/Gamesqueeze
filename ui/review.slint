@@ -16,6 +16,7 @@ export component DetailReviewDrawer inherits Rectangle {
     in property <string> active-job-id: "";
     in property <int> active-job-failed: 0;
     in property <bool> active-job-compress: false;
+    in property <bool> is-log-detail: false;
     in-out property <int> method: 2;
     in-out property <bool> ds-batch-override: false;
     in-out property <bool> ds-help-open: false;
@@ -27,6 +28,8 @@ export component DetailReviewDrawer inherits Rectangle {
     callback open-folder(string);
     callback undo-job(string);
     callback retry-job(string);
+    callback copy-detail();
+    callback open-logs-folder();
     callback start();
     callback close();
 
@@ -72,7 +75,7 @@ export component DetailReviewDrawer inherits Rectangle {
             x: 24px;
             y: 64px;
             width: 392px;
-            height: parent.height - 344px;
+            height: root.is-log-detail ? parent.height - 246px : parent.height - 344px;
             content-width: 370px;
             content-height: content-box.preferred-height;
 
@@ -86,7 +89,7 @@ export component DetailReviewDrawer inherits Rectangle {
                 }
 
                 // Per-game DirectStorage opt-in checkboxes for THIS batch only (h07_consent)
-                if root.ds-candidates.length > 0 && !root.running && root.active-job-id == "": Panel {
+                if root.ds-candidates.length > 0 && !root.running && root.active-job-id == "" && !root.is-log-detail: Panel {
                     width: 370px;
                     VerticalLayout {
                         padding: 10px;
@@ -119,7 +122,7 @@ export component DetailReviewDrawer inherits Rectangle {
         }
 
         // Method picker (available both before and INSIDE review for live switching — d02_preview & j02_smart)
-        if !root.running && !root.finished && root.active-job-id == "": Rectangle {
+        if !root.running && !root.finished && root.active-job-id == "" && !root.is-log-detail: Rectangle {
             y: parent.height - 268px;
             height: 200px;
 
@@ -221,6 +224,26 @@ export component DetailReviewDrawer inherits Rectangle {
                 primary: true;
                 busy: root.busy;
                 run => { root.start(); }
+            }
+        }
+
+        if root.is-log-detail: Rectangle {
+            y: parent.height - 170px;
+            height: 98px;
+            Action {
+                x: 24px;
+                y: 0px;
+                width: 392px;
+                primary: true;
+                caption: @tr("" => "Salin detail ke clipboard");
+                run => { root.copy-detail(); }
+            }
+            Action {
+                x: 24px;
+                y: 48px;
+                width: 392px;
+                caption: @tr("" => "Buka folder log di Explorer");
+                run => { root.open-logs-folder(); }
             }
         }
 

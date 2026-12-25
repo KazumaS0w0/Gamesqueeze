@@ -676,3 +676,84 @@ msgstr "Keluar"
 msgid "{n} game"
 msgid_plural "{n} games"
 msgstr[0] "{n} game"
+
+msgid "Log"
+msgstr "Log"
+
+msgid "error"
+msgstr "error"
+
+msgid "Error"
+msgstr "Error"
+
+msgid "Peringatan"
+msgstr "Peringatan"
+
+msgid "Sukses"
+msgstr "Sukses"
+
+msgid "Info"
+msgstr "Info"
+
+msgid "Cari pesan, game, kode, atau path…"
+msgstr "Cari pesan, game, kode, atau path…"
+
+msgid "Semua kat."
+msgstr "Semua kat."
+
+msgid "Aplikasi"
+msgstr "Aplikasi"
+
+msgid "Pindai"
+msgstr "Pindai"
+
+msgid "Analisis"
+msgstr "Analisis"
+
+msgid "Mesin"
+msgstr "Mesin"
+
+msgid "Basis Data"
+msgstr "Basis Data"
+
+msgid "Jadwal"
+msgstr "Jadwal"
+
+msgid "Buka folder"
+msgstr "Buka folder"
+
+msgid "Ekspor .log"
+msgstr "Ekspor .log"
+
+msgid "Ekspor JSON"
+msgstr "Ekspor JSON"
+
+msgid "Bersihkan"
+msgstr "Bersihkan"
+
+msgid "Menampilkan"
+msgstr "Menampilkan"
+
+msgid "entri"
+msgstr "entri"
+
+msgid "Belum ada catatan log pada sesi ini."
+msgstr "Belum ada catatan log pada sesi ini."
+
+msgid "Tidak ada catatan log yang cocok dengan filter aktif."
+msgstr "Tidak ada catatan log yang cocok dengan filter aktif."
+
+msgid "Buka folder log"
+msgstr "Buka folder log"
+
+msgid "Salin detail ke clipboard"
+msgstr "Salin detail ke clipboard"
+
+msgid "Buka folder log di Explorer"
+msgstr "Buka folder log di Explorer"
+
+msgid "Log & diagnostik"
+msgstr "Log & diagnostik"
+
+msgid "Lihat Log"
+msgstr "Lihat Log"

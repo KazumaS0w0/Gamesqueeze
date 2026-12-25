@@ -166,8 +166,27 @@ fn steam_game(apps: &Path, text: &str) -> Option<DiscoveredGame> {
 }
 
 fn epic_game(file: &Path) -> Option<DiscoveredGame> {
-    let text = fs::read_to_string(file).ok()?;
-    let item: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let Ok(text) = fs::read_to_string(file) else {
+        crate::applog::warn(
+            crate::applog::Category::Scan,
+            Some("EPIC_ITEM"),
+            Some("Epic"),
+            "Gagal membaca file manifes Epic",
+            Some(file.display().to_string()),
+        );
+        return None;
+    };
+    let Ok(item) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+    else {
+        crate::applog::warn(
+            crate::applog::Category::Scan,
+            Some("EPIC_ITEM"),
+            Some("Epic"),
+            "Manifes Epic tidak valid (JSON rusak), dilewati",
+            Some(file.display().to_string()),
+        );
+        return None;
+    };
     if let Some(flag) = item.get("bIsIncompleteInstall")
         && flag.as_bool()?
     {
@@ -198,7 +217,13 @@ fn scan(steam: Option<&Path>, program_data: Option<&Path>) -> Vec<DiscoveredGame
                 {
                     Some(game) if game.path.is_dir() => games.push(game),
                     Some(_) => (),
-                    None => eprintln!("Manifes Steam tidak valid: {}", file.display()),
+                    None => crate::applog::warn(
+                        crate::applog::Category::Scan,
+                        Some("STEAM_ACF"),
+                        Some("Steam"),
+                        "Manifes Steam tidak valid, dilewati",
+                        Some(file.display().to_string()),
+                    ),
                 }
             }
         }

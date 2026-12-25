@@ -8,9 +8,10 @@ export component NavRail inherits Rectangle {
     in property <bool> running: false;
     in property <int> updates-count: 0;
     in property <int> queue-remaining: 0;
+    in property <int> log-errors: 0;
     callback navigate(int);
 
-    property <bool> short: root.height < 640px;
+    property <bool> short: root.height < 690px;
     property <length> btn-h: root.short ? 32px : 40px;
     property <length> y-dash: root.short ? 50px : 90px;
     property <length> y-ana: root.short ? 86px : 134px;
@@ -20,6 +21,7 @@ export component NavRail inherits Rectangle {
     property <length> y-que: root.short ? 236px : 340px;
     property <length> y-tst: root.short ? 272px : 384px;
     property <length> y-his: root.short ? 314px : 458px;
+    property <length> y-log: root.short ? 350px : 502px;
     property <length> y-sep: root.short ? root.height - 108px : root.height - 134px;
     property <length> y-set: root.short ? root.height - 100px : root.height - 124px;
     property <length> y-abt: root.short ? root.height - 64px : root.height - 80px;
@@ -34,6 +36,7 @@ export component NavRail inherits Rectangle {
         : btn-que.hovered ? (root.running ? @tr("" => "Antrean") + " (" + max(1, root.queue-remaining) + ")" : @tr("" => "Antrean"))
         : btn-tst.hovered ? @tr("" => "Uji kompresi")
         : btn-his.hovered ? @tr("" => "Riwayat")
+        : btn-log.hovered ? (root.log-errors > 0 ? @tr("" => "Log") + " (" + root.log-errors + " " + @tr("" => "error") + ")" : @tr("" => "Log"))
         : btn-set.hovered ? @tr("" => "Pengaturan")
         : btn-abt.hovered ? @tr("" => "Tentang")
         : "";
@@ -47,6 +50,7 @@ export component NavRail inherits Rectangle {
         : btn-que.hovered ? root.y-que
         : btn-tst.hovered ? root.y-tst
         : btn-his.hovered ? root.y-his
+        : btn-log.hovered ? root.y-log
         : btn-set.hovered ? root.y-set
         : root.y-abt;
 
@@ -188,6 +192,25 @@ export component NavRail inherits Rectangle {
         selected: root.current-page == 4;
         run => { root.navigate(4); }
     }
+    btn-log := Action {
+        icon: @image-url("icons/logs.svg");
+        x: 10px;
+        y: root.y-log;
+        width: parent.width - 20px;
+        height: root.btn-h;
+        compact: root.compact;
+        caption: root.log-errors > 0 ? @tr("" => "Log") + " (" + root.log-errors + ")" : @tr("" => "Log");
+        selected: root.current-page == 10;
+        run => { root.navigate(10); }
+    }
+    if root.log-errors > 0: Rectangle {
+        x: root.compact ? 44px : parent.width - 26px;
+        y: root.y-log + (root.btn-h - 8px) / 2;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: Theme.failed;
+    }
 
     // Footer separator + Pengaturan + Tentang + Worker status
     Rectangle {
@@ -239,6 +262,7 @@ export component NavRail inherits Rectangle {
             : root.current-page == 9 ? root.y-que
             : root.current-page == 3 ? root.y-tst
             : root.current-page == 4 ? root.y-his
+            : root.current-page == 10 ? root.y-log
             : root.current-page == 5 ? root.y-set
             : root.y-abt) + (root.short ? 4px : 6px);
         width: 4px;

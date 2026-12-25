@@ -6,6 +6,19 @@ export struct CommandRow {
     page: int,
 }
 
+export struct LogRow {
+    seq: string,
+    time: string,
+    level: int,
+    level-label: string,
+    category: string,
+    code: string,
+    target: string,
+    message: string,
+    preview: string,
+    detail: string,
+}
+
 export struct Row {
     saved-label: string,
     estimate-label: string,
