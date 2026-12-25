@@ -147,7 +147,12 @@ fn h01_evidence() {
     assert!(!g.incomplete);
 }
 
+#[cfg(test)]
 pub fn inspect(path: &Path) -> Game {
+    inspect_with_exclusions(path, &[])
+}
+
+pub fn inspect_with_exclusions(path: &Path, excluded: &[String]) -> Game {
     let mut g = Game {
         id: dir_identity(path).unwrap_or_else(|| path.to_string_lossy().into_owned()),
         path: path.to_owned(),
@@ -204,7 +209,7 @@ pub fn inspect(path: &Path) -> Game {
             g.size += m.len() as u128;
             if crate::engine::ordinary(m.file_attributes())
                 && p.strip_prefix(path)
-                    .is_ok_and(|r| crate::engine::eligible(r, m.len()))
+                    .is_ok_and(|r| crate::engine::eligible_with_exclusions(r, m.len(), excluded))
             {
                 match crate::compact::probe(&p) {
                     Ok(None) => {

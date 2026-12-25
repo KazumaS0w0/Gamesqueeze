@@ -103,6 +103,142 @@ fn os_review() {
     assert_eq!(fs::read(p).unwrap(), data);
 }
 
+pub fn parse_exclusions(raw: &str) -> Vec<String> {
+    raw.split([',', ';', ' '])
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub fn load_exclusions(db: &Connection) -> Vec<String> {
+    use rusqlite::OptionalExtension;
+    db.query_row(
+        "SELECT value FROM settings WHERE key='excluded_exts'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .map(|s| parse_exclusions(&s))
+    .unwrap_or_default()
+}
+
+pub fn save_exclusions(db: &Connection, raw: &str) -> rusqlite::Result<String> {
+    let norm = parse_exclusions(raw).join(",");
+    db.execute(
+        "INSERT OR REPLACE INTO settings(key,value) VALUES('excluded_exts',?)",
+        [&norm],
+    )?;
+    Ok(norm)
+}
+
+pub fn eligible_with_exclusions(rel: &Path, len: u64, excluded: &[String]) -> bool {
+    if !eligible(rel, len) {
+        return false;
+    }
+    if let Some(ext) = rel.extension().and_then(|x| x.to_str())
+        && excluded.iter().any(|e| ext.eq_ignore_ascii_case(e))
+    {
+        return false;
+    }
+    true
+}
+
+#[test]
+fn j13_exclude() {
+    let ex = parse_exclusions(".pak, VPK");
+    assert!(!eligible_with_exclusions(Path::new("a.pak"), 65536, &ex));
+    assert!(!eligible_with_exclusions(Path::new("a.vpk"), 65536, &ex));
+    assert!(eligible_with_exclusions(Path::new("a.ucas"), 65536, &ex));
+    // Never relaxes built-in guards
+    assert!(!eligible_with_exclusions(
+        Path::new("mods/a.ucas"),
+        65536,
+        &[]
+    ));
+}
+
+pub fn prepare_undo_job(db: &Connection, job_id: i64) -> Result<Plan> {
+    use std::os::windows::ffi::OsStringExt;
+    let (game_id, root_bytes, action): (String, Vec<u8>, String) = db.query_row(
+        "SELECT j.game, g.root, j.action FROM jobs j JOIN games g ON g.id=j.game WHERE j.id=?",
+        [job_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if action != "Kompresi" {
+        return Err("Hanya pekerjaan kompresi yang bisa dipulihkan".into());
+    }
+    if !root_bytes.len().is_multiple_of(2) {
+        return Err("Path game rusak".into());
+    }
+    let words: Vec<u16> = root_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|x| u16::from_le_bytes([x[0], x[1]]))
+        .collect();
+    let root = PathBuf::from(std::ffi::OsString::from_wide(&words));
+    let key = check_root(&root)?;
+    if key != game_id {
+        return Err("Identitas folder game berubah".into());
+    }
+    idle(&root)?;
+    let mut stmt = db.prepare(
+        "SELECT DISTINCT e.fid, f.rel, f.logical, f.mtime, f.method
+         FROM events e JOIN files f ON f.game=? AND f.fid=e.fid
+         WHERE e.job=? AND e.state='verified' AND f.owned=1",
+    )?;
+    let mut items = Vec::new();
+    let mut rows = stmt.query(params![key, job_id])?;
+    while let Some(row) = rows.next()? {
+        let fid: String = row.get(0)?;
+        let rel_bytes: Vec<u8> = row.get(1)?;
+        let logical: i64 = row.get(2)?;
+        let mtime: i64 = row.get(3)?;
+        let method: Option<String> = row.get(4)?;
+        if !rel_bytes.len().is_multiple_of(2) {
+            continue;
+        }
+        let rel_words: Vec<u16> = rel_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|x| u16::from_le_bytes([x[0], x[1]]))
+            .collect();
+        let rel = PathBuf::from(std::ffi::OsString::from_wide(&rel_words));
+        if !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        let full = root.join(&rel);
+        if let Ok((_, item)) = checked(&full)
+            && item.id == fid
+            && i64::try_from(item.len).ok() == Some(logical)
+            && item.time == mtime
+            && item.before.is_some()
+            && item.before == method.as_deref()
+        {
+            items.push(item);
+        }
+    }
+    if items.is_empty() {
+        return Err("Tidak ada file dari pekerjaan ini yang masih cocok untuk dipulihkan".into());
+    }
+    items.sort_by(|a, b| a.path.cmp(&b.path));
+    let sizes: Vec<u64> = items.iter().map(|i| i.len).collect();
+    available(&root, &sizes)?;
+    Ok(Plan {
+        root,
+        key,
+        method: None,
+        allow_ds: true,
+        items,
+    })
+}
+
 pub fn eligible(rel: &Path, len: u64) -> bool {
     len >= 65536
         && rel.components().all(|part| {
@@ -426,6 +562,7 @@ pub fn prepare_with_ds(
 ) -> Result<Plan> {
     let key = check_root(root)?;
     idle(root)?;
+    let excluded = load_exclusions(db);
     let mut dirs = vec![root.to_owned()];
     let mut items = vec![];
     while let Some(dir) = dirs.pop() {
@@ -451,7 +588,7 @@ pub fn prepare_with_ds(
                 return Err("Indikasi DirectStorage: kompresi ditunda".into());
             }
             if method.is_some() {
-                if !eligible(rel, m.len()) || !ordinary(attr) {
+                if !eligible_with_exclusions(rel, m.len(), &excluded) || !ordinary(attr) {
                     continue;
                 }
             } else if !db.query_row(

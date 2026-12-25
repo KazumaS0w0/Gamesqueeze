@@ -6,6 +6,7 @@ mod direct_storage;
 mod discovery;
 mod engine;
 mod estimate;
+mod export;
 mod health;
 mod metrics;
 mod monitor;
@@ -611,6 +612,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 });
             }
             let db = store::connect().ok();
+            let excluded = db.as_ref().map(engine::load_exclusions).unwrap_or_default();
             let ds_sources = direct_storage::bundled_sources();
             let mut games = vec![];
             for entry in entries {
@@ -620,7 +622,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let Ok(path) = entry.path.canonicalize() else {
                     continue;
                 };
-                let mut g = catalog::inspect(&path);
+                let mut g = catalog::inspect_with_exclusions(&path, &excluded);
                 let doc = direct_storage::match_source(
                     &ds_sources,
                     &entry.platform,
@@ -1013,8 +1015,88 @@ fn main() -> Result<(), slint::PlatformError> {
         if let Ok(text) = store::connect().and_then(|db| store::job_detail(&db, job_id)) {
             u.set_heading(format!("Detail pekerjaan #{job_id}").into());
             u.set_chosen(Row::default());
+            u.set_active_job_id(id_str);
             u.set_detail(text.into());
         }
+    });
+    let weak_exp = ui.as_weak();
+    ui.on_export_history(move || {
+        let Some(u) = weak_exp.upgrade() else { return };
+        let Some(dest) = rfd::FileDialog::new()
+            .set_title("Simpan riwayat CSV")
+            .set_file_name("gamesqueeze-riwayat.csv")
+            .save_file()
+        else {
+            return;
+        };
+        let flt = u.get_history_filter();
+        if let Ok(entries) = store::connect().and_then(|db| store::history(&db)) {
+            let filtered: Vec<_> = entries
+                .into_iter()
+                .filter(|h| match flt {
+                    1 => h.state == "Selesai",
+                    2 => h.state == "Parsial",
+                    3 => h.state == "Terhenti" || h.state == "Terputus",
+                    _ => true,
+                })
+                .collect();
+            let csv = export::history_to_csv(&filtered);
+            match std::fs::write(&dest, csv) {
+                Ok(()) => u.set_notice(format!("Riwayat diekspor ke {}", dest.display()).into()),
+                Err(e) => u.set_notice(format!("Ekspor gagal: {e}").into()),
+            }
+        }
+    });
+    let weak_ex = ui.as_weak();
+    ui.on_save_exclusions(move |raw| {
+        let Some(u) = weak_ex.upgrade() else { return };
+        if let Ok(db) = store::connect()
+            && let Ok(norm) = engine::save_exclusions(&db, raw.as_str())
+        {
+            u.set_excluded_exts(norm.into());
+            u.set_notice("Aturan pengecualian ekstensi disimpan. Memindai ulang…".into());
+            u.invoke_scan(false);
+        }
+    });
+    let slot_undo = pending.clone();
+    let weak_undo = ui.as_weak();
+    ui.on_undo_job(move |id_str| {
+        let Some(u) = weak_undo.upgrade() else { return };
+        if u.get_busy() {
+            return;
+        }
+        let Ok(job_id) = id_str.parse::<i64>() else {
+            return;
+        };
+        let slot = slot_undo.clone();
+        let weak = u.as_weak();
+        u.set_busy(true);
+        u.set_message("Memeriksa berkas pekerjaan untuk pemulihan…".into());
+        std::thread::spawn(move || {
+            let res = store::connect()
+                .and_then(|db| engine::prepare_undo_job(&db, job_id))
+                .map_err(|e| e.to_string());
+            let _ = weak.upgrade_in_event_loop(move |u| {
+                u.set_busy(false);
+                match res {
+                    Ok(plan) => {
+                        let msg = format!(
+                            "Pulihkan hasil pekerjaan #{job_id} · {} · {} file · {}\n\nHanya berkas yang belum berubah sejak pekerjaan tersebut yang dipulihkan.",
+                            plan.title(),
+                            plan.count(),
+                            iec(plan.total())
+                        );
+                        u.set_message(msg.into());
+                        *slot.lock().unwrap() = Some(vec![plan]);
+                        u.set_reviewing(true);
+                    }
+                    Err(e) => {
+                        u.set_message(format!("Tidak dapat memulihkan: {e}").into());
+                        u.set_finished(true);
+                    }
+                }
+            });
+        });
     });
     let weak_rm = ui.as_weak();
     ui.on_remove_folder(move |path| {
@@ -1214,6 +1296,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 u.set_gaming_wait(false);
                 u.set_busy(false);
                 u.set_success(success);
+                if desktop::should_notify(u.get_notify_done(), u.get_worker_mode()) {
+                    u.set_notice(format!("Notifikasi batch · {msg}").into());
+                }
                 u.set_job_text(msg.into());
                 u.set_eta("—".into());
                 u.invoke_scan(false);

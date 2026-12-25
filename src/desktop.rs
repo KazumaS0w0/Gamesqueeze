@@ -212,6 +212,17 @@ fn e03_settings() {
     assert!(!pref(&db, "scan_on_open", true, None).unwrap());
 }
 
+pub fn should_notify(enabled: bool, worker_mode: i32) -> bool {
+    enabled && worker_mode != 3
+}
+
+#[test]
+fn j14_notify() {
+    assert!(!should_notify(false, 1));
+    assert!(should_notify(true, 1));
+    assert!(!should_notify(true, 3));
+}
+
 fn default_method(db: &rusqlite::Connection, update: Option<i32>) -> rusqlite::Result<i32> {
     if let Some(m @ 0..=3) = update {
         db.execute(
@@ -264,6 +275,13 @@ fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::erro
         true,
         (update == Some(17)).then(|| !ui.get_auto_estimate()),
     )?);
+    ui.set_notify_done(pref(
+        &db,
+        "notify_done",
+        false,
+        (update == Some(19)).then(|| !ui.get_notify_done()),
+    )?);
+    ui.set_excluded_exts(crate::engine::load_exclusions(&db).join(",").into());
     ui.set_minimize(
         pref(
             &db,
