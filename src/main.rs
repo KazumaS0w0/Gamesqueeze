@@ -192,6 +192,7 @@ fn render(
     let query = q.to_lowercase();
     let page = ui.get_page();
     let plat_filter = ui.get_platform_filter();
+    let status_filter = ui.get_status_filter();
     let ds_filter = ui.get_ds_filter();
     let sort_mode = ui.get_sort_mode();
     let mut filtered: Vec<&Game> = data
@@ -203,6 +204,13 @@ fn render(
                 3 => g.platform.contains("Manual"),
                 _ => true,
             };
+            let st_ok = match status_filter {
+                1 => g.ready(),
+                2 => g.health() == health::Health::Optimized,
+                3 => g.health() == health::Health::NeedsRecompress,
+                4 => g.health() == health::Health::Unavailable || g.offline,
+                _ => true,
+            };
             let ds_ok = match ds_filter {
                 1 => g.ds.confidence == direct_storage::Confidence::Documented,
                 2 => {
@@ -212,6 +220,7 @@ fn render(
                 _ => !ds || !g.hints.is_empty(),
             };
             plat_ok
+                && st_ok
                 && ds_ok
                 && (page != 7
                     || (g.ready() && (g.update_info.has_candidates() || g.managed))
@@ -307,11 +316,20 @@ fn render(
             } else {
                 g.recent_jobs.join("\n")
             };
+            let restore_tip = if page == 8 && g.restore {
+                let need = g.wof_logical.saturating_add(512 << 20);
+                let avail = storage::capacity(&format!("{}\\", g.drive))
+                    .map(|(_, f)| iec(u128::from(f)))
+                    .unwrap_or_else(|| "—".into());
+                format!("Butuh {} · Tersedia {avail}", iec(need))
+            } else {
+                String::new()
+            };
             Row {
                 key: key_str.as_str().into(),
                 saving: g.saved as f32 / largest,
                 potential_ratio: g.estimate.unwrap_or(0) as f32 / largest,
-                tooltip: String::new().into(),
+                tooltip: restore_tip.into(),
                 can: g.ready(),
                 can_override: g.ready_ignoring_ds() && !g.ready(),
                 restore: g.restore,
@@ -558,6 +576,28 @@ fn main() -> Result<(), slint::PlatformError> {
         if let Some(u) = weak.upgrade() {
             u.invoke_refresh();
         }
+    });
+    let weak_drv = ui.as_weak();
+    let data_drv = data.clone();
+    ui.on_cycle_drive(move || {
+        let Some(u) = weak_drv.upgrade() else { return };
+        let mut drives: Vec<String> = data_drv
+            .borrow()
+            .iter()
+            .filter(|g| !g.offline && !g.drive.is_empty())
+            .map(|g| g.drive.clone())
+            .collect();
+        drives.sort();
+        drives.dedup();
+        let cur = u.get_scope().to_string();
+        let next = if cur.is_empty() {
+            drives.first().cloned().unwrap_or_default()
+        } else if let Some(pos) = drives.iter().position(|d| d == &cur) {
+            drives.get(pos + 1).cloned().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        u.set_scope(next.into());
     });
 
     let weak = ui.as_weak();
@@ -952,60 +992,105 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
-    let weak = ui.as_weak();
+    let bench_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_btn = bench_cancel.clone();
+    ui.on_cancel_benchmark(move || {
+        cancel_btn.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let run_benchmark_file = {
+        let weak = ui.as_weak();
+        let cancel_flag = bench_cancel.clone();
+        Rc::new(move |file: PathBuf| {
+            let Some(u) = weak.upgrade() else { return };
+            if u.get_busy() {
+                return;
+            }
+            cancel_flag.store(false, std::sync::atomic::Ordering::Release);
+            u.set_busy(true);
+            u.set_testing(true);
+            u.set_results(rows(vec![]));
+            u.set_advice("".into());
+            u.set_sample("Menguji salinan…".into());
+            let weak = u.as_weak();
+            let cancel = cancel_flag.clone();
+            std::thread::spawn(move || {
+                let result = compact::benchmark_cancellable(&file, &cancel);
+                let _ = weak.upgrade_in_event_loop(move |u| {
+                    u.set_busy(false);
+                    u.set_testing(false);
+                    match result {
+                        Ok(values) => {
+                            u.set_advice(
+                                match recommend::choose(&values) {
+                                    recommend::Advice::Use(m) => format!(
+                                        "Smart · {m} — tercepat dalam 2 poin persentase dari hasil terbaik (heuristik, bukan prediksi FPS)"
+                                    ),
+                                    recommend::Advice::Skip => {
+                                        "Smart · Lewati — penghematan terbaik di bawah 3%".into()
+                                    }
+                                    recommend::Advice::Unknown => {
+                                        "Data belum cukup untuk rekomendasi".into()
+                                    }
+                                }
+                                .into(),
+                            );
+                            u.set_sample(
+                                file.file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .as_ref()
+                                    .into(),
+                            );
+                            u.set_results(rows(
+                                values
+                                    .into_iter()
+                                    .map(|recommend::Measurement { mode, size: n, micros }| {
+                                        let ratio = n as f32 / 1048576.0;
+                                        Row {
+                                            name: mode.into(),
+                                            detail: format!("{:.1} ms", micros as f64 / 1000.)
+                                                .replace('.', ",")
+                                                .into(),
+                                            size: iec(n.into()).into(),
+                                            ratio: ratio.min(1.0),
+                                            meta: format!("{:.1}%", 100.0 * (1.0 - ratio))
+                                                .replace('.', ",")
+                                                .into(),
+                                            ..Default::default()
+                                        }
+                                    })
+                                    .collect(),
+                            ));
+                        }
+                        Err(e) => u.set_sample(format!("Uji gagal: {e}").into()),
+                    }
+                });
+            });
+        })
+    };
+    let bench_pick = run_benchmark_file.clone();
     ui.on_benchmark(move || {
-        let Some(u) = weak.upgrade() else { return };
-        if u.get_busy() {
-            return;
-        }
-        let Some(file) = rfd::FileDialog::new()
+        if let Some(file) = rfd::FileDialog::new()
             .set_title("Pilih file aset game minimal 1 MiB")
             .pick_file()
-        else {
-            return;
-        };
-        u.set_busy(true);
-        u.set_testing(true);
-        u.set_results(rows(vec![]));
-        u.set_advice("".into());u.set_sample("Menguji salinan…".into());
-        let weak = u.as_weak();
-        std::thread::spawn(move || {
-            let result = compact::benchmark(&file);
-            let _ = weak.upgrade_in_event_loop(move |u| {
-                u.set_busy(false);
-                u.set_testing(false);
-                match result {
-                    Ok(values) => {
-                        u.set_advice(match recommend::choose(&values){recommend::Advice::Use(m)=>format!("Smart · {m} — tercepat dalam 2 poin persentase dari hasil terbaik"),recommend::Advice::Skip=>"Smart · Lewati — penghematan terbaik di bawah 3%".into(),recommend::Advice::Unknown=>"Data belum cukup untuk rekomendasi".into()}.into());
-                        u.set_sample(
-                            file.file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .as_ref()
-                                .into(),
-                        );
-                        u.set_results(rows(
-                            values
-                                .into_iter()
-                                .map(|recommend::Measurement{mode,size:n,micros}| {
-                                    let ratio = n as f32 / 1048576.0;
-                                    Row {
-                                        name: mode.into(),detail:format!("{:.1} ms",micros as f64/1000.).replace('.',",").into(),
-                                        size: iec(n.into()).into(),
-                                        ratio: ratio.min(1.0),
-                                        meta: format!("{:.1}%", 100.0 * (1.0 - ratio))
-                                            .replace('.', ",")
-                                            .into(),
-                                        ..Default::default()
-                                    }
-                                })
-                                .collect(),
-                        ));
-                    }
-                    Err(e) => u.set_sample(format!("Uji gagal: {e}").into()),
-                }
-            });
-        });
+        {
+            bench_pick(file);
+        }
+    });
+    let bench_game_data = library.clone();
+    let bench_game_run = run_benchmark_file.clone();
+    let bench_game_weak = ui.as_weak();
+    ui.on_benchmark_game(move || {
+        let sample = bench_game_data
+            .borrow()
+            .iter()
+            .filter(|g| g.ready())
+            .find_map(|g| g.samples.first().map(|(_, p)| p.clone()));
+        if let Some(file) = sample {
+            bench_game_run(file);
+        } else if let Some(u) = bench_game_weak.upgrade() {
+            u.set_sample("Tidak ada aset ≥1 MiB pada game yang layak.".into());
+        }
     });
     use std::sync::{
         Arc, Mutex,
@@ -1013,7 +1098,6 @@ fn main() -> Result<(), slint::PlatformError> {
     };
     let pending = Arc::new(Mutex::new(None));
     let slot = pending.clone();
-    let weak = ui.as_weak();
     let slot_sel = pending.clone();
     let weak_sel = ui.as_weak();
     let lib_sel = library.clone();
@@ -1112,12 +1196,84 @@ fn main() -> Result<(), slint::PlatformError> {
         let Ok(job_id) = id_str.parse::<i64>() else {
             return;
         };
-        if let Ok(text) = store::connect().and_then(|db| store::job_detail(&db, job_id)) {
+        if let Ok(info) = store::connect().and_then(|db| store::job_detail(&db, job_id)) {
             u.set_heading(format!("Detail pekerjaan #{job_id}").into());
             u.set_chosen(Row::default());
             u.set_active_job_id(id_str);
-            u.set_detail(text.into());
+            u.set_active_job_failed(info.failed_count as i32);
+            u.set_active_job_compress(info.is_compress);
+            u.set_detail(info.text.into());
         }
+    });
+    let slot_retry = pending.clone();
+    let weak_retry = ui.as_weak();
+    ui.on_retry_job(move |id_str| {
+        let Some(u) = weak_retry.upgrade() else { return };
+        if u.get_busy() {
+            return;
+        }
+        let Ok(job_id) = id_str.parse::<i64>() else {
+            return;
+        };
+        let slot = slot_retry.clone();
+        let weak = u.as_weak();
+        u.set_busy(true);
+        u.set_message("Memeriksa berkas gagal untuk dicoba lagi…".into());
+        std::thread::spawn(move || {
+            let res = store::connect()
+                .and_then(|db| engine::prepare_retry_failed_job(&db, job_id))
+                .map_err(|e| e.to_string());
+            let _ = weak.upgrade_in_event_loop(move |u| {
+                u.set_busy(false);
+                match res {
+                    Ok(plan) => {
+                        let msg = format!(
+                            "Coba lagi pekerjaan #{job_id} · {} · {} berkas gagal · {}\n\nRiwayat lama tidak diubah.",
+                            plan.title(),
+                            plan.count(),
+                            iec(plan.total())
+                        );
+                        u.set_message(msg.into());
+                        *slot.lock().unwrap() = Some(vec![plan]);
+                        u.set_reviewing(true);
+                    }
+                    Err(e) => {
+                        u.set_message(format!("Tidak dapat mencoba lagi: {e}").into());
+                        u.set_finished(true);
+                    }
+                }
+            });
+        });
+    });
+    let slot_qr = pending.clone();
+    let weak_qr = ui.as_weak();
+    let worker_qr = worker.clone();
+    ui.on_quick_restore(move |key| {
+        let Some(u) = weak_qr.upgrade() else { return };
+        if u.get_busy() || u.get_running() {
+            return;
+        }
+        worker_qr.cancel_idle_analysis();
+        let path = PathBuf::from(key.as_str());
+        let slot = slot_qr.clone();
+        let weak = u.as_weak();
+        u.set_busy(true);
+        std::thread::spawn(move || {
+            let res = store::connect()
+                .and_then(|db| engine::prepare(&db, &path, None))
+                .map_err(|e| e.to_string());
+            let _ = weak.upgrade_in_event_loop(move |u| {
+                u.set_busy(false);
+                match res {
+                    Ok(plan) => {
+                        *slot.lock().unwrap() = Some(vec![plan]);
+                        u.set_reviewing(true);
+                        u.invoke_start();
+                    }
+                    Err(e) => u.set_notice(e.into()),
+                }
+            });
+        });
     });
     let weak_exp = ui.as_weak();
     ui.on_export_history(move || {
@@ -1220,14 +1376,33 @@ fn main() -> Result<(), slint::PlatformError> {
         if u.get_busy() {
             return;
         }
-        let Some(&method) = compact::MODES.get(index as usize) else {
-            return;
+        let smart = index == 4;
+        let method = if smart {
+            "XPRESS8K"
+        } else {
+            let Some(&m) = compact::MODES.get(index as usize) else {
+                return;
+            };
+            m
         };
-        let targets: Vec<_> = lib_ovr
-            .borrow()
+        let data = lib_ovr.borrow();
+        let all = key.is_empty();
+        let updates_only = key.as_str() == "__updates__";
+        let drive_prefix = key.as_str().strip_prefix("__drive__:");
+        let targets: Vec<_> = data
             .iter()
-            .filter(|g| g.path.to_str() == Some(key.as_str()))
-            .map(|g| (g.title.clone(), g.path.clone()))
+            .filter(|g| {
+                if updates_only {
+                    g.ready_ignoring_ds() && (g.update_info.has_candidates() || g.managed)
+                } else if let Some(drv) = drive_prefix {
+                    g.ready_ignoring_ds() && g.drive.eq_ignore_ascii_case(drv)
+                } else if all {
+                    g.ready_ignoring_ds()
+                } else {
+                    g.path.to_str() == Some(key.as_str())
+                }
+            })
+            .map(|g| (g.title.clone(), g.path.clone(), g.samples.first().map(|(_, p)| p.clone())))
             .collect();
         let slot = slot_ovr.clone();
         let weak = u.as_weak();
@@ -1238,11 +1413,23 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut lines = vec![];
             match store::connect() {
                 Ok(db) => {
-                    for (name, path) in targets {
-                        match engine::prepare_with_ds(&db, &path, Some(method), true) {
+                    for (name, path, sample_file) in targets {
+                        let resolved = if smart {
+                            sample_file
+                                .as_deref()
+                                .and_then(|sf| compact::samples(sf, &compact::MODES).ok())
+                                .and_then(|ms| match recommend::choose(&ms) {
+                                    recommend::Advice::Use(m) => Some(m),
+                                    _ => None,
+                                })
+                                .unwrap_or("XPRESS8K")
+                        } else {
+                            method
+                        };
+                        match engine::prepare_with_ds(&db, &path, Some(resolved), true) {
                             Ok(plan) => {
                                 lines.push(format!(
-                                    "{name} (persetujuan manual DS untuk batch ini) · {} file · {}\n{}",
+                                    "{name} ({resolved} · persetujuan DS batch ini) · {} file · {}\n{}",
                                     plan.count(),
                                     iec(plan.total()),
                                     path.display()
@@ -1256,10 +1443,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 Err(err) => lines.push(err.to_string()),
             }
             let summary = format!(
-                "{method} · {} game · {} file · {}\n\nPersetujuan khusus batch ini untuk game berindikasi DirectStorage. Tutup game dan launcher sebelum mulai.\n\n{}",
+                "{} · {} game · {} file · {}\n\nPersetujuan khusus batch ini untuk game berindikasi DirectStorage.{} Tutup game dan launcher sebelum mulai.\n\n{}",
+                if smart { "Smart (heuristik)" } else { method },
                 plans.len(),
                 plans.iter().map(engine::Plan::count).sum::<usize>(),
                 iec(plans.iter().map(engine::Plan::total).sum()),
+                if smart { " Smart memilih metode tercepat dalam 2 poin persentase terbaik (bukan prediksi FPS)." } else { "" },
                 lines.join("\n\n")
             );
             let _ = weak.upgrade_in_event_loop(move |u| {
@@ -1274,23 +1463,153 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         });
     });
-    ui.on_review(move|key,index|{
-     let Some(u)=weak.upgrade() else{return};if u.get_busy(){return}
-     let method=if index==-1{None}else{let Some(m)=compact::MODES.get(index as usize)else{return};Some(*m)};
-     let data=library.borrow();let all=key.is_empty();let updates_only=key.as_str()=="__updates__";
-     let drive_prefix = key.as_str().strip_prefix("__drive__:");
-     let targets=data.iter().filter(|g|if updates_only{g.ready() && (g.update_info.has_candidates() || g.managed)}else if let Some(drv) = drive_prefix {g.ready() && g.drive.eq_ignore_ascii_case(drv)}else if all{g.ready()}else{g.path.to_str()==Some(key.as_str())}).map(|g|(g.title.clone(),g.path.clone(),g.update_info.last_method.clone())).collect::<Vec<_>>();
-     let excluded=data.len().saturating_sub(targets.len());
-     let slot=slot.clone();let weak=u.as_weak();u.set_busy(true);u.set_message("Memeriksa aset dan ruang kosong…".into());
-     std::thread::spawn(move||{
-       let mut plans=vec![];let mut lines=vec![];
-       match store::connect(){Ok(db)=>for (name,path,last_m) in targets{
-         let chosen_method = if updates_only { last_m.as_deref().and_then(|lm| compact::MODES.iter().copied().find(|m| *m == lm)).or(method) } else { method };
-         match engine::prepare(&db,&path,chosen_method){Ok(plan)=>{lines.push(format!("{name} · {} file · {}\n{}",plan.count(),iec(plan.total()),path.display()));plans.push(plan)},Err(e)=>lines.push(format!("Lewati {name}: {e}"))}},Err(err)=>lines.push(err.to_string())}
-       if all{lines.push(format!("{excluded} instalasi tanpa kandidat aman tidak dipilih."));}
-       let summary=format!("{} · {} game · {} file · {}\n\nTutup game dan launcher sebelum mulai. Pembatalan tidak membatalkan file yang selesai.\n\n{}",method.unwrap_or("Dekompresi"),plans.len(),plans.iter().map(engine::Plan::count).sum::<usize>(),iec(plans.iter().map(engine::Plan::total).sum()),lines.join("\n\n"));
-       let _=weak.upgrade_in_event_loop(move|u|{u.set_busy(false);u.set_message(summary.into());if !plans.is_empty(){*slot.lock().unwrap()=Some(plans);u.set_reviewing(true)}else{u.set_finished(true)}});
-     });
+    let weak_rev = ui.as_weak();
+    ui.on_review(move |key, index| {
+        let Some(u) = weak_rev.upgrade() else { return };
+        if u.get_busy() {
+            return;
+        }
+        let smart = index == 4;
+        let method = if index == -1 {
+            None
+        } else if smart {
+            Some("XPRESS8K")
+        } else {
+            let Some(m) = compact::MODES.get(index as usize) else {
+                return;
+            };
+            Some(*m)
+        };
+        let data = library.borrow();
+        let all = key.is_empty();
+        let updates_only = key.as_str() == "__updates__";
+        let drive_prefix = key.as_str().strip_prefix("__drive__:");
+        let has_drive_prefix = drive_prefix.is_some();
+        let targets = data
+            .iter()
+            .filter(|g| {
+                if updates_only {
+                    g.ready() && (g.update_info.has_candidates() || g.managed)
+                } else if let Some(drv) = drive_prefix {
+                    g.ready() && g.drive.eq_ignore_ascii_case(drv)
+                } else if all {
+                    g.ready()
+                } else {
+                    g.path.to_str() == Some(key.as_str())
+                }
+            })
+            .map(|g| {
+                (
+                    g.title.clone(),
+                    g.path.clone(),
+                    g.update_info.last_method.clone(),
+                    g.estimate,
+                    g.samples.first().map(|(_, p)| p.clone()),
+                )
+            })
+            .collect::<Vec<_>>();
+        let ds_skipped = data
+            .iter()
+            .filter(|g| g.ready_ignoring_ds() && !g.ready())
+            .count();
+        let excluded = data.len().saturating_sub(targets.len());
+        let est_sum: u128 = targets.iter().filter_map(|t| t.3).sum();
+        let est_count = targets.iter().filter(|t| t.3.is_some()).count();
+        let slot = slot.clone();
+        let weak = u.as_weak();
+        u.set_busy(true);
+        u.set_message("Memeriksa aset dan ruang kosong…".into());
+        std::thread::spawn(move || {
+            let mut plans = vec![];
+            let mut lines = vec![];
+            match store::connect() {
+                Ok(db) => {
+                    for (name, path, last_m, est, sample_file) in targets {
+                        let chosen_method = if smart {
+                            let pick = sample_file
+                                .as_deref()
+                                .and_then(|sf| compact::samples(sf, &compact::MODES).ok())
+                                .map(|ms| recommend::choose(&ms));
+                            match pick {
+                                Some(recommend::Advice::Skip) => {
+                                    lines.push(format!(
+                                        "Lewati {name} (Smart): penghematan sampel <3%"
+                                    ));
+                                    continue;
+                                }
+                                Some(recommend::Advice::Use(m)) => Some(m),
+                                _ => Some("XPRESS8K"),
+                            }
+                        } else if updates_only {
+                            last_m
+                                .as_deref()
+                                .and_then(|lm| compact::MODES.iter().copied().find(|m| *m == lm))
+                                .or(method)
+                        } else {
+                            method
+                        };
+                        match engine::prepare(&db, &path, chosen_method) {
+                            Ok(plan) => {
+                                let est_txt = est
+                                    .map(|e| format!(" · ≈ hemat {}", iec(e)))
+                                    .unwrap_or_default();
+                                lines.push(format!(
+                                    "{name} ({}) · {} file · {}{est_txt}\n{}",
+                                    chosen_method.unwrap_or("Dekompresi"),
+                                    plan.count(),
+                                    iec(plan.total()),
+                                    path.display()
+                                ));
+                                plans.push(plan);
+                            }
+                            Err(e) => lines.push(format!("Lewati {name}: {e}")),
+                        }
+                    }
+                }
+                Err(err) => lines.push(err.to_string()),
+            }
+            if all || has_drive_prefix {
+                lines.push(format!(
+                    "{excluded} instalasi dilewati (termasuk {ds_skipped} indikasi DirectStorage)."
+                ));
+            }
+            let est_header = if est_count > 0 && method.is_some() {
+                format!(
+                    "\nEstimasi hemat: ≈ {} ({est_count} dari {} game teranalisis)",
+                    iec(est_sum),
+                    plans.len().max(est_count)
+                )
+            } else {
+                String::new()
+            };
+            let summary = format!(
+                "{} · {} game · {} file · {}{est_header}\n\nTutup game dan launcher yang sedang memperbarui.{} Pembatalan tidak membatalkan file yang selesai.\n\n{}",
+                if smart {
+                    "Smart (heuristik)"
+                } else {
+                    method.unwrap_or("Dekompresi")
+                },
+                plans.len(),
+                plans.iter().map(engine::Plan::count).sum::<usize>(),
+                iec(plans.iter().map(engine::Plan::total).sum()),
+                if smart {
+                    " Smart adalah heuristik ukuran/kecepatan, bukan prediksi FPS."
+                } else {
+                    ""
+                },
+                lines.join("\n\n")
+            );
+            let _ = weak.upgrade_in_event_loop(move |u| {
+                u.set_busy(false);
+                u.set_message(summary.into());
+                if !plans.is_empty() {
+                    *slot.lock().unwrap() = Some(plans);
+                    u.set_reviewing(true);
+                } else {
+                    u.set_finished(true);
+                }
+            });
+        });
     });
     telemetry_local::bind(&ui);
     let stats = Rc::new(RefCell::new(monitor::Live::default()));

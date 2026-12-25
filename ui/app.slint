@@ -4,6 +4,7 @@ import { NavRail } from "nav.slint";
 import { DashboardView } from "dashboard.slint";
 import { TrendChart } from "trend.slint";
 import { CapacityPanel } from "capacity.slint";
+import { DetailReviewDrawer } from "review.slint";
 import { ListView, LineEdit, ScrollView } from "std-widgets.slint";
 
 export { CommandRow, Row, Tile }
@@ -68,6 +69,7 @@ export component AppWindow inherits Window {
     in property <string> scanned-at: "";
     in property <int> updates-count: 0;
     in-out property <int> platform-filter: 0;
+    in-out property <int> status-filter: 0;
     in-out property <int> ds-filter: 0;
     in-out property <int> sort-mode: 0;
     in property <int> selected-count: 0;
@@ -75,6 +77,8 @@ export component AppWindow inherits Window {
     callback toggle-select(string);
     callback select-all-visible();
     callback clear-selection();
+    callback cycle-drive();
+    callback quick-restore(string);
     callback review-selected(int);
     callback review-override(string, int);
     callback open-folder(string);
@@ -92,6 +96,8 @@ export component AppWindow inherits Window {
     in property <string> advice;
     in property <bool> testing;
     callback benchmark();
+    callback benchmark-game();
+    callback cancel-benchmark();
 
     in-out property <int> history-filter: 0;
     in-out property <string> history-date: "";
@@ -103,8 +109,13 @@ export component AppWindow inherits Window {
     in-out property <string> lang-code: "ID";
     in-out property <string> excluded-exts: "";
     in-out property <string> active-job-id: "";
+    in-out property <int> active-job-failed: 0;
+    in-out property <bool> active-job-compress: false;
+    in-out property <bool> ds-batch-override: false;
+    in-out property <bool> ds-help-open: false;
     callback open-job(string);
     callback undo-job(string);
+    callback retry-job(string);
     callback export-history();
     callback save-exclusions(string);
     callback remove-folder(string);
@@ -314,9 +325,17 @@ export component AppWindow inherits Window {
             Hint {
                 y: 66px;
                 height: 22px;
-                width: parent.width;
+                width: root.notice != "" && !root.busy && !root.running ? parent.width - 102px : parent.width;
                 color: root.notice == "" ? Theme.muted : Theme.warning;
                 text: root.notice == "" ? "Ctrl + K   Cari menu atau game     ·     Seret satu folder game untuk menambahkannya" : root.notice;
+            }
+            if root.notice != "" && !root.busy && !root.running: Action {
+                x: parent.width - 94px;
+                y: 64px;
+                width: 94px;
+                height: 24px;
+                caption: "Coba lagi";
+                run => { root.scan(false); }
             }
 
             if root.page == 0: DashboardView {
@@ -361,31 +380,37 @@ export component AppWindow inherits Window {
                 y: 94px;
                 height: area.height - 114px;
                 LineEdit {
-                    x: 0px; y: 0px; width: parent.width - 548px; height: 40px;
+                    x: 0px; y: 0px; width: max(120px, parent.width - 638px); height: 40px;
                     placeholder-text: "Cari game";
                     text <=> root.query;
                     edited => { root.clear-selection(); root.refresh(); }
                 }
                 Action {
-                    y: 0px; x: parent.width - 538px; width: 116px;
+                    y: 0px; x: parent.width - 628px; width: 108px;
                     caption: ["Semua plat.", "Steam", "Epic", "Manual"][root.platform-filter];
                     selected: root.platform-filter != 0;
                     run => { root.platform-filter = mod(root.platform-filter + 1, 4); root.clear-selection(); root.refresh(); }
                 }
                 Action {
-                    y: 0px; x: parent.width - 414px; width: 116px;
+                    y: 0px; x: parent.width - 512px; width: 112px;
+                    caption: ["Semua st.", "Siap", "Optimal", "Perlu ulang", "Tak siap"][root.status-filter];
+                    selected: root.status-filter != 0;
+                    run => { root.status-filter = mod(root.status-filter + 1, 5); root.clear-selection(); root.refresh(); }
+                }
+                Action {
+                    y: 0px; x: parent.width - 392px; width: 110px;
                     caption: ["Urut: Besar", "Urut: Hemat", "Urut: Potensi", "Urut: Nama"][root.sort-mode];
                     selected: root.sort-mode != 0;
                     run => { root.sort-mode = mod(root.sort-mode + 1, 4); root.refresh(); }
                 }
                 Action {
-                    y: 0px; x: parent.width - 290px; width: 130px;
-                    caption: root.scope == "" ? "Semua drive" : root.scope + "   ×";
+                    y: 0px; x: parent.width - 274px; width: 122px;
+                    caption: root.scope == "" ? "Drive: Semua" : "Drive: " + root.scope;
                     selected: root.scope != "";
-                    run => { root.scope = ""; root.clear-selection(); root.refresh(); }
+                    run => { root.cycle-drive(); root.clear-selection(); root.refresh(); }
                 }
                 Action {
-                    y: 0px; x: parent.width - 152px; width: 152px;
+                    y: 0px; x: parent.width - 144px; width: 144px;
                     caption: ["DS: Semua", "DS: Terdok.", "DS: Indikasi", "DS: Belum tahu"][root.ds-filter];
                     selected: root.ds-filter != 0;
                     run => { root.ds-filter = mod(root.ds-filter + 1, 4); root.onlyds = root.ds-filter == 2; root.clear-selection(); root.refresh(); }
@@ -443,10 +468,10 @@ export component AppWindow inherits Window {
                             text: root.page == 7 ? "Tidak ada aset baru yang layak dikompres ulang" : root.page == 8 ? "Tidak ada file terkelola yang bisa dipulihkan" : "Tidak ada game yang cocok";
                             horizontal-alignment: center;
                         }
-                        if root.query != "" || root.scope != "" || root.onlyds || root.ds-filter != 0 || root.platform-filter != 0: Action {
+                        if root.query != "" || root.scope != "" || root.onlyds || root.ds-filter != 0 || root.platform-filter != 0 || root.status-filter != 0: Action {
                             x: parent.width / 2 - 74px; y: parent.height / 2 + 4px; width: 148px;
                             caption: "Reset filter";
-                            run => { root.query = ""; root.scope = ""; root.onlyds = false; root.ds-filter = 0; root.platform-filter = 0; root.clear-selection(); root.refresh(); }
+                            run => { root.query = ""; root.scope = ""; root.onlyds = false; root.ds-filter = 0; root.platform-filter = 0; root.status-filter = 0; root.clear-selection(); root.refresh(); }
                         }
                     }
                     ListView {
@@ -461,19 +486,37 @@ export component AppWindow inherits Window {
                                 accessible-label: "Pilih " + row.name;
                                 run => { root.toggle-select(row.key); }
                             }
-                            Label { x: root.page == 2 ? 46px : 12px; y: 8px; height: 26px; width: parent.width - 3 * root.metric-width - 104px; font-weight: 600; text: row.name; }
-                            Hint { x: root.page == 2 ? 46px : 12px; y: 35px; height: 22px; width: parent.width - 3 * root.metric-width - 104px; text: row.meta; }
+                            Label { x: root.page == 2 ? 46px : 12px; y: 8px; height: 26px; width: parent.width - 3 * root.metric-width - 154px; font-weight: 600; text: row.name; }
+                            Hint { x: root.page == 2 ? 46px : 12px; y: 35px; height: 22px; width: parent.width - 3 * root.metric-width - 154px; text: root.page == 8 && row.tooltip != "" ? row.meta + "  ·  " + row.tooltip : row.meta; }
                             for value[i] in [row.size, row.saved-label, row.estimate-label]: Label {
-                                x: area.width - 68px - (3 - i) * root.metric-width;
+                                x: area.width - 128px - (3 - i) * root.metric-width;
                                 width: root.metric-width;
                                 horizontal-alignment: right;
                                 font-size: root.metric-width < 100px ? 12px : 14px;
                                 color: i == 0 ? Theme.text : i == 1 ? Theme.positive : Theme.muted;
                                 text: value;
                             }
-                            Label { x: area.width - 54px; width: 22px; font-size: 20px; text: "›"; color: Theme.accent; }
+                            if root.page == 8: Action {
+                                x: area.width - 122px; y: 16px; width: 96px; height: 36px;
+                                primary: row.restore;
+                                busy: root.busy || !row.restore;
+                                caption: row.restore ? "Dekompresi" : "Di luar";
+                                run => { root.quick-restore(row.key); }
+                            }
+                            if root.page != 8 && (row.can || row.restore): Action {
+                                x: area.width - 122px; y: 16px; width: 96px; height: 36px;
+                                primary: row.can;
+                                busy: root.busy;
+                                caption: row.can ? "Kompres" : "Pulihkan";
+                                run => {
+                                    root.chosen = row;
+                                    root.heading = row.name;
+                                    root.detail = row.detail;
+                                    root.review(row.key, row.can ? root.method : -1);
+                                }
+                            }
                             touch := TouchArea {
-                                x: root.page == 2 ? 44px : 0px; width: parent.width - self.x; mouse-cursor: pointer;
+                                x: root.page == 2 ? 44px : 0px; width: parent.width - self.x - 126px; mouse-cursor: pointer;
                                 clicked => { root.chosen = row; root.heading = row.name; root.detail = row.detail; }
                             }
                         }
@@ -620,7 +663,9 @@ export component AppWindow inherits Window {
                 Label { x: 22px; y: 18px; height: 30px; font-size: 19px; font-weight: 600; text: "Bandingkan empat metode"; }
                 Hint { x: 22px; y: 50px; height: 48px; width: parent.width - 44px; wrap: word-wrap; text: "Hanya salinan 1 MiB dari tengah file yang dikompres. Hasil ini bukan estimasi seluruh game. Pilih aset game, bukan file pribadi."; }
                 Action { x: 22px; y: 106px; width: 144px; primary: true; caption: "Pilih file aset"; busy: root.busy; run => { root.benchmark(); } }
-                Hint { x: 180px; y: 106px; height: 40px; width: parent.width - 200px; text: root.sample; color: Theme.warning; }
+                Action { x: 176px; y: 106px; width: 164px; caption: "Uji sampel game"; busy: root.busy || root.available == 0; run => { root.benchmark-game(); } }
+                if root.testing: Action { x: 350px; y: 106px; width: 112px; caption: "Batal uji"; run => { root.cancel-benchmark(); } }
+                Hint { x: root.testing ? 474px : 352px; y: 106px; height: 40px; width: parent.width - self.x - 20px; text: root.sample; color: Theme.warning; }
                 Hint { x: 22px; y: 158px; height: 24px; text: "Metode"; }
                 Hint { x: 164px; y: 158px; height: 24px; text: "Ukuran hasil"; }
                 Hint { x: parent.width - 204px; y: 158px; height: 24px; text: "Durasi"; }
@@ -766,66 +811,45 @@ export component AppWindow inherits Window {
         }
 
         // Right detail / review drawer
-        if root.detail != "": Rectangle {
-            background: #99000000;
-            TouchArea {}
-            Panel {
-                x: parent.width - 430px + 20px * (1 - root.drawer-progress);
-                opacity: 0.75 + 0.25 * root.drawer-progress;
-                width: 430px;
-                TouchArea {}
-                Label { x: 24px; y: 24px; height: 38px; width: 380px; font-size: 20px; font-weight: 600; text: root.heading; }
-                ScrollView {
-                    x: 24px; y: 68px; width: 380px; height: parent.height - 310px;
-                    content-width: 360px; content-height: desc.preferred-height;
-                    desc := Label { width: 360px; height: self.preferred-height; vertical-alignment: top; wrap: char-wrap; text: root.message != "" ? root.message : root.detail; }
-                }
-                if !root.running && !root.reviewing && !root.finished: Rectangle {
-                    y: parent.height - 236px; height: 166px;
-                    for m[i] in ["XPRESS4K", "LZX", "XPRESS8K", "XPRESS16K"]: Action {
-                        y: 0px; x: 24px + i * 97px; width: 94px;
-                        caption: m; selected: root.method == i; busy: root.busy;
-                        run => { root.method = i; }
-                    }
-                    Action {
-                        x: 24px; y: 52px; width: 185px;
-                        caption: root.chosen.can ? "Tinjau kompresi" : "Kompres (tetap lanjut)";
-                        primary: true;
-                        busy: root.busy || (!root.chosen.can && !root.chosen.can-override);
-                        run => {
-                            if root.chosen.can { root.review(root.chosen.key, root.method); }
-                            else { root.review-override(root.chosen.key, root.method); }
-                        }
-                    }
-                    Action {
-                        x: 218px; y: 52px; width: 188px;
-                        caption: "Tinjau dekompresi";
-                        busy: root.busy || !root.chosen.restore;
-                        run => { root.review(root.chosen.key, -1); }
-                    }
-                    if root.chosen.key != "" && root.chosen.key != "__updates__": Action {
-                        x: 24px; y: 104px; width: 382px;
-                        caption: "Buka folder di Explorer";
-                        run => { root.open-folder(root.chosen.key); }
-                    }
-                    if root.active-job-id != "": Action {
-                        x: 24px; y: 104px; width: 382px; primary: true;
-                        caption: "Pulihkan hasil kompresi ini";
-                        busy: root.busy;
-                        run => { root.undo-job(root.active-job-id); }
-                    }
-                }
-                if root.reviewing: Action {
-                    x: 24px; y: parent.height - 124px; width: 382px;
-                    caption: "Setujui dan mulai"; primary: true;
-                    run => { root.paused = false; root.stopping = false; root.active-job-id = ""; root.start(); root.detail = ""; }
-                }
-                Action {
-                    x: 24px; y: parent.height - 66px; width: 382px;
-                    caption: root.reviewing ? "Batal" : "Tutup";
-                    busy: root.busy && !root.running && !root.finished;
-                    run => { root.message = ""; root.active-job-id = ""; root.finished = false; root.reviewing = false; root.detail = ""; }
-                }
+        if root.detail != "": DetailReviewDrawer {
+            heading: root.heading;
+            detail: root.detail;
+            message: root.message;
+            chosen: root.chosen;
+            busy: root.busy;
+            running: root.running;
+            reviewing: root.reviewing;
+            finished: root.finished;
+            drawer-progress: root.drawer-progress;
+            active-job-id: root.active-job-id;
+            active-job-failed: root.active-job-failed;
+            active-job-compress: root.active-job-compress;
+            method <=> root.method;
+            ds-batch-override <=> root.ds-batch-override;
+            ds-help-open <=> root.ds-help-open;
+            review(k, m) => { root.review(k, m); }
+            review-override(k, m) => { root.review-override(k, m); }
+            open-folder(k) => { root.open-folder(k); }
+            undo-job(id) => { root.undo-job(id); }
+            retry-job(id) => { root.retry-job(id); }
+            start => {
+                root.paused = false;
+                root.stopping = false;
+                root.active-job-id = "";
+                root.ds-batch-override = false;
+                root.start();
+                root.detail = "";
+            }
+            close => {
+                root.message = "";
+                root.active-job-id = "";
+                root.active-job-failed = 0;
+                root.ds-batch-override = false;
+                root.ds-help-open = false;
+                root.finished = false;
+                root.reviewing = false;
+                root.detail = "";
+                keys.focus();
             }
         }
     }

@@ -575,32 +575,86 @@ pub fn history(db: &Connection) -> Result<Vec<HistoryEntry>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-pub fn job_detail(db: &Connection, job_id: i64) -> Result<String> {
-    let header: String = db.query_row(
-        "SELECT g.title || '\n' || datetime(j.started,'unixepoch','localtime') || ' · ' || j.action || ' ' || coalesce(j.method,'') || ' · ' || j.state || coalesce('\nAlasan: ' || j.reason, '')
+#[derive(Clone, Debug)]
+pub struct JobBreakdown {
+    pub text: String,
+    pub failed_count: usize,
+    pub is_compress: bool,
+}
+
+pub fn job_detail(db: &Connection, job_id: i64) -> Result<JobBreakdown> {
+    let (header, action): (String, String) = db.query_row(
+        "SELECT g.title || '\n' || datetime(j.started,'unixepoch','localtime') || ' · ' || j.action || ' ' || coalesce(j.method,'') || ' · ' || j.state || coalesce('\nAlasan: ' || j.reason, ''), j.action
          FROM jobs j JOIN games g ON g.id=j.game WHERE j.id=?",
         [job_id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut stmt =
-        db.prepare("SELECT state, detail FROM events WHERE job=? ORDER BY id ASC LIMIT 200")?;
-    let events: Vec<String> = stmt
-        .query_map([job_id], |r| {
-            let st: String = r.get(0)?;
-            let det: String = r.get(1)?;
-            Ok(format!("[{st}] {det}"))
-        })?
-        .flatten()
-        .collect();
-    Ok(format!(
-        "{header}\n\nRincian berkas ({} catatan):\n{}",
-        events.len(),
-        if events.is_empty() {
+        db.prepare("SELECT fid, state, detail FROM events WHERE job=? ORDER BY id ASC LIMIT 200")?;
+    let mut verified_fids = std::collections::HashSet::new();
+    let mut started_fids = Vec::new();
+    let mut skipped_count = 0usize;
+    let mut lines = Vec::new();
+    let rows = stmt.query_map([job_id], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows.flatten() {
+        let (fid, st, det) = row;
+        if st == "verified" {
+            if let Some(id) = fid {
+                verified_fids.insert(id);
+            }
+        } else if st == "started" {
+            if let Some(id) = fid {
+                started_fids.push(id);
+            }
+        } else if st == "skipped" {
+            skipped_count += 1;
+        }
+        lines.push(format!("[{st}] {det}"));
+    }
+    let failed_count = started_fids
+        .into_iter()
+        .filter(|id| !verified_fids.contains(id))
+        .count();
+    let text = format!(
+        "{header}\n\nRingkasan: {} sukses · {} dilewati · {} gagal\n\nRincian berkas ({} catatan):\n{}",
+        verified_fids.len(),
+        skipped_count,
+        failed_count,
+        lines.len(),
+        if lines.is_empty() {
             "Tidak ada catatan berkas.".to_owned()
         } else {
-            events.join("\n")
+            lines.join("\n")
         }
-    ))
+    );
+    Ok(JobBreakdown {
+        text,
+        failed_count,
+        is_compress: action == "Kompresi",
+    })
+}
+
+#[test]
+fn e02_details() {
+    let mut db = Connection::open_in_memory().unwrap();
+    migrate(&mut db).unwrap();
+    db.execute_batch(
+        "INSERT INTO games(id,root,title,aliases,status) VALUES('g1',x'01','Alpha','[]','local');
+         INSERT INTO jobs(id,game,batch,action,method,state,started,reason) VALUES(5,'g1','b','Kompresi','XPRESS8K','Parsial',10,'File terkunci');
+         INSERT INTO events(job,at,fid,state,detail) VALUES(5,10,'f1','started','a.pak'),(5,11,'f1','verified','a.pak'),(5,12,'f2','started','b.pak');",
+    )
+    .unwrap();
+    let info = job_detail(&db, 5).unwrap();
+    assert_eq!(info.failed_count, 1);
+    assert!(info.is_compress);
+    assert!(info.text.contains("1 sukses · 0 dilewati · 1 gagal"));
+    assert!(info.text.contains("b.pak"));
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrendDay {

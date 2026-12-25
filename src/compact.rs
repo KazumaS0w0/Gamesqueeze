@@ -125,12 +125,33 @@ fn os_sample() {
     assert_eq!(std::fs::read(file).unwrap(), bytes);
 }
 
+#[cfg(test)]
 pub fn benchmark(src: &Path) -> io::Result<Vec<Measurement>> {
-    samples(src, &MODES)
+    samples_cancellable(src, &MODES, &std::sync::atomic::AtomicBool::new(false))
 }
+
+pub fn benchmark_cancellable(
+    src: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<Vec<Measurement>> {
+    samples_cancellable(src, &MODES, cancel)
+}
+
 pub fn samples(src: &Path, modes: &[&'static str]) -> io::Result<Vec<Measurement>> {
+    samples_cancellable(src, modes, &std::sync::atomic::AtomicBool::new(false))
+}
+
+pub fn samples_cancellable(
+    src: &Path,
+    modes: &[&'static str],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<Vec<Measurement>> {
     use std::io::{Read, Seek, SeekFrom};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::sync::atomic::Ordering;
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::Error::other("Uji dibatalkan"));
+    }
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -154,6 +175,12 @@ pub fn samples(src: &Path, modes: &[&'static str]) -> io::Result<Vec<Measurement
     let d = scratch_dir()?;
     let mut results = vec![];
     for &mode in modes {
+        if cancel.load(Ordering::Acquire) {
+            let _ = d.close();
+            return Err(io::Error::other(
+                "Uji dibatalkan; salinan sementara dibersihkan",
+            ));
+        }
         let file = d.path().join(format!("{mode}.bin"));
         std::fs::write(&file, &data)?;
         let start = std::time::Instant::now();
@@ -173,6 +200,16 @@ pub fn samples(src: &Path, modes: &[&'static str]) -> io::Result<Vec<Measurement
     }
     d.close()?;
     Ok(results)
+}
+
+#[test]
+fn j01_cancel_cleanup() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("asset.pak");
+    std::fs::write(&p, vec![7u8; 2 << 20]).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let err = benchmark_cancellable(&p, &cancel).unwrap_err();
+    assert!(err.to_string().contains("dibatalkan"));
 }
 #[test]
 #[ignore = "NTFS"]

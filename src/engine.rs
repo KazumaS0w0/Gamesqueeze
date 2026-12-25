@@ -159,6 +159,84 @@ fn j13_exclude() {
     ));
 }
 
+pub fn prepare_retry_failed_job(db: &Connection, job_id: i64) -> Result<Plan> {
+    use std::os::windows::ffi::OsStringExt;
+    let (game_id, root_bytes, action, method_opt): (String, Vec<u8>, String, Option<String>) = db
+        .query_row(
+            "SELECT j.game, g.root, j.action, j.method FROM jobs j JOIN games g ON g.id=j.game WHERE j.id=?",
+            [job_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+    if !root_bytes.len().is_multiple_of(2) {
+        return Err("Path game rusak".into());
+    }
+    let words: Vec<u16> = root_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|x| u16::from_le_bytes([x[0], x[1]]))
+        .collect();
+    let root = PathBuf::from(std::ffi::OsString::from_wide(&words));
+    let key = check_root(&root)?;
+    if key != game_id {
+        return Err("Identitas folder game berubah".into());
+    }
+    idle(&root)?;
+    let method = if action == "Kompresi" {
+        let m = method_opt.as_deref().unwrap_or("XPRESS8K");
+        Some(
+            MODES
+                .iter()
+                .copied()
+                .find(|v| *v == m)
+                .unwrap_or("XPRESS8K"),
+        )
+    } else {
+        None
+    };
+    let mut stmt = db.prepare(
+        "SELECT DISTINCT s.fid, s.detail FROM events s
+         WHERE s.job=? AND s.state='started'
+         AND NOT EXISTS(SELECT 1 FROM events v WHERE v.job=s.job AND v.fid=s.fid AND v.state='verified')",
+    )?;
+    let mut items = Vec::new();
+    let mut rows = stmt.query([job_id])?;
+    while let Some(row) = rows.next()? {
+        let fid: Option<String> = row.get(0)?;
+        let rel_str: String = row.get(1)?;
+        let rel = Path::new(&rel_str);
+        if !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        let full = root.join(rel);
+        if let Ok((_, item)) = checked(&full)
+            && fid.as_deref().is_none_or(|f| f == item.id)
+            && ((method.is_some() && item.before.is_none())
+                || (method.is_none() && item.before.is_some()))
+        {
+            items.push(item);
+        }
+    }
+    if items.is_empty() {
+        return Err("Tidak ada berkas gagal yang masih memenuhi syarat untuk dicoba lagi".into());
+    }
+    items.sort_by(|a, b| a.path.cmp(&b.path));
+    if method.is_none() {
+        let sizes: Vec<u64> = items.iter().map(|i| i.len).collect();
+        available(&root, &sizes)?;
+    }
+    Ok(Plan {
+        root,
+        key,
+        method,
+        allow_ds: true,
+        items,
+    })
+}
+
 pub fn prepare_undo_job(db: &Connection, job_id: i64) -> Result<Plan> {
     use std::os::windows::ffi::OsStringExt;
     let (game_id, root_bytes, action): (String, Vec<u8>, String) = db.query_row(
