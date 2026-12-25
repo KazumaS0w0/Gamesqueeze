@@ -58,7 +58,9 @@ fn folders(file: &Path, add: Option<&Path>) -> Result<Vec<PathBuf>> {
             return Err("Path rusak".into());
         }
         let words = b
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|x| u16::from_le_bytes([x[0], x[1]]))
             .collect::<Vec<_>>();
         paths.push(PathBuf::from(std::ffi::OsString::from_wide(&words)));

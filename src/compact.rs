@@ -1,0 +1,151 @@
+use std::{io, path::Path};
+pub const MODES: [&str; 4] = ["XPRESS4K", "LZX", "XPRESS8K", "XPRESS16K"];
+#[test]
+#[ignore = "requires local NTFS"]
+fn os_roundtrip() {
+    let temp = tempfile::tempdir().unwrap();
+    let p = temp.path().join("Ruang & ü.bin");
+    let bytes = vec![42; 8 << 20];
+    std::fs::write(&p, &bytes).unwrap();
+    for method in MODES {
+        assert_eq!(probe(&p).unwrap(), None);
+        apply(&p, Some(method)).unwrap();
+        assert_eq!(probe(&p).unwrap(), Some(method));
+        assert_eq!(std::fs::read(&p).unwrap(), bytes);
+        apply(&p, None).unwrap();
+        assert_eq!(probe(&p).unwrap(), None);
+        assert_eq!(std::fs::read(&p).unwrap(), bytes);
+        println!("{method} ok");
+    }
+}
+
+use std::os::windows::{
+    ffi::{OsStrExt, OsStringExt},
+    process::CommandExt,
+};
+use windows_sys::Win32::{Storage::FileSystem::*, System::SystemInformation::GetSystemDirectoryW};
+fn wide(p: &Path) -> Vec<u16> {
+    p.as_os_str().encode_wide().chain([0]).collect()
+}
+fn probe(p: &Path) -> io::Result<Option<&'static str>> {
+    let mut info = [0u32; 64];
+    let mut length = std::mem::size_of_val(&info) as u32;
+    let (mut ext, mut provider) = (0, 0);
+    // The aligned output buffer stays live for the duration of the call.
+    let hr = unsafe {
+        WofIsExternalFile(
+            wide(p).as_ptr(),
+            &mut ext,
+            &mut provider,
+            info.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    if hr < 0 {
+        return Err(io::Error::other(format!("WOF {hr:x}")));
+    }
+    if ext == 0 {
+        return Ok(None);
+    }
+    if provider != WOF_PROVIDER_FILE || length < 4 {
+        return Err(io::Error::other(format!(
+            "provider {provider} {:?}",
+            &info[..3]
+        )));
+    }
+    MODES
+        .get(info[0] as usize)
+        .copied()
+        .map(Some)
+        .ok_or(io::Error::other("Unknown method"))
+}
+// Private: only call on a file created by us inside a scratch directory.
+fn apply(p: &Path, method: Option<&str>) -> io::Result<()> {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(io::Error::last_os_error());
+    }
+    let system = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+    let mut cmd = std::process::Command::new(system.join("compact.exe"));
+    match method {
+        Some(m) if MODES.contains(&m) => {
+            cmd.arg("/C").arg(format!("/EXE:{m}"));
+        }
+        None => {
+            cmd.args(["/U", "/EXE"]);
+        }
+        _ => return Err(io::Error::other("Invalid algorithm")),
+    }
+    let out = cmd.arg("/Q").arg(p).creation_flags(0x08000000).output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local NTFS"]
+fn os_sample() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("source.bin");
+    let bytes = vec![43; 2 << 20];
+    std::fs::write(&file, &bytes).unwrap();
+    let before = file.metadata().unwrap().modified().unwrap();
+    let results = benchmark(&file).unwrap();
+    println!("{results:?}");
+    assert_eq!(results.len(), 4);
+    for (_, size) in results {
+        assert!((1..1048576).contains(&size));
+    }
+    assert_eq!(probe(&file).unwrap(), None);
+    assert_eq!(file.metadata().unwrap().modified().unwrap(), before);
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
+}
+
+pub fn benchmark(src: &Path) -> io::Result<Vec<(&'static str, u32)>> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(src)?;
+    let m = f.metadata()?;
+    if !m.is_file()
+        || m.len() < 1048576
+        || m.file_attributes()
+            & (FILE_ATTRIBUTE_REPARSE_POINT
+                | FILE_ATTRIBUTE_ENCRYPTED
+                | FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_SYSTEM
+                | FILE_ATTRIBUTE_HIDDEN)
+            != 0
+    {
+        return Err(io::Error::other("Pilih file data biasa minimal 1 MiB"));
+    }
+    f.seek(SeekFrom::Start((m.len() - 1048576) / 2))?;
+    let mut data = vec![0; 1048576];
+    f.read_exact(&mut data)?;
+    let d = tempfile::tempdir()?;
+    let mut results = vec![];
+    for mode in MODES {
+        let file = d.path().join(format!("{mode}.bin"));
+        std::fs::write(&file, &data)?;
+        apply(&file, Some(mode))?;
+        let actual = probe(&file)?;
+        if actual != Some(mode) || std::fs::read(&file)? != data {
+            return Err(io::Error::other(
+                "Metode atau isi salinan tidak terverifikasi",
+            ));
+        }
+        let size = unsafe { GetCompressedFileSizeW(wide(&file).as_ptr(), std::ptr::null_mut()) };
+        if size == 0 || size == u32::MAX {
+            return Err(io::Error::other(format!("Ukuran tidak valid: {size}")));
+        }
+        results.push((mode, size));
+    }
+    d.close()?;
+    Ok(results)
+}

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod catalog;
+mod compact;
 mod discovery;
 mod metrics;
 mod store;
@@ -121,6 +122,60 @@ fn main() -> Result<(), slint::PlatformError> {
             u.invoke_refresh();
             u.set_busy(false);
         }
+    });
+    let weak = ui.as_weak();
+    ui.on_benchmark(move || {
+        let Some(u) = weak.upgrade() else { return };
+        if u.get_busy() {
+            return;
+        }
+        let Some(file) = rfd::FileDialog::new()
+            .set_title("Pilih file aset game minimal 1 MiB")
+            .pick_file()
+        else {
+            return;
+        };
+        u.set_busy(true);
+        u.set_testing(true);
+        u.set_results(rows(vec![]));
+        u.set_sample("Menguji salinan…".into());
+        let weak = u.as_weak();
+        std::thread::spawn(move || {
+            let result = compact::benchmark(&file);
+            let _ = weak.upgrade_in_event_loop(move |u| {
+                u.set_busy(false);
+                u.set_testing(false);
+                match result {
+                    Ok(values) => {
+                        u.set_sample(
+                            file.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .as_ref()
+                                .into(),
+                        );
+                        u.set_results(rows(
+                            values
+                                .into_iter()
+                                .map(|(mode, n)| {
+                                    let ratio = n as f32 / 1048576.0;
+                                    Row {
+                                        name: mode.into(),
+                                        size: iec(n.into()).into(),
+                                        ratio: ratio.min(1.0),
+                                        meta: format!("{:.1}%", 100.0 * (1.0 - ratio))
+                                            .replace('.', ",")
+                                            .into(),
+                                        ..Default::default()
+                                    }
+                                })
+                                .collect(),
+                        ));
+                    }
+                    Err(e) => u.set_sample(format!("Uji gagal: {e}").into()),
+                }
+            });
+        });
     });
     ui.invoke_scan(false);
     ui.run()
