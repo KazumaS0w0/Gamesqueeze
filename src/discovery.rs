@@ -1,0 +1,233 @@
+use std::path::{Path, PathBuf};
+
+use keyvalues_parser::Obj;
+use std::fs;
+use std::path::{Component, Prefix};
+
+fn local_path(path: &Path) -> bool {
+    let mut parts = path.components();
+    matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        && parts.next() == Some(Component::RootDir)
+        && path.file_name().is_some()
+        && parts.all(|part| matches!(part, Component::Normal(s) if !s.to_string_lossy().contains([':', '*', '?'])))
+}
+
+fn field<'a>(obj: &'a Obj<'_>, key: &str) -> Option<&'a str> {
+    obj.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))?
+        .1
+        .first()?
+        .get_str()
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn steam_roots(primary: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![primary.to_owned()];
+    let Ok(text) = fs::read_to_string(primary.join("steamapps/libraryfolders.vdf")) else {
+        return roots;
+    };
+    let Ok(vdf) = keyvalues_parser::parse(text.trim_start_matches('\u{feff}')) else {
+        return roots;
+    };
+    let Some(obj) = vdf
+        .value
+        .get_obj()
+        .filter(|_| vdf.key.eq_ignore_ascii_case("libraryfolders"))
+    else {
+        return roots;
+    };
+    for (key, values) in obj.iter() {
+        if key.parse::<u32>().is_err() {
+            continue;
+        }
+        for value in values {
+            let Some(path) = value.get_str().or_else(|| field(value.get_obj()?, "path")) else {
+                continue;
+            };
+            let root = PathBuf::from(path.replace('/', "\\"));
+            if local_path(&root)
+                && !roots
+                    .iter()
+                    .any(|r| r.as_os_str().eq_ignore_ascii_case(root.as_os_str()) || r == &root)
+            {
+                roots.push(root);
+            }
+        }
+    }
+    roots
+}
+
+type Game = (PathBuf, String, String);
+/// Read launcher metadata only. Returned paths are not authorization to modify files.
+pub fn discover() -> Vec<(PathBuf, String, String)> {
+    let steam = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Valve\Steam")
+        .and_then(|key| key.get_value::<String, _>("SteamPath"))
+        .ok()
+        .map(|s| PathBuf::from(s.replace('/', "\\")));
+    let program_data = std::env::var_os("ProgramData").map(PathBuf::from);
+    scan(steam.as_deref(), program_data.as_deref())
+}
+
+fn manifests(dir: &Path, prefix: &str, extension: &str) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(move |entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            (name.starts_with(prefix)
+                && name.ends_with(extension)
+                && entry.file_type().ok()?.is_file())
+            .then(|| entry.path())
+        })
+}
+
+fn steam_game(apps: &Path, text: &str) -> Option<Game> {
+    let vdf = keyvalues_parser::parse(text.trim_start_matches('\u{feff}')).ok()?;
+    let state = vdf
+        .value
+        .get_obj()
+        .filter(|_| vdf.key.eq_ignore_ascii_case("AppState"))?;
+    let _app_id = field(state, "appid")?.parse::<u32>().ok()?;
+    let _build = field(state, "buildid")?.parse::<u64>().ok()?;
+    let title = field(state, "name")?;
+    let dir = field(state, "installdir")?;
+    if dir.contains(['/', '\\', ':', '?', '*']) || dir.ends_with(['.', ' ']) {
+        return None;
+    }
+    Some((apps.join("common").join(dir), title.into(), "Steam".into()))
+}
+
+fn epic_game(file: &Path) -> Option<Game> {
+    let text = fs::read_to_string(file).ok()?;
+    let item: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    if let Some(flag) = item.get("bIsIncompleteInstall")
+        && flag.as_bool()?
+    {
+        return None;
+    }
+    let _app_id = item["AppName"].as_str()?;
+    let _build = item["AppVersionString"].as_str()?;
+    let title = item["DisplayName"].as_str()?.trim();
+    let folder = PathBuf::from(item["InstallLocation"].as_str()?);
+    (!title.is_empty() && local_path(&folder) && folder.is_dir())
+        .then(|| (folder, title.into(), "Epic".into()))
+}
+
+fn scan(steam: Option<&Path>, program_data: Option<&Path>) -> Vec<Game> {
+    let mut games = Vec::new();
+    if let Some(primary) = steam.filter(|p| local_path(p)) {
+        for root in steam_roots(primary) {
+            let apps = root.join("steamapps");
+            for file in manifests(&apps, "appmanifest_", ".acf") {
+                match fs::read_to_string(&file)
+                    .ok()
+                    .and_then(|text| steam_game(&apps, &text))
+                {
+                    Some(game) if game.0.is_dir() => games.push(game),
+                    Some(_) => (),
+                    None => eprintln!("Manifes Steam tidak valid: {}", file.display()),
+                }
+            }
+        }
+    }
+    if let Some(data) = program_data.filter(|p| local_path(p)) {
+        let dir = data.join("Epic/EpicGamesLauncher/Data/Manifests");
+        games.extend(manifests(&dir, "", ".item").filter_map(|path| epic_game(&path)));
+    }
+    games
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn b06_epic() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        assert!(scan(None, Some(data)).is_empty());
+        let dir = data.join("Epic/EpicGamesLauncher/Data/Manifests");
+        fs::create_dir_all(&dir).unwrap();
+        let game = data.join("Étoile");
+        fs::create_dir(&game).unwrap();
+        fs::write(dir.join("broken.item"), "{").unwrap();
+        for (file, location, incomplete) in [
+            ("valid.item", game.clone(), false),
+            ("missing.item", data.join("gone"), false),
+            ("partial.item", game.clone(), true),
+            ("backup.item.bak", game.clone(), false),
+            ("escape.item", game.join(".."), false),
+        ] {
+            let json = serde_json::json!({"AppName":"Stars", "DisplayName":"Étoile", "InstallLocation":location,"AppVersionString":"v1", "bIsIncompleteInstall":incomplete});
+            fs::write(dir.join(file), format!("\u{feff}{json}")).unwrap();
+        }
+        assert_eq!(
+            scan(None, Some(data)),
+            [(game, "Étoile".into(), "Epic".into())]
+        );
+    }
+
+    #[test]
+    fn b05_steamgame() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let apps = root.join("steamapps");
+        let extra = root.join("Extra");
+        let second = extra.join("steamapps");
+        let game = second.join("common/Space");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&apps).unwrap();
+        fs::write(
+            apps.join("libraryfolders.vdf"),
+            format!(
+                r#""libraryfolders" {{ "1" {{ "path" "{}" }} }}"#,
+                extra.to_str().unwrap().replace('\\', r"\\")
+            ),
+        )
+        .unwrap();
+        fs::write(apps.join("appmanifest_1.acf"), "broken {").unwrap();
+        for (id, dir) in [
+            (2, "Space"),
+            (3, "Missing"),
+            (4, ".."),
+            (5, "../common/Space"),
+        ] {
+            fs::write(second.join(format!("appmanifest_{id}.acf")),format!(r#""AppState" {{ "appid" "{id}" "name" "Bintang ★" "installdir" "{dir}" "buildid" "99" }}"#)).unwrap();
+        }
+        assert_eq!(
+            scan(Some(root), None),
+            [(game, "Bintang ★".into(), "Steam".into())]
+        );
+    }
+
+    #[test]
+    fn b04_steamroots() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("Steam");
+        let extra = temp.path().join("Other Library");
+        fs::create_dir_all(primary.join("steamapps")).unwrap();
+        let vdf = primary.join("steamapps/libraryfolders.vdf");
+        let escaped = extra.to_str().unwrap().replace('\\', r"\\");
+        for entry in [
+            format!(r#"{{ "path" "{escaped}" "apps" {{}} }}"#),
+            format!(r#""{escaped}""#),
+        ] {
+            fs::write(
+                &vdf,
+                format!(
+                    r#""LibraryFolders" {{ "0" {{ "path" "{}" }} "1" {entry} "2" {entry} }}"#,
+                    primary
+                        .to_str()
+                        .unwrap()
+                        .replace('\\', r"\\")
+                        .to_lowercase()
+                ),
+            )
+            .unwrap();
+            assert_eq!(steam_roots(&primary), [primary.clone(), extra.clone()]);
+        }
+    }
+}

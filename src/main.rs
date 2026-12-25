@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod catalog;
+mod discovery;
 mod metrics;
 use catalog::Game;
 use metrics::iec;
@@ -72,7 +73,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let tx = tx.clone();
         let weak = u.as_weak();
         std::thread::spawn(move || {
-            let mut entries = Vec::<Entry>::new();
+            let mut entries = discovery::discover();
             entries.extend(manual);
             let mut seen = std::collections::HashSet::new();
             let mut games = vec![];
