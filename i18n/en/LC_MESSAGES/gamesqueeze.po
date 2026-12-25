@@ -1,0 +1,34 @@
+msgid ""
+msgstr ""
+"Language: en\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Dashboard"
+msgstr "Dashboard"
+
+msgid "Library"
+msgstr "Library"
+
+msgid "Updates"
+msgstr "Updates"
+
+msgid "Decompress"
+msgstr "Decompress"
+
+msgid "Queue"
+msgstr "Queue"
+
+msgid "History"
+msgstr "History"
+
+msgid "Settings"
+msgstr "Settings"
+
+msgid "About"
+msgstr "About"
+
+msgid "{n} game"
+msgid_plural "{n} games"
+msgstr[0] "{n} game"
+msgstr[1] "{n} games"

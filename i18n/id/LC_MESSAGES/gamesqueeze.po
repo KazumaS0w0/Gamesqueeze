@@ -1,0 +1,33 @@
+msgid ""
+msgstr ""
+"Language: id\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "Dashboard"
+msgstr "Dashboard"
+
+msgid "Library"
+msgstr "Library"
+
+msgid "Updates"
+msgstr "Pembaruan"
+
+msgid "Decompress"
+msgstr "Dekompresi"
+
+msgid "Queue"
+msgstr "Antrean"
+
+msgid "History"
+msgstr "Riwayat"
+
+msgid "Settings"
+msgstr "Pengaturan"
+
+msgid "About"
+msgstr "Tentang"
+
+msgid "{n} game"
+msgid_plural "{n} games"
+msgstr[0] "{n} game"

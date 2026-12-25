@@ -72,6 +72,14 @@ fn set(k: &RegKey, expected: &str, on: bool) -> io::Result<()> {
     Ok(())
 }
 fn startup(update: Option<bool>) -> io::Result<bool> {
+    if store::is_portable() {
+        if update == Some(true) {
+            return Err(io::Error::other(
+                "Mode portable tidak mendukung mulai otomatis",
+            ));
+        }
+        return Ok(false);
+    }
     let hive = RegKey::predef(HKEY_CURRENT_USER);
     let key = r"Software\Microsoft\Windows\CurrentVersion\Run";
     let expected = command(&std::env::current_exe()?)?;
@@ -281,6 +289,27 @@ fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::erro
         false,
         (update == Some(19)).then(|| !ui.get_notify_done()),
     )?);
+    let current_lang = db
+        .query_row("SELECT value FROM settings WHERE key='lang'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .ok()
+        .map(|s| crate::i18n::Lang::from_code(&s))
+        .unwrap_or_default();
+    let lang = if update == Some(20) {
+        let next = match current_lang {
+            crate::i18n::Lang::Id => crate::i18n::Lang::En,
+            crate::i18n::Lang::En => crate::i18n::Lang::Id,
+        };
+        db.execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('lang',?)",
+            [next.code()],
+        )?;
+        next
+    } else {
+        current_lang
+    };
+    ui.set_lang_code(lang.code().to_uppercase().into());
     ui.set_excluded_exts(crate::engine::load_exclusions(&db).join(",").into());
     ui.set_minimize(
         pref(

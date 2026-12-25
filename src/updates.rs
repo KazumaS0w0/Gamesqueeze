@@ -71,9 +71,44 @@ pub fn record_baseline_build(db: &Connection, game_id: &str) -> rusqlite::Result
     Ok(())
 }
 
+pub fn should_alert_change(
+    db: &Connection,
+    opt_in: bool,
+    game_id: &str,
+    fingerprint: &str,
+) -> rusqlite::Result<bool> {
+    if !opt_in || fingerprint.is_empty() {
+        return Ok(false);
+    }
+    let key = format!("alert:{game_id}");
+    let prev: Option<String> = db
+        .query_row("SELECT value FROM settings WHERE key=?", [&key], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if prev.as_deref() == Some(fingerprint) {
+        return Ok(false);
+    }
+    db.execute(
+        "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+        params![key, fingerprint],
+    )?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn k03_alert() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        assert!(!should_alert_change(&db, false, "g1", "fp1").unwrap());
+        assert!(should_alert_change(&db, true, "g1", "fp1").unwrap());
+        assert!(!should_alert_change(&db, true, "g1", "fp1").unwrap());
+        assert!(should_alert_change(&db, true, "g1", "fp2").unwrap());
+    }
 
     #[test]
     fn d10_baseline() {

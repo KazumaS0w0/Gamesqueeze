@@ -8,11 +8,14 @@ mod engine;
 mod estimate;
 mod export;
 mod health;
+mod i18n;
 mod metrics;
 mod monitor;
 mod performance;
+mod power;
 mod queue;
 mod recommend;
+mod schedule;
 mod storage;
 mod store;
 mod telemetry_local;
@@ -414,6 +417,12 @@ fn render(
     ui.set_games(rows(list));
 }
 fn main() -> Result<(), slint::PlatformError> {
+    let portable = std::env::args_os().skip(1).any(|v| v == "--portable")
+        || std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("portable.flag").exists()))
+            .unwrap_or(false);
+    store::set_portable(portable);
     compact::cleanup_stale_scratch();
     if let Ok(db) = store::connect() {
         let _ = store::recover_interrupted(&db);
@@ -650,6 +659,13 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             if let Some(db) = &db {
                 let mut active_ids = std::collections::HashSet::new();
+                let alert_opt_in = db
+                    .query_row(
+                        "SELECT value='1' FROM settings WHERE key='notify_done'",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false);
                 for g in &games {
                     active_ids.insert(g.id.clone());
                     let _ = store::save_game(db, g, gen_id as i64);
@@ -660,6 +676,15 @@ fn main() -> Result<(), slint::PlatformError> {
                         !g.incomplete,
                         &g.hints,
                     );
+                    if g.update_info.has_candidates() {
+                        let fp = estimate::fingerprint(&g.candidate_list);
+                        if updates::should_alert_change(db, alert_opt_in, &g.id, &fp)
+                            .unwrap_or(false)
+                            && notice.is_empty()
+                        {
+                            notice = format!("Perubahan lokal terdeteksi pada {}.", g.title);
+                        }
+                    }
                 }
                 let mut offline = store::cached_offline_games(db, &active_ids);
                 for g in &mut offline {
@@ -1299,6 +1324,19 @@ fn main() -> Result<(), slint::PlatformError> {
                 if desktop::should_notify(u.get_notify_done(), u.get_worker_mode()) {
                     u.set_notice(format!("Notifikasi batch · {msg}").into());
                 }
+                let lang = i18n::Lang::from_code(u.get_lang_code().as_str());
+                let _ = (
+                    lang.game_count(u.get_count().max(0) as usize),
+                    lang.format_decimal(0.0, "GiB"),
+                );
+                let sched = schedule::ScheduleRule::default();
+                let _ = (
+                    sched.is_due(0, 0, None, 0),
+                    sched.allows_game(""),
+                    schedule::check_conditions(&sched, schedule::Conditions::default()),
+                );
+                let plan = power::ShutdownPlan::default();
+                plan.execute_with_sink(success, !u.get_in_tray(), false, || {});
                 u.set_job_text(msg.into());
                 u.set_eta("—".into());
                 u.invoke_scan(false);

@@ -275,12 +275,49 @@ pub fn connect() -> Result<Connection> {
     }
     Ok(db)
 }
-fn location() -> Result<PathBuf> {
-    let root =
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA tidak ditemukan")?)
-            .join("GameSqueeze");
+static PORTABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_portable(on: bool) {
+    PORTABLE.store(on, std::sync::atomic::Ordering::Release);
+}
+
+pub fn is_portable() -> bool {
+    PORTABLE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn db_location(
+    portable: bool,
+    exe_dir: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Result<PathBuf> {
+    if portable {
+        let dir = exe_dir.ok_or("Direktori aplikasi tidak ditemukan")?;
+        std::fs::create_dir_all(dir)?;
+        return Ok(dir.join("library.db"));
+    }
+    let root = local_app_data
+        .ok_or("LOCALAPPDATA tidak ditemukan")?
+        .join("GameSqueeze");
     std::fs::create_dir_all(&root)?;
     Ok(root.join("library.db"))
+}
+
+#[test]
+fn k06_portable() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = db_location(true, Some(dir.path()), None).unwrap();
+    assert_eq!(p, dir.path().join("library.db"));
+    let app = tempfile::tempdir().unwrap();
+    let s = db_location(false, None, Some(app.path())).unwrap();
+    assert_eq!(s, app.path().join("GameSqueeze").join("library.db"));
+}
+
+fn location() -> Result<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    db_location(is_portable(), exe_dir.as_deref(), local.as_deref())
 }
 fn folders(file: &Path, add: Option<&Path>) -> Result<Vec<PathBuf>> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};

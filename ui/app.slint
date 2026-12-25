@@ -69,6 +69,7 @@ export component AppWindow inherits Window {
  in-out property<bool> scan-on-open:true;
  in-out property<bool> auto-estimate:true;
  in-out property<bool> notify-done:false;
+ in-out property<string> lang-code:"ID";
  in-out property<string> excluded-exts:"";
  in-out property<string> active-job-id:"";
  callback open-job(string);
@@ -370,9 +371,10 @@ export component AppWindow inherits Window {
     x:22px + i*114px;y:530px;width:108px;caption:m;selected:root.method==i;
     run=>{root.preference(12+i);}
  }
- Action{x:22px;y:582px;width:196px;caption:"Pindai saat buka: " + (root.scan-on-open ? "Aktif" : "Nonaktif");selected:root.scan-on-open;run=>{root.preference(16);}}
- Action{x:228px;y:582px;width:206px;caption:"Estimasi otomatis: " + (root.auto-estimate ? "Aktif" : "Nonaktif");selected:root.auto-estimate;run=>{root.preference(17);}}
- Action{x:444px;y:582px;width:210px;caption:"Notif selesai: " + (root.notify-done ? "Aktif" : "Nonaktif");selected:root.notify-done;run=>{root.preference(19);}}
+ Action{x:22px;y:582px;width:184px;caption:"Pindai saat buka: " + (root.scan-on-open ? "Aktif" : "Nonaktif");selected:root.scan-on-open;run=>{root.preference(16);}}
+ Action{x:214px;y:582px;width:190px;caption:"Estimasi otomatis: " + (root.auto-estimate ? "Aktif" : "Nonaktif");selected:root.auto-estimate;run=>{root.preference(17);}}
+ Action{x:412px;y:582px;width:180px;caption:"Notif selesai: " + (root.notify-done ? "Aktif" : "Nonaktif");selected:root.notify-done;run=>{root.preference(19);}}
+ Action{x:600px;y:582px;width:128px;caption:"Bahasa: " + root.lang-code;run=>{root.preference(20);}}
  LineEdit{x:22px;y:634px;width:parent.width - 178px;height:38px;placeholder-text:"Kecualikan ekstensi (mis. .pak,.vpk)";text <=> root.excluded-exts;}
  Action{x:parent.width - 146px;y:634px;width:124px;height:38px;caption:"Simpan aturan";run=>{root.save-exclusions(root.excluded-exts);}}
  Label{x:22px;y:684px;height:28px;text:"Folder manual (" + root.manual-folders.length + ")";font-weight:600;}
