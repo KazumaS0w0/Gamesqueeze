@@ -200,6 +200,13 @@ pub struct Plan {
     items: Vec<Item>,
 }
 impl Plan {
+    pub fn title(&self) -> String {
+        self.root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
     pub fn count(&self) -> usize {
         self.items.len()
     }
@@ -425,6 +432,7 @@ pub fn run(
     db.execute("INSERT INTO jobs(game,batch,action,method,state,started) VALUES(?,'single',?,?,'started',unixepoch())",params![key,if method.is_some(){"Kompresi"}else{"Dekompresi"},method])?;
     let job = db.last_insert_rowid();
     let result = (|| -> Result<usize> {
+        let mut totals = Some((0i64, 0i64));
         let mut remaining = if method.is_none() {
             items.iter().map(|i| cost(i.len)).sum()
         } else {
@@ -451,12 +459,23 @@ pub fn run(
                 "INSERT INTO events(job,at,fid,state,detail) VALUES(?,unixepoch(),?,'started',?)",
                 params![job, item.id, rel.to_string_lossy()],
             )?;
+            let before = crate::compact::allocation(&item.path);
             change(&f, method)?;
             let after = f.metadata()?;
             if after.len() != item.len || identity(&f)? != item.id || probe(&item.path)? != method {
                 return Err("Verifikasi WOF gagal".into());
             }
+            totals = totals.and_then(|(a, b)| {
+                Some((
+                    a.checked_add(i64::try_from(before?).ok()?)?,
+                    b.checked_add(i64::try_from(crate::compact::allocation(&item.path)?).ok()?)?,
+                ))
+            });
             let tx = db.transaction()?;
+            tx.execute(
+                "UPDATE jobs SET before_bytes=?,after_bytes=? WHERE id=?",
+                params![totals.map(|v| v.0), totals.map(|v| v.1), job],
+            )?;
             tx.execute("INSERT OR REPLACE INTO files(game,fid,rel,logical,mtime,provider,method,owned,generation) VALUES(?,?,?,?,?,?,?,?,0)",params![key,item.id,bytes(rel),i64::try_from(item.len)?,after.last_write_time() as i64,if method.is_some(){"FILE"}else{"plain"},method,method.is_some()])?;
             tx.execute(
                 "INSERT INTO events(job,at,fid,state,detail) VALUES(?,unixepoch(),?,'verified',?)",
@@ -563,11 +582,18 @@ fn os_batch() {
         plans.push(prepare(&db, &dir.canonicalize().unwrap(), Some("XPRESS8K")).unwrap());
     }
     let c = AtomicU8::new(0);
-    assert_eq!(batch(&mut db, plans, &c, |_, _, _| {}).unwrap(), 2);
+    let latest = std::cell::Cell::new(0u128);
+    assert_eq!(
+        batch(&mut db, plans, &c, |_, n, _| latest.set(n)).unwrap(),
+        2
+    );
+    assert_eq!(latest.get(), 2 * 1048576);
     for game in ["Alpha", "Beta"] {
         let dir = t.path().join(game).canonicalize().unwrap();
         assert_eq!(probe(&dir.join("base.pak")).unwrap(), Some("XPRESS8K"));
         assert_eq!(managed(&db, &dir).unwrap(), (true, true));
+        let delta:Option<i64>=db.query_row("SELECT before_bytes-after_bytes FROM jobs WHERE action='Kompresi' ORDER BY id DESC LIMIT 1",[],|r|r.get(0)).unwrap();
+        assert!(delta.is_some_and(|n| n > 0));
         let restore = prepare(&db, &dir, None).unwrap();
         run(&mut db, restore, &c, |_, _| {}).unwrap();
         assert_eq!(managed(&db, &dir).unwrap(), (false, false));
@@ -577,22 +603,20 @@ pub fn batch(
     db: &mut Connection,
     plans: Vec<Plan>,
     ctrl: &AtomicU8,
-    notify: impl Fn(usize, usize, &str),
+    notify: impl Fn(usize, u128, usize),
 ) -> Result<usize> {
-    let total = plans.iter().map(Plan::count).sum();
+    let bytes = std::cell::Cell::new(0u128);
     let mut done = 0;
-    for plan in plans {
+    for (index, plan) in plans.into_iter().enumerate() {
         if ctrl.load(Ordering::Acquire) == 2 {
             return Err("Antrean dibatalkan".into());
         }
-        let name = plan
-            .root
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        notify(done, total, &name);
-        done += run(db, plan, ctrl, |n, _| notify(done + n, total, &name))?;
+        let lengths: Vec<_> = plan.items.iter().map(|item| u128::from(item.len)).collect();
+        notify(done, bytes.get(), index);
+        done += run(db, plan, ctrl, |n, _| {
+            bytes.set(bytes.get() + lengths[n - 1]);
+            notify(done + n, bytes.get(), index)
+        })?;
     }
     Ok(done)
 }

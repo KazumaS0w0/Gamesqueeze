@@ -94,3 +94,20 @@ pub fn history(db: &Connection) -> Result<Vec<(String, String)>> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
+#[test]
+fn net_days() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    db.execute_batch("INSERT INTO games(id,root,title,aliases,status) VALUES('x',x'01','Example','[]','local');INSERT INTO jobs(game,batch,action,state,started,ended,before_bytes,after_bytes)VALUES('x','a','Kompresi','Selesai',1,unixepoch(),100,40),('x','b','Dekompresi','Selesai',2,unixepoch(),30,50),('x','c','Kompresi','Selesai',3,unixepoch()-86400,NULL,NULL)").unwrap();
+    let v = trend(&db).unwrap();
+    assert_eq!(v.len(), 30);
+    assert_eq!(v[29].1, Some(40));
+    assert_eq!(v[28].1, None);
+    assert_eq!(v[27].1, Some(0));
+}
+pub fn trend(db: &Connection) -> Result<Vec<(String, Option<i64>)>> {
+    let mut stmt=db.prepare("WITH RECURSIVE days(d) AS (SELECT date('now','localtime','-29 days') UNION ALL SELECT date(d,'+1 day') FROM days WHERE d<date('now','localtime')) SELECT d, CASE WHEN count(j.id)=0 THEN 0 WHEN count(j.id)=count(j.before_bytes-j.after_bytes) AND min(j.state='Selesai') THEN sum(j.before_bytes-j.after_bytes) END FROM days LEFT JOIN jobs j ON date(coalesce(j.ended,j.started),'unixepoch','localtime')=d GROUP BY d ORDER BY d")?;
+    Ok(stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}

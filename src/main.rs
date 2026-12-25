@@ -5,6 +5,7 @@ mod desktop;
 mod discovery;
 mod engine;
 mod metrics;
+mod monitor;
 mod store;
 use catalog::Game;
 use metrics::iec;
@@ -145,6 +146,42 @@ fn main() -> Result<(), slint::PlatformError> {
                         "Manual".into(),
                     ));
                 }
+            }
+            if let Ok(days) = store::connect().and_then(|db| store::trend(&db)) {
+                let _ = weak.upgrade_in_event_loop(move |u| {
+                    let bars = |slice: &[(String, Option<i64>)]| {
+                        let peak = slice
+                            .iter()
+                            .filter_map(|v| v.1)
+                            .map(i64::unsigned_abs)
+                            .max()
+                            .unwrap_or(1)
+                            .max(1) as f32;
+                        rows(
+                            slice
+                                .iter()
+                                .map(|(date, delta)| Row {
+                                    name: date.as_str().into(),
+                                    meta: match delta {
+                                        None => "Data tidak lengkap".into(),
+                                        Some(0) => "0 B bersih".into(),
+                                        Some(n) => format!(
+                                            "{} {}",
+                                            if *n > 0 { "Hemat" } else { "Terpakai" },
+                                            iec(n.unsigned_abs().into())
+                                        )
+                                        .into(),
+                                    },
+                                    ratio: delta.unwrap_or_default() as f32 / peak,
+                                    can: delta.is_some(),
+                                    ..Default::default()
+                                })
+                                .collect(),
+                        )
+                    };
+                    u.set_week(bars(&days[days.len().saturating_sub(7)..]));
+                    u.set_month(bars(&days));
+                });
             }
             if let Ok(history) = store::connect().and_then(|db| store::history(&db)) {
                 let _ = weak.upgrade_in_event_loop(move |u| {
@@ -293,6 +330,17 @@ fn main() -> Result<(), slint::PlatformError> {
        let _=weak.upgrade_in_event_loop(move|u|{u.set_busy(false);u.set_message(summary.into());if !plans.is_empty(){*slot.lock().unwrap()=Some(plans);u.set_reviewing(true)}else{u.set_finished(true)}});
      });
     });
+    let stats = Rc::new(RefCell::new(monitor::Live::default()));
+    let watch = stats.clone();
+    let weak = ui.as_weak();
+    ui.on_tick(move || {
+        if let Some(u) = weak.upgrade()
+            && u.get_running()
+            && !u.get_paused()
+        {
+            watch.borrow_mut().refresh(&u);
+        }
+    });
     let signal = Arc::new(AtomicU8::new(0));
     let ctrl = signal.clone();
     ui.on_control(move |value| ctrl.store(value as u8, Ordering::Release));
@@ -305,30 +353,64 @@ fn main() -> Result<(), slint::PlatformError> {
         let Some(plan) = pending.lock().unwrap().take() else {
             return;
         };
+        let total: usize = plan.iter().map(engine::Plan::count).sum();
+        let volume: u128 = plan.iter().map(engine::Plan::total).sum();
+        u.set_queue(rows(
+            plan.iter()
+                .map(|p| Row {
+                    name: p.title().into(),
+                    meta: format!("{} file  ·  {}", p.count(), iec(p.total())).into(),
+                    ..Default::default()
+                })
+                .collect(),
+        ));
+        u.set_current(0);
+        u.set_rate("—".into());
+        u.set_eta("—".into());
+        u.set_chart(rows(vec![]));
+        u.set_bytes(iec(volume).into());
+        u.set_success(false);
+        u.set_page(9);
+        u.set_job_text("Memeriksa ulang…".into());
+        u.set_message("".into());
+        *stats.borrow_mut() = monitor::Live::new(volume);
+        let live = stats.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<u128>();
+        u.on_record(move || {
+            if let Ok(n) = rx.try_recv() {
+                live.borrow_mut().done = n;
+            }
+        });
         u.set_busy(true);
         u.set_reviewing(false);
         u.set_running(true);
         u.set_progress(0.);
-        u.set_message("Memeriksa ulang…".into());
+
         let control = signal.clone();
         control.store(0, Ordering::Release);
         let weak = u.as_weak();
         std::thread::spawn(move || {
             let last = std::cell::Cell::new(std::time::Instant::now());
             let result = store::connect().and_then(|mut db| {
-                engine::batch(&mut db, plan, &control, |done, total, name| {
-                    if done == 0 || done == total || last.get().elapsed().as_millis() >= 100 {
+                let previous = std::cell::Cell::new(usize::MAX);
+                engine::batch(&mut db, plan, &control, |done, bytes, index| {
+                    if index != previous.replace(index)
+                        || done == total
+                        || last.get().elapsed().as_millis() >= 100
+                    {
                         last.set(std::time::Instant::now());
-                        let name = name.to_owned();
+                        let _ = tx.send(bytes);
                         let _ = weak.upgrade_in_event_loop(move |u| {
-                            u.set_progress(done as f32 / total as f32);
-                            u.set_message(
-                                format!("{name} · {done} / {total} file terverifikasi").into(),
-                            );
+                            u.invoke_record();
+                            u.set_current(index as i32);
+                            u.set_progress(bytes as f32 / volume.max(1) as f32);
+                            u.set_bytes(format!("{} / {}", iec(bytes), iec(volume)).into());
+                            u.set_job_text(format!("{done} / {total} file terverifikasi").into());
                         });
                     }
                 })
             });
+            let success = result.is_ok();
             let msg = match result {
                 Ok(n) => format!("Selesai · {n} file terverifikasi"),
                 Err(e) => format!("Terhenti · {e}. File yang sudah selesai tetap berubah."),
@@ -336,8 +418,9 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = weak.upgrade_in_event_loop(move |u| {
                 u.set_running(false);
                 u.set_busy(false);
-                u.set_finished(true);
-                u.set_message(msg.into());
+                u.set_success(success);
+                u.set_job_text(msg.into());
+                u.set_eta("—".into());
                 u.invoke_scan(false);
             });
         });
@@ -377,4 +460,52 @@ fn overlap(p: &Path, roots: &[PathBuf]) -> bool {
     roots
         .iter()
         .any(|r| r != p && (r.starts_with(p) || p.starts_with(r)))
+}
+#[test]
+#[ignore = "native Slint event loop"]
+fn os_queue_view() {
+    use slint::Model;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let app = AppWindow::new().unwrap();
+    app.show().unwrap();
+    app.window().set_size(slint::LogicalSize::new(1180., 760.));
+    let weak = app.as_weak();
+    slint::Timer::single_shot(std::time::Duration::from_millis(350), move || {
+        let app = weak.unwrap();
+        let click = |x, y| {
+            let position = slint::LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            app.window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            app.window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            app.window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+        app.set_queue(rows(vec![Row {
+            name: "Test".into(),
+            ..Default::default()
+        }]));
+        app.set_running(true);
+        click(90., 474.);
+        assert_eq!(app.get_page(), 9);
+        let mut live = monitor::Live::new(4194304);
+        live.done = 1048576;
+        live.refresh(&app);
+        assert_eq!(app.get_chart().row_count(), 1);
+        assert_eq!(app.get_eta(), "0:03");
+        click(954., 325.);
+        assert!(app.get_paused());
+        click(954., 325.);
+        assert!(!app.get_paused());
+        click(90., 138.);
+        assert_eq!(app.get_page(), 1);
+        click(1100., 120.);
+        click(1020., 43.);
+        assert_eq!(app.get_page(), 9);
+        app.hide().unwrap();
+        slint::quit_event_loop().unwrap();
+    });
+    slint::run_event_loop().unwrap();
+    assert_eq!(app.get_page(), 9);
 }
