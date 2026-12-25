@@ -236,7 +236,7 @@ fn identity(f: &File) -> Result<String> {
         b.dwVolumeSerialNumber, b.nFileIndexHigh, b.nFileIndexLow
     ))
 }
-fn check_root(p: &Path) -> Result<String> {
+pub(crate) fn check_root(p: &Path) -> Result<String> {
     let s = p.to_str().ok_or("Path tidak didukung")?.to_lowercase();
     if !s.starts_with(r"\\?\")
         || s.as_bytes().get(5) != Some(&b':')
@@ -405,10 +405,20 @@ pub fn prepare(db: &Connection, root: &Path, method: Option<&'static str>) -> Re
         items,
     })
 }
-pub fn run(
+#[cfg(test)]
+fn run(
     db: &mut Connection,
     plan: Plan,
     control: &AtomicU8,
+    progress: impl Fn(usize, usize),
+) -> Result<usize> {
+    run_guarded(db, plan, control, &mut || Ok(()), progress)
+}
+fn run_guarded(
+    db: &mut Connection,
+    plan: Plan,
+    control: &AtomicU8,
+    gate: &mut dyn FnMut() -> Result<()>,
     progress: impl Fn(usize, usize),
 ) -> Result<usize> {
     let Plan {
@@ -417,6 +427,7 @@ pub fn run(
         method,
         items,
     } = plan;
+    gate()?;
     let current = prepare(db, &root, method)?;
     if current.key != key || current.items != items {
         return Err("Game berubah. Pindai ulang.".into());
@@ -439,8 +450,10 @@ pub fn run(
             0
         };
         for (idx, item) in items.iter().enumerate() {
+            gate()?;
             while control.load(Ordering::Acquire) == 1 {
-                std::thread::sleep(std::time::Duration::from_millis(100))
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                gate()?;
             }
             if control.load(Ordering::Acquire) == 2 {
                 return Err("Dibatalkan setelah file aktif".into());
@@ -507,6 +520,96 @@ fn busy_process() {
     assert!(idle(exe.parent().unwrap()).is_err());
 }
 #[test]
+#[ignore = "NTFS and disposable child process"]
+fn os_gaming_resume() {
+    use std::process::{Command, Stdio};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let other = root.join("Other");
+    fs::create_dir(&other).unwrap();
+    let exe = other.join("fixture.exe");
+    fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    let mut child = Command::new(exe)
+        .args(["--exact", "engine::gaming_fixture", "--ignored"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let signal = AtomicU8::new(0);
+    let mut events = vec![];
+    let result = wait_for_games(&signal, &[other], &mut |paused| {
+        events.push(paused);
+        if paused {
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
+        }
+        if events.len() > 2 {
+            signal.store(2, Ordering::Release);
+        }
+    });
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    result.unwrap();
+    assert_eq!(events, [true, false]);
+}
+#[test]
+#[ignore = "child only"]
+fn gaming_fixture() {
+    if std::env::current_exe().unwrap().file_name().unwrap() == "fixture.exe" {
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+}
+#[test]
+fn gaming_boundary() {
+    let active = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    let roots = vec![empty.path().to_owned(), active.parent().unwrap().to_owned()];
+    let signal = AtomicU8::new(0);
+    let mut events = vec![];
+    let result = wait_for_games(&signal, &roots, &mut |paused| {
+        events.push(paused);
+        signal.store(2, Ordering::Release);
+    });
+    assert_eq!(events, [true]);
+    assert!(result.is_err());
+}
+pub fn wait_for_games(
+    signal: &AtomicU8,
+    roots: &[PathBuf],
+    report: &mut dyn FnMut(bool),
+) -> Result<()> {
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let mut waiting = false;
+    loop {
+        match signal.load(Ordering::Acquire) {
+            2 => return Err("Antrean dibatalkan".into()),
+            1 => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+            _ => (),
+        }
+        if !playing(roots.iter().map(PathBuf::as_path))? {
+            if waiting {
+                report(false);
+            }
+            return Ok(());
+        }
+        if !waiting {
+            waiting = true;
+            report(true);
+        }
+        for _ in 0..10 {
+            if signal.load(Ordering::Acquire) != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+#[test]
 #[ignore = "NTFS"]
 fn os_cancel() {
     let t = tempfile::tempdir().unwrap();
@@ -524,13 +627,24 @@ fn os_cancel() {
 }
 
 fn idle(root: &Path) -> Result<()> {
+    if playing([root])? {
+        return Err("Tutup game sebelum melanjutkan".into());
+    }
+    Ok(())
+}
+fn playing<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Result<bool> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
         System::{Diagnostics::ToolHelp::*, Threading::*},
     };
-    let prefix = format!("{}\\", root.display())
-        .trim_start_matches(r"\\?\")
-        .to_lowercase();
+    let prefixes = roots
+        .into_iter()
+        .map(|root| {
+            format!("{}\\", root.display())
+                .trim_start_matches(r"\\?\")
+                .to_lowercase()
+        })
+        .collect::<Vec<_>>();
     // All owned handles are closed before leaving the snapshot walk.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -550,11 +664,10 @@ fn idle(root: &Path) -> Result<()> {
                 let mut n = buf.len() as u32;
                 let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n);
                 CloseHandle(h);
-                if ok != 0
-                    && String::from_utf16_lossy(&buf[..n as usize])
-                        .to_lowercase()
-                        .starts_with(&prefix)
-                {
+                if ok != 0 && {
+                    let path = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
+                    prefixes.iter().any(|prefix| path.starts_with(prefix))
+                } {
                     busy = true;
                     break;
                 }
@@ -562,11 +675,8 @@ fn idle(root: &Path) -> Result<()> {
             more = Process32NextW(snap, &mut proc);
         }
         CloseHandle(snap);
-        if busy {
-            return Err("Tutup game sebelum melanjutkan".into());
-        }
+        Ok(busy)
     }
-    Ok(())
 }
 #[test]
 #[ignore = "NTFS"]
@@ -584,7 +694,7 @@ fn os_batch() {
     let c = AtomicU8::new(0);
     let latest = std::cell::Cell::new(0u128);
     assert_eq!(
-        batch(&mut db, plans, &c, |_, n, _| latest.set(n)).unwrap(),
+        batch(&mut db, plans, &c, || Ok(()), |_, n, _| latest.set(n)).unwrap(),
         2
     );
     assert_eq!(latest.get(), 2 * 1048576);
@@ -603,6 +713,7 @@ pub fn batch(
     db: &mut Connection,
     plans: Vec<Plan>,
     ctrl: &AtomicU8,
+    mut gate: impl FnMut() -> Result<()>,
     notify: impl Fn(usize, u128, usize),
 ) -> Result<usize> {
     let bytes = std::cell::Cell::new(0u128);
@@ -613,7 +724,7 @@ pub fn batch(
         }
         let lengths: Vec<_> = plan.items.iter().map(|item| u128::from(item.len)).collect();
         notify(done, bytes.get(), index);
-        done += run(db, plan, ctrl, |n, _| {
+        done += run_guarded(db, plan, ctrl, &mut gate, |n, _| {
             bytes.set(bytes.get() + lengths[n - 1]);
             notify(done + n, bytes.get(), index)
         })?;

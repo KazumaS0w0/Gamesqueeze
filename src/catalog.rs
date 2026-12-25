@@ -3,6 +3,43 @@ use std::{
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
 };
+#[test]
+fn manual_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("遊戲");
+    fs::create_dir(&game).unwrap();
+    let file = game.join("base.pak");
+    fs::write(&file, b"fixture").unwrap();
+    assert!(manual(&file, &[]).is_err());
+    assert!(manual(temp.path().ancestors().last().unwrap(), &[]).is_err());
+    let canonical = game.canonicalize().unwrap();
+    assert_eq!(manual(&game, &[]).unwrap(), canonical);
+    assert!(manual(&game, std::slice::from_ref(&canonical)).is_err());
+    assert!(manual(temp.path(), &[canonical]).is_err());
+}
+
+pub fn manual(p: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    if !p.is_absolute() || p.file_name().is_none() {
+        return Err("Pilih satu folder, bukan seluruh drive".into());
+    }
+    let meta = p.symlink_metadata().map_err(|e| e.to_string())?;
+    if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+        return Err("Pilih folder game, bukan file atau tautan".into());
+    }
+    let dir = p.canonicalize().map_err(|e| e.to_string())?;
+    crate::engine::check_root(&dir).map_err(|e| e.to_string())?;
+    let key = PathBuf::from(dir.to_string_lossy().to_lowercase());
+    for root in roots {
+        let other = PathBuf::from(root.to_string_lossy().to_lowercase());
+        if key == other {
+            return Err("Folder ini sudah ada di Library".into());
+        }
+        if key.starts_with(&other) || other.starts_with(&key) {
+            return Err("Folder bertumpang tindih dengan game di Library".into());
+        }
+    }
+    Ok(dir)
+}
 #[derive(Default, Debug, Clone)]
 pub struct Game {
     pub title: String,

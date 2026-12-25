@@ -161,12 +161,48 @@ use slint::{CloseRequestResponse, ComponentHandle, PlatformError};
 pub fn instance(silent: bool) -> io::Result<Option<OwnedHandle>> {
     claim(r"Local\GameSqueeze.Show.v1", silent)
 }
+#[test]
+fn saved_theme() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    assert_eq!(theme(&db, None).unwrap(), 0);
+    for mode in 0..=4 {
+        theme(&db, Some(mode)).unwrap();
+        assert_eq!(theme(&db, None).unwrap(), mode);
+    }
+    assert_eq!(theme(&db, Some(5)).unwrap(), 4);
+}
+fn theme(db: &rusqlite::Connection, update: Option<i32>) -> rusqlite::Result<i32> {
+    const THEMES: [&str; 5] = ["midnight", "graphite", "oled", "light", "system"];
+    if let Some(name) = update.and_then(|id| THEMES.get(id as usize)) {
+        db.execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('theme',?)",
+            [name],
+        )?;
+    }
+    db.query_row(
+        "SELECT coalesce((SELECT value FROM settings WHERE key='theme'),'midnight')",
+        [],
+        |row| {
+            let name: String = row.get(0)?;
+            Ok(THEMES.iter().position(|v| *v == name).unwrap_or_default() as i32)
+        },
+    )
+}
 fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::error::Error>> {
     if update.is_none() {
         store::load(None)?;
     }
     let db = store::connect()?;
     db.busy_timeout(std::time::Duration::from_millis(50))?;
+    ui.set_theme(theme(
+        &db,
+        update.filter(|i| (7..=11).contains(i)).map(|i| i - 7),
+    )?);
+    ui.set_worker_mode(crate::performance::preference(
+        &db,
+        update.filter(|i| (3..=6).contains(i)).map(|i| i - 3),
+    )?);
     ui.set_minimize(
         pref(
             &db,
@@ -277,6 +313,7 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
                 let active = u.get_running() && !u.get_stopping();
                 let paused = active && u.get_paused();
                 if active
+                    && !u.get_gaming_wait()
                     && !paused
                     && tray.get_active()
                     && !tray.get_paused()
@@ -291,6 +328,8 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
                     "Siap".into()
                 } else if u.get_stopping() {
                     "Menghentikan…".into()
+                } else if u.get_gaming_wait() && !paused {
+                    "Gaming · Menunggu game ditutup".into()
                 } else if paused {
                     "Dijeda".into()
                 } else {

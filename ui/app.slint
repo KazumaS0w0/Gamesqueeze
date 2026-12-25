@@ -1,22 +1,26 @@
+import { Theme } from "theme.slint";
 import { ListView, LineEdit, ScrollView } from "std-widgets.slint";
+export struct CommandRow { title:string, subtitle:string, page:int }
 export struct Row { name:string, meta:string, size:string, ratio:float,saving:float, detail:string,key:string,can:bool,restore:bool }
 export struct Tile { game:Row, left:float,top:float,span:float,depth:float }
-component Label inherits Text { color:#f3f6fa; font-size:14px; vertical-alignment:center; overflow:elide; }
-component Hint inherits Label { color:#abb7c8; font-size:13px; }
-component Panel inherits Rectangle { background:#191f28; border-radius:14px; border-width:1px; border-color:#303a48; }
+component Label inherits Text { color:Theme.text; font-size:14px; vertical-alignment:center; overflow:elide; }
+component Hint inherits Label { color:Theme.muted; font-size:13px; }
+component Panel inherits Rectangle { background:Theme.panel; border-radius:14px; border-width:1px; border-color:Theme.line; }
 component Action inherits Rectangle {
+ in property<image> icon;
+ if root.icon.width > 0:Image { x:10px; width:20px; height:20px; source:root.icon;colorize:root.selected ? Theme.selected-text : Theme.muted; }
  in property<string> caption; in property<bool> primary; in property<bool> selected; in property<bool> busy; callback run();
- height:40px; border-radius:8px; opacity: busy ? 0.5 : 1;
- background: t.pressed ? #7284cb : primary ? (t.has-hover ? #c4cdff : #a7b4ff) : selected ? #303957 : t.has-hover ? #313b4c : #202734;
- animate background {duration:100ms;}
- Label {text:root.caption; horizontal-alignment:center; color:root.primary ? #101529 : root.selected ? #bdc7ff : #edf1ff; font-weight:600;}
+ height:40px; border-radius:8px; opacity: busy ? 0.72 : 1;
+ background: t.pressed ? Theme.pressed : primary ? (t.has-hover ? Theme.accent-hover : Theme.accent) : selected ? Theme.selected : t.has-hover ? Theme.hover : Theme.control;
+ animate background {duration:Theme.reduce ? 0ms : 100ms;}
+ Label {x:root.icon.width > 0 ? 36px : 0px;width:parent.width - self.x; font-size:root.icon.width > 0 && parent.width < 150px ? 13px : 14px; text:root.caption; horizontal-alignment:root.icon.width > 0 ? left : center; color:t.pressed ? #ffffff : root.primary ? Theme.on-accent : root.selected ? Theme.selected-text : Theme.text; font-weight:600;}
  accessible-role:button; accessible-label:caption; accessible-action-default => {if !root.busy {root.run();}}
  f:=FocusScope {enabled:!root.busy; key-pressed(e)=>{if e.text==" " || e.text==Key.Return {root.run();return accept;}return reject;}}
- border-width:f.has-focus ? 2px : 0px; border-color:#a7b4ff;
+ border-width:f.has-focus ? 2px : 0px; border-color:Theme.accent;
  t:=TouchArea {enabled:!root.busy; mouse-cursor:pointer; clicked=>{root.run();}}
 }
 export component AppWindow inherits Window {
- title:"GameSqueeze"; background:#0d1015; preferred-width:1180px; preferred-height:760px; min-width:800px; min-height:540px; default-font-family:"Segoe UI";
+ title:"GameSqueeze"; background:Theme.canvas; preferred-width:1180px; preferred-height:760px; min-width:800px; min-height:540px; default-font-family:"Segoe UI";
  in property<[Row]> drives; in property<[Row]> games; in property<string> total:"—"; in property<int> count; in property<int> ds; in-out property<bool> busy;
  in property<string> notice;in property<string> savings:"—";in property<string> potential:"—";in property<string> coverage;in property<int> available;in property<bool> analyzing;callback analyze();
  in property<[Tile]> tiles;in property<[Row]> volumes;in-out property<int> view;property<string> highlight;
@@ -24,34 +28,76 @@ export component AppWindow inherits Window {
  in property<[Row]> week;in property<[Row]> month;in property<[Row]> queue;in property<[Row]> chart;
  in property<int> current;in property<bool> success;in property<string> job-text;in property<string> rate;in property<string> eta;in property<string> bytes;
  property<bool> long-range;property<[Row]> bars:long-range ? root.month : root.week;property<string> day-info;property<string> point;
- callback tick();callback record(); Timer{interval:1000ms;running:root.running && !root.paused;triggered=>{root.tick();}}
+ in property<int> worker-mode:1;in property<bool> gaming-wait;
+ changed gaming-wait=>{root.status();}
+ callback tick();callback record(); Timer{interval:1000ms;running:root.running && !root.paused && !root.gaming-wait;triggered=>{root.tick();}}
  callback ready(); callback scan(bool); callback filter(string,string,bool);
- in-out property<int> page:0; property<string> scope:""; property<string> query:""; property<bool> onlyds:false; in-out property<bool> reduce:false;in-out property<bool> minimize:true;in property<bool> autostart;in property<bool> supported;in property<string> problem;callback preference(int);callback exit-app();callback reveal();callback status();
+ in-out property<int> page:0; property<string> scope:""; in-out property<string> query:""; property<bool> onlyds:false; in-out property<int> theme <=> Theme.mode; in-out property<bool> reduce <=> Theme.reduce;in-out property<bool> minimize:true;in property<bool> autostart;in property<bool> supported;in property<string> problem;callback preference(int);callback exit-app();callback reveal();callback status();
  changed running=>{root.point="";root.status();}changed paused=>{root.status();}changed stopping=>{root.status();}changed progress=>{root.status();}
  in-out property<bool> reviewing; in-out property<bool> running; in-out property<bool> finished; in-out property<string> message; in property<float> progress;
  in-out property<bool> paused;in-out property<bool> stopping;property<int> method:2; property<Row> chosen;
  callback review(string,int); callback start(); callback control(int);
+ out property<bool> drawer-open:root.detail!="";
  property<string> detail; property<string> heading; property<length> rail: root.width < 1000px ? 160px : 208px;
- property<[string]> pages:["Dashboard","Analitik","Library","Uji kompresi","Riwayat","Pengaturan","Tentang","Pembaruan","Dekompresi","Antrean"];
+ out property<[string]> pages:["Dashboard","Analitik","Library","Uji kompresi","Riwayat","Pengaturan","Tentang","Pembaruan","Dekompresi","Antrean"];
  public function refresh(){root.filter(root.query,root.scope,root.onlyds);}
- Rectangle {x:0px;y:0px;width:root.rail;background:#12161d;
+ in property<[CommandRow]> commands;
+ callback search-commands(string);
+ out property<bool> palette-open:false;
+ property<int> cursor:0;
+ function navigate(page:int, query:string){
+    root.palette-open=false;keys.focus();root.scope="";root.onlyds=false;root.query=query;root.page=page;root.refresh();
+ }
+ function choose(i:int){
+    if i>=0 && i<root.commands.length {
+        root.navigate(root.commands[i].page, root.commands[i].subtitle=="Menu" ? "" : root.commands[i].title);
+    }
+ }
+ forward-focus:keys;
+ keys:=FocusScope {
+ capture-key-pressed(e)=>{
+    if e.modifiers.control && (e.text=="k" || e.text=="K") && root.detail=="" {
+        root.palette-open=!root.palette-open;root.cursor=0;input.text="";root.search-commands("");
+        if root.palette-open {input.focus();}else{keys.focus();}return accept;
+    }
+    if root.palette-open {
+        if e.text==Key.Tab {return accept;}
+        if e.text==Key.Escape {root.palette-open=false;keys.focus();return accept;}
+        if e.text==Key.Return {root.choose(root.cursor);return accept;}
+        if e.text==Key.DownArrow {root.cursor=min(max(0,root.commands.length - 1),root.cursor + 1);return accept;}
+        if e.text==Key.UpArrow {root.cursor=max(0,root.cursor - 1);return accept;}
+    }
+    return reject;
+ }
+ Rectangle {x:0px;y:0px;width:root.rail;background:Theme.rail;
  Image {x:16px;y:25px;width:32px;height:32px;source:@image-url("mark.svg");}
  Label {x:55px;y:24px;height:34px;width:parent.width - 56px;font-size:root.width < 1000px ? 14px : 18px;font-weight:600;text:"GameSqueeze";}
- for item[i] in root.pages:Action{x:12px;y:76px + i*42px;width:parent.width - 24px;caption:item;selected:i==root.page;run=>{root.page=i;root.scope="";root.query="";root.onlyds=false;root.refresh();}}
- Rectangle{x:0px;y:82px + root.page*42px;width:4px;height:28px;background:#a7b4ff;border-radius:2px;animate y{duration:root.reduce ? 0ms : 160ms;easing:ease-out;}}
- Label{x:20px;y:parent.height - 34px;height:22px;color:#55dfb2;text:root.running ? "●  Memproses" : "●  WOF lokal";}
+ for item[i] in root.pages:Action{icon:[
+    @image-url("icons/dashboard.svg"),
+    @image-url("icons/analytics.svg"),
+    @image-url("icons/library.svg"),
+    @image-url("icons/test.svg"),
+    @image-url("icons/history.svg"),
+    @image-url("icons/settings.svg"),
+    @image-url("icons/about.svg"),
+    @image-url("icons/updates.svg"),
+    @image-url("icons/restore.svg"),
+    @image-url("icons/queue.svg")
+ ][i];x:12px;y:76px + i*42px;width:parent.width - 24px;caption:item;selected:i==root.page;run=>{root.navigate(i,"");}}
+ Rectangle{x:0px;y:82px + root.page*42px;width:4px;height:28px;background:Theme.accent;border-radius:2px;animate y{duration:root.reduce ? 0ms : 160ms;easing:ease-out;}}
+ Label{x:20px;y:parent.height - 34px;height:22px;color:Theme.positive;text:root.running ? "●  Memproses" : "●  WOF lokal";}
  }
  area:=Rectangle{y:0px;x:root.rail + 24px;width:root.width - root.rail - 48px;
  Label{x:0px;y:24px;height:42px;width:parent.width - 290px;font-size:26px;font-weight:600;text:root.pages[root.page];}
  if !root.running:Action{x:parent.width - 278px;y:24px;width:128px;caption:root.analyzing ? "Analisis…" : root.testing ? "Menguji…" : root.busy ? "Memindai…" : "Pindai ulang";busy:root.busy;run=>{root.scan(false);}}
  if !root.running:Action{x:parent.width - 140px;y:24px;width:140px;caption:"+ Tambah folder";primary:true;busy:root.busy;run=>{root.scan(true);}}
- if root.running:Action{x:parent.width - 270px;y:24px;width:270px;caption:(root.paused ? "Dijeda" : "Antrean") + "   ·   " + round(root.progress*100) + "%   →";selected:true;run=>{root.detail="";root.page=9;}}
- Hint{y:66px;height:22px;width:parent.width;color:#ffd17a;text:root.notice;}
+ if root.running:Action{x:parent.width - 270px;y:24px;width:270px;caption:(root.paused ? "Dijeda" : root.gaming-wait ? "Jeda Gaming" : "Antrean") + "   ·   " + round(root.progress*100) + "%   →";selected:true;run=>{root.detail="";root.page=9;}}
+ Hint{y:66px;height:22px;width:parent.width;color:root.notice=="" ? Theme.muted : Theme.warning;text:root.notice=="" ? "Ctrl + K   Cari menu atau game     ·     Seret satu folder game untuk menambahkannya" : root.notice;}
  if root.page==0:Rectangle{y:92px;height:area.height - 112px;
  HorizontalLayout {y:0px;height:128px;spacing:12px;
  for cell[i] in [{k:"Ruang dihemat",v:root.savings,s:"Dari " + root.total},{k:"Potensi tambahan",v:root.potential,s:root.coverage},{k:"Instalasi",v:"\{root.count}",s:"\{root.drives.length} drive · \{root.ds} indikasi DS"}]:Panel {horizontal-stretch:1;
  Hint{x:16px;y:12px;height:24px;text:cell.k;}
- Label{x:16px;y:38px;height:46px;width:parent.width - 22px;text:cell.v;font-size:28px;font-weight:600;color:i==0 ? #55dfb2 : #f3f6fa;}
+ Label{x:16px;y:38px;height:46px;width:parent.width - 22px;text:cell.v;font-size:28px;font-weight:600;color:i==0 ? Theme.positive : Theme.text;}
  Hint{x:16px;y:88px;height:24px;text:cell.s;}
  }}
  if root.page==0:Rectangle{y:140px;height:42px;
@@ -63,11 +109,11 @@ export component AppWindow inherits Window {
  Hint{x:20px;y:46px;height:22px;text:root.page==0 ? "Mint = hemat WOF · pilih drive untuk membuka Library" : "Diurutkan berdasarkan ukuran logis · pilih game untuk melihat detail";width:parent.width - 40px;}
  if root.count==0:Label{y:76px;height:parent.height - 76px;horizontal-alignment:center;text:root.busy ? "Membaca folder game…" : "Belum ada game. Tambahkan folder instalasi untuk memulai.";}
  ListView{x:16px;y:80px;width:parent.width - 32px;height:parent.height - 90px;
- for item in (root.page==0 ? root.drives : root.games):Rectangle{height:68px;background:hover.has-hover ? #232b38 : transparent;border-radius:8px;
+ for item in (root.page==0 ? root.drives : root.games):Rectangle{height:68px;background:hover.has-hover ? Theme.hover : transparent;border-radius:8px;
  Label{x:10px;y:4px;height:30px;width:parent.width - 148px;text:root.page==0 ? item.name + "     " + item.meta : item.name;}
  Hint{x:parent.width - 134px;y:4px;height:30px;width:122px;horizontal-alignment:right;text:item.size;}
- Rectangle{x:10px;y:41px;width:parent.width - 20px;height:9px;border-radius:5px;background:#313949;
- Rectangle{x:0px;width:parent.width * item.ratio;border-radius:5px;background:hover.has-hover ? #bbc6ff : #8d9ce8;animate background{duration:root.reduce ? 0ms : 130ms;}} Rectangle{x:parent.width*(item.ratio - item.saving);width:parent.width*item.saving;background:#55dfb2;border-radius:4px;}}
+ Rectangle{x:10px;y:41px;width:parent.width - 20px;height:9px;border-radius:5px;background:Theme.track;
+ Rectangle{x:0px;width:parent.width * item.ratio;border-radius:5px;background:hover.has-hover ? Theme.accent-hover : Theme.bar;animate background{duration:root.reduce ? 0ms : 130ms;}} Rectangle{x:parent.width*(item.ratio - item.saving);width:parent.width*item.saving;background:Theme.positive;border-radius:4px;}}
  hover:=TouchArea{mouse-cursor:pointer;clicked=>{if root.page==0 {root.scope=item.name;root.page=2;root.refresh();}else{root.chosen=item;root.heading=item.name;root.detail=item.detail;}}}
  }} }
  }
@@ -78,7 +124,7 @@ export component AppWindow inherits Window {
  Panel{y:56px;height:parent.height - 56px;
  if root.games.length==0:Hint{text:root.page==7 ? "Tidak ada aset baru yang layak dikompres ulang" : root.page==8 ? "Tidak ada file terkelola yang bisa dipulihkan" : "Tidak ada game yang cocok";horizontal-alignment:center;}
  ListView{x:8px;y:8px;width:parent.width - 16px;height:parent.height - 16px;
- for row in root.games:Rectangle{height:70px;border-radius:8px;background:touch.has-hover ? #293344 : transparent;
+ for row in root.games:Rectangle{height:70px;border-radius:8px;background:touch.has-hover ? Theme.hover : transparent;
  Label{x:12px;y:8px;height:26px;width:parent.width - 158px;font-weight:600;text:row.name;}
  Hint{x:12px;y:35px;height:22px;width:parent.width - 150px;text:row.meta;}
  Label{x:parent.width - 146px;width:130px;horizontal-alignment:right;text:row.size + "    ›";}
@@ -89,9 +135,9 @@ export component AppWindow inherits Window {
  Label{x:18px;height:54px;font-size:17px;font-weight:600;text:"Perubahan ruang bersih";}
  Action{x:parent.width - 188px;y:10px;width:78px;caption:"7 hari";selected:!root.long-range;run=>{root.long-range=false;root.day-info="";}}
  Action{x:parent.width - 102px;y:10px;width:84px;caption:"30 hari";selected:root.long-range;run=>{root.long-range=true;root.day-info="";}}
- Rectangle{x:20px;y:110px;width:parent.width - 40px;height:1px;background:#465266;}
+ Rectangle{x:20px;y:110px;width:parent.width - 40px;height:1px;background:Theme.axis;}
  for bar[i] in root.bars:Rectangle{x:20px + i*self.width;width:(parent.width - 40px)/max(1,root.bars.length);y:58px;height:104px;
- Rectangle{x:3px;width:max(2px,parent.width - 6px);y:52px - max(0,bar.ratio)*50px;height:max(2px,abs(bar.ratio)*50px);border-radius:2px;background:!bar.can ? #acb4ce : bar.ratio==0 ? #465266 : bar.ratio>0 ? #55dfb2 : #ffd17a;opacity:hit.has-hover ? 1 : 0.84;}
+ Rectangle{x:3px;width:max(2px,parent.width - 6px);y:52px - max(0,bar.ratio)*50px;height:max(2px,abs(bar.ratio)*50px);border-radius:2px;background:!bar.can ? Theme.muted : bar.ratio==0 ? Theme.axis : bar.ratio>0 ? Theme.positive : Theme.warning;opacity:hit.has-hover ? 1 : 0.84;}
  hit:=TouchArea{moved=>{root.day-info=bar.name + "  ·  " + bar.meta;}clicked=>{root.day-info=bar.name + "  ·  " + bar.meta;}}
  }
  Hint{x:18px;y:166px;height:28px;text:root.day-info=="" ? "Pilih hari  ·  Mint: hemat   /   Kuning: terpakai   /   Abu: nol atau data tidak lengkap" : root.day-info;}
@@ -102,22 +148,22 @@ export component AppWindow inherits Window {
  for game in root.games:Rectangle{height:54px;
  Label{x:2px;y:0px;height:28px;width:parent.width - 144px;text:game.name;}
  Hint{y:0px;height:28px;horizontal-alignment:right;text:game.size;}
- Rectangle{x:0px;y:33px;width:parent.width*game.ratio;height:8px;border-radius:4px;background:focusbar.has-hover ? #55dfb2 : #a7b4ff;}
+ Rectangle{x:0px;y:33px;width:parent.width*game.ratio;height:8px;border-radius:4px;background:focusbar.has-hover ? Theme.positive : Theme.accent;}
  focusbar:=TouchArea{mouse-cursor:pointer;clicked=>{root.chosen=game;root.heading=game.name;root.detail=game.detail;}}
  }}
  if root.view==1:Rectangle{x:14px;y:56px;width:parent.width - 28px;height:parent.height - 66px;
  Hint{y:0px;height:24px;text:root.highlight!="" ? root.highlight : root.tiles.length==0 ? "Tidak ada data lengkap" : "Luas berdasarkan ukuran logis · 20 game terbesar dan lainnya";}
  map:=Rectangle{y:30px;height:parent.height - 30px;clip:true;
- for tile[i] in root.tiles:Rectangle{x:tile.left*map.width;y:tile.top*map.height;width:max(0px,tile.span*map.width - 3px);height:max(0px,tile.depth*map.height - 3px);clip:true;border-radius:6px;background:pick.has-hover ? #536299 : mod(i,3)==0 ? #344578 : mod(i,3)==1 ? #24534c : #453863;animate background{duration:root.reduce ? 0ms : 110ms;}
+ for tile[i] in root.tiles:Rectangle{x:tile.left*map.width;y:tile.top*map.height;width:max(0px,tile.span*map.width - 3px);height:max(0px,tile.depth*map.height - 3px);clip:true;border-radius:6px;background:pick.has-hover ? Theme.tile-hover : mod(i,3)==0 ? Theme.tile-a : mod(i,3)==1 ? Theme.tile-b : Theme.tile-c;animate background{duration:root.reduce ? 0ms : 110ms;}
  if self.width>56px && self.height>24px:Label{x:10px;y:parent.height>52px ? parent.height/2 - 22px : 0px;height:24px;width:parent.width - 20px;text:tile.game.name;font-weight:600;}
- if self.width>80px && self.height>52px:Label{x:10px;y:parent.height/2 + 1px;height:22px;width:parent.width - 20px;text:tile.game.size;font-size:12px;color:#d6ddef;}
+ if self.width>80px && self.height>52px:Label{x:10px;y:parent.height/2 + 1px;height:22px;width:parent.width - 20px;text:tile.game.size;font-size:12px;color:Theme.text;}
  pick:=TouchArea{mouse-cursor:pointer;moved=>{root.highlight=tile.game.name + "   ·   " + tile.game.size;}clicked=>{if tile.game.key!=""{root.chosen=tile.game;root.heading=tile.game.name;root.detail=tile.game.detail;}else{root.view=0;}}}
  }}}
  if root.view==2:ListView{x:18px;y:58px;width:parent.width - 36px;height:parent.height - 68px;
  for vol in root.volumes:Rectangle{height:74px;
  Label{y:0px;height:32px;text:vol.name + "     " + vol.meta;}
  Hint{y:0px;height:32px;horizontal-alignment:right;text:vol.can ? round(vol.ratio*100)+"% terpakai" : "—";}
- Rectangle{y:40px;height:12px;background:#303a48;border-radius:6px;Rectangle{x:0px;width:parent.width*vol.ratio;border-radius:6px;background:vol.ratio>0.9 ? #ffd17a : #a7b4ff;}}
+ Rectangle{y:40px;height:12px;background:Theme.line;border-radius:6px;Rectangle{x:0px;width:parent.width*vol.ratio;border-radius:6px;background:vol.ratio>0.9 ? Theme.warning : Theme.accent;}}
  TouchArea{mouse-cursor:pointer;clicked=>{root.scope=vol.name;root.page=2;root.refresh();}}
  }}
  if (root.view==2 && root.volumes.length==0)||(root.view==0 && root.games.length==0):Hint{y:64px;height:40px;horizontal-alignment:center;text:"Belum ada instalasi terdeteksi";}
@@ -126,53 +172,83 @@ export component AppWindow inherits Window {
  if root.queue.length==0:Panel{Label{horizontal-alignment:center;text:"Antrean kosong. Pilih game dari Library untuk memulai.";}}
  if root.queue.length>0:Panel{y:0px;height:270px;
  Label{x:18px;y:12px;width:parent.width - 124px;height:30px;font-size:18px;font-weight:600;text:root.queue[root.current].name;}
- Label{x:parent.width - 104px;y:12px;width:86px;height:30px;horizontal-alignment:right;color:#55dfb2;font-size:20px;text:round(root.progress*100)+"%";}
- Rectangle{x:18px;y:50px;height:8px;width:parent.width - 36px;background:#313949;border-radius:4px;Rectangle{x:0px;width:parent.width*root.progress;background:#55dfb2;border-radius:4px;animate width{duration:root.reduce ? 0ms : 100ms;}}}
- Hint{x:18px;y:62px;width:parent.width - 36px;height:40px;wrap:word-wrap;text:root.job-text;}
+ Label{x:parent.width - 104px;y:12px;width:86px;height:30px;horizontal-alignment:right;color:Theme.positive;font-size:20px;text:round(root.progress*100)+"%";}
+ Rectangle{x:18px;y:50px;height:8px;width:parent.width - 36px;background:Theme.track;border-radius:4px;Rectangle{x:0px;width:parent.width*root.progress;background:Theme.positive;border-radius:4px;animate width{duration:root.reduce ? 0ms : 100ms;}}}
+ Hint{x:18px;y:62px;width:parent.width - 36px;height:40px;wrap:word-wrap;text:root.running && root.gaming-wait ? (root.paused ? "Jeda manual · Tekan Lanjut untuk memeriksa game lagi." : "Gaming · Antrean lanjut setelah game ditutup dan file diperiksa.") : root.job-text;}
  Label{x:18px;y:105px;height:24px;text:root.bytes;}
- Hint{x:parent.width - 310px;width:290px;y:105px;height:24px;horizontal-alignment:right;text:root.paused && root.running ? "Dijeda" : root.rate + "   ·   ETA " + root.eta;}
+ Hint{x:parent.width - 310px;width:290px;y:105px;height:24px;horizontal-alignment:right;text:(root.paused || root.gaming-wait) && root.running ? "Dijeda" : root.rate + "   ·   ETA " + root.eta;}
  Rectangle{x:18px;y:140px;width:parent.width - 36px;height:58px;
- for sample[i] in root.chart:Rectangle{x:(60 - root.chart.length + i)*parent.width/60;width:parent.width/60 - 2px;height:max(2px,parent.height*sample.ratio);y:parent.height - self.height;background:tip.has-hover ? #55dfb2 : #a7b4ff;border-radius:2px;
+ for sample[i] in root.chart:Rectangle{x:(60 - root.chart.length + i)*parent.width/60;width:parent.width/60 - 2px;height:max(2px,parent.height*sample.ratio);y:parent.height - self.height;background:tip.has-hover ? Theme.positive : Theme.accent;border-radius:2px;
  tip:=TouchArea{moved=>{root.point=sample.meta;}}}}
  Hint{x:18px;y:208px;height:48px;width:parent.width - 296px;wrap:word-wrap;text:"Laju 10 dtk · 60 titik terakhir  " + root.point;}
  if root.running:Action{x:parent.width - 268px;y:214px;width:112px;caption:root.paused ? "Lanjut" : "Jeda";busy:root.stopping;run=>{root.paused=!root.paused;root.control(root.paused ? 1 : 0);}}
  if root.running:Action{x:parent.width - 146px;y:214px;width:128px;caption:root.stopping ? "Menunggu…" : "Batalkan";busy:root.stopping;run=>{root.stopping=true;root.control(2);}}
  }
  if root.queue.length>0:ListView{y:282px;height:parent.height - 282px;
- for item[i] in root.queue:Rectangle{height:52px;Label{x:12px;width:parent.width - 330px;text:item.name;}Hint{x:parent.width - 310px;width:160px;text:item.meta;}Label{x:parent.width - 144px;width:134px;text:i<root.current || root.success ? "Selesai" : !root.running ? (i==root.current ? "Terhenti" : "Tidak diproses") : i>root.current ? "Menunggu" : root.paused ? "Dijeda" : "Memproses";}}}
+ for item[i] in root.queue:Rectangle{height:52px;Label{x:12px;width:parent.width - 330px;text:item.name;}Hint{x:parent.width - 310px;width:160px;text:item.meta;}Label{x:parent.width - 144px;width:134px;text:i<root.current || root.success ? "Selesai" : !root.running ? (i==root.current ? "Terhenti" : "Tidak diproses") : i>root.current ? "Menunggu" : root.paused ? "Dijeda" : root.gaming-wait ? "Jeda Gaming" : "Memproses";}}}
  }
  if root.page==3:Panel{y:92px;height:area.height - 114px;
  Label{x:22px;y:18px;height:30px;font-size:19px;font-weight:600;text:"Bandingkan empat metode";}
  Hint{x:22px;y:50px;height:48px;width:parent.width - 44px;wrap:word-wrap;text:"Hanya salinan 1 MiB dari tengah file yang dikompres. Hasil ini bukan estimasi seluruh game. Pilih aset game, bukan file pribadi.";}
  Action{x:22px;y:106px;width:144px;primary:true;caption:"Pilih file aset";busy:root.busy;run=>{root.benchmark();}}
- Hint{x:180px;y:106px;height:40px;width:parent.width - 200px;text:root.sample;color:#ffd17a;}
+ Hint{x:180px;y:106px;height:40px;width:parent.width - 200px;text:root.sample;color:Theme.warning;}
  Hint{x:22px;y:158px;height:24px;text:"Metode";}
  Hint{x:164px;y:158px;height:24px;text:"Ukuran hasil";}
  Hint{x:parent.width - 204px;y:158px;height:24px;text:"Durasi";}
  Hint{x:parent.width - 106px;y:158px;height:24px;text:"Hemat";}
  for r[i] in root.results:Rectangle{x:22px;y:188px + i*46px;width:parent.width - 44px;height:44px;
  Label{x:0px;width:124px;text:r.name;}
- Rectangle{x:142px;y:16px;width:parent.width - 438px;height:12px;border-radius:6px;background:#303a48;Rectangle{x:0px;width:parent.width*r.ratio;background:#a7b4ff;border-radius:6px;}}
+ Rectangle{x:142px;y:16px;width:parent.width - 438px;height:12px;border-radius:6px;background:Theme.line;Rectangle{x:0px;width:parent.width*r.ratio;background:Theme.accent;border-radius:6px;}}
  Hint{x:parent.width - 284px;width:100px;text:r.size;}Hint{x:parent.width - 176px;width:88px;text:r.detail;}
- Label{x:parent.width - 84px;width:80px;color:#55dfb2;text:r.meta;}
+ Label{x:parent.width - 84px;width:80px;color:Theme.positive;text:r.meta;}
  }
- Label{x:22px;y:372px;height:46px;width:parent.width - 44px;wrap:word-wrap;color:#55dfb2;text:root.advice;} }
+ Label{x:22px;y:372px;height:46px;width:parent.width - 44px;wrap:word-wrap;color:Theme.positive;text:root.advice;} }
  if root.page==4:Panel{y:94px;height:area.height - 118px;
  Label{x:20px;y:12px;height:34px;font-size:17px;text:"50 pekerjaan terakhir";}
  if root.history.length==0:Hint{horizontal-alignment:center;text:"Belum ada pekerjaan kompresi atau dekompresi.";}
  ListView{x:20px;y:56px;height:parent.height - 72px;width:parent.width - 40px;
  for job in root.history:Rectangle{height:88px;Label{y:0px;height:26px;font-weight:600;text:job.name;}Hint{y:26px;height:56px;vertical-alignment:top;wrap:word-wrap;text:job.meta;}}}}
  if root.page==5:Panel{y:94px;height:area.height - 110px;
+ ScrollView{x:0px;y:0px;width:parent.width;height:parent.height - 66px;content-width:parent.width - 20px;content-height:500px;
+ Rectangle{x:0px;y:0px;width:area.width - 20px;height:500px;
  Label{x:22px;y:14px;height:34px;text:"Sistem dan tampilan";font-size:18px;font-weight:600;}
- for opt[i] in [{name:"Jalankan saat masuk Windows",note:"Mulai di tray tanpa memindai game.",on:root.autostart},{name:"Tutup ke system tray",note:"Tombol × menyembunyikan jendela. Gunakan Keluar untuk berhenti.",on:root.minimize},{name:"Kurangi gerakan",note:"Nonaktifkan transisi navigasi dan grafik.",on:root.reduce}]:Rectangle{x:22px;y:56px + i*78px;width:parent.width - 44px;height:76px;
+ for opt[i] in [{name:"Jalankan saat masuk Windows",note:"Mulai di tray tanpa memindai game.",on:root.autostart},{name:"Tutup ke system tray",note:"Tombol × menyembunyikan jendela. Gunakan Keluar untuk berhenti.",on:root.minimize},{name:"Kurangi gerakan",note:"Nonaktifkan transisi navigasi dan grafik.",on:root.reduce}]:Rectangle{x:22px;y:48px + i*72px;width:parent.width - 44px;height:72px;
  Label{x:0px;y:0px;height:24px;text:opt.name;font-weight:600;}
  Hint{x:0px;y:24px;height:40px;width:parent.width - 132px;vertical-alignment:top;wrap:word-wrap;text:opt.note;}
- Action{x:parent.width - 110px;y:6px;width:110px;selected:opt.on;busy:i==1 && !root.supported;caption:opt.on ? "Aktif" : "Nonaktif";run=>{root.preference(i);}}
- Rectangle{y:72px;height:1px;background:#303a48;}}
- Hint{x:22px;y:298px;width:parent.width - 44px;height:46px;wrap:word-wrap;color:#ffd17a;text:root.problem;}
+ Action{x:parent.width - 110px;y:6px;width:110px;selected:opt.on && (i!=1 || root.supported);busy:i==1 && !root.supported;caption:i==1 && !root.supported ? "Tak tersedia" : opt.on ? "Aktif" : "Nonaktif";run=>{root.preference(i);}}
+ Rectangle{y:72px;height:1px;background:Theme.line;}}
+ for mode[i] in ["Eco","Balanced","Performance","Gaming"]:Action{x:22px + i*120px;y:304px;width:114px;caption:mode;selected:i==root.worker-mode;busy:root.running;run=>{root.preference(3+i);}}
+ Hint{x:22px;y:344px;width:parent.width - 44px;height:38px;wrap:word-wrap;text:["Antrean · Prioritas CPU terendah.","Antrean · Prioritas CPU di bawah normal.","Antrean · Prioritas CPU normal, tetap satu file sekaligus.","Antrean · Jeda otomatis saat game Library terdeteksi. Jeda manual tetap berlaku."][root.worker-mode];}
+ Label{x:22px;y:390px;height:32px;text:"Tema aplikasi";font-weight:600;}
+ for name[i] in ["Midnight","Graphite","OLED","Light","Sistem"]:Action{
+    x:22px + i*110px;y:438px;width:104px;caption:name;selected:root.theme==i;
+    run=>{root.preference(7+i);}
+ }
+ }}
+ Hint{x:240px;y:parent.height - 54px;width:parent.width - 262px;height:46px;wrap:word-wrap;color:Theme.warning;text:root.problem;}
  Action{x:22px;y:parent.height - 60px;width:200px;caption:"Keluar GameSqueeze";run=>{root.exit-app();}}
  }
  if root.page==6:Label{y:96px;height:150px;wrap:word-wrap;text:"GameSqueeze   /   0.1.0\n\nFolder manual tersimpan di SQLite lokal. File yang tidak dapat dibaca atau berupa reparse point tidak dihitung.\n\nUji kompresi hanya menggunakan salinan. Kompresi instalasi terbatas pada arsip aset game.";}
+ }
+ Rectangle {visible:root.palette-open;
+    background:#99000000;
+    TouchArea { clicked=>{root.palette-open=false;keys.focus();} }
+    Panel {width:560px;height:392px;
+        TouchArea {}
+        input:=LineEdit{x:16px;y:16px;width:528px;height:42px;placeholder-text:"Cari menu atau game…";
+            edited=>{root.cursor=0;root.search-commands(self.text);}
+        }
+        if root.commands.length==0:Hint{horizontal-alignment:center;text:"Tidak ada hasil";}
+        ListView{x:16px;y:68px;width:528px;height:264px;content-y: -44px * max(0,root.cursor - 5);
+            for command[i] in root.commands:Rectangle {height:44px;border-radius:8px;
+                background:i==root.cursor ? Theme.selected : command-hit.has-hover ? Theme.hover : transparent;
+                Label{x:12px;width:parent.width - 170px;text:command.title;}
+                Hint{x:parent.width - 150px;width:136px;horizontal-alignment:right;text:command.subtitle;}
+                command-hit:=TouchArea{mouse-cursor:pointer;clicked=>{root.choose(i);}}
+            }
+        }
+        Hint{x:24px;y:342px;height:36px;text:"↑ ↓  Pilih     Enter  Buka     Esc  Tutup";}
+    }
  }
  if root.detail!="":Rectangle{background:#99000000;TouchArea{}
  Panel{x:parent.width - 430px;width:430px;TouchArea{}
@@ -187,6 +263,7 @@ export component AppWindow inherits Window {
  if root.reviewing:Action{x:24px;y:parent.height - 124px;width:382px;caption:"Setujui dan mulai";primary:true;run=>{root.paused=false;root.stopping=false;root.start();root.detail="";}}
  Action{x:24px;y:parent.height - 66px;width:382px;caption:root.reviewing ? "Batal" : "Tutup";busy:root.busy && !root.running && !root.finished;run=>{root.message="";root.finished=false;root.reviewing=false;root.detail="";}}
  }}
+ }
 }
 export component DesktopTray inherits SystemTrayIcon {
  icon:@image-url("mark.svg");tooltip:"GameSqueeze · " + root.label;

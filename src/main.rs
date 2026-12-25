@@ -6,6 +6,7 @@ mod discovery;
 mod engine;
 mod metrics;
 mod monitor;
+mod performance;
 mod recommend;
 mod storage;
 mod store;
@@ -17,6 +18,34 @@ slint::include_modules!();
 
 fn rows(v: Vec<Row>) -> ModelRc<Row> {
     Rc::new(VecModel::from(v)).into()
+}
+fn wire_commands(ui: &AppWindow, data: Rc<RefCell<Vec<Game>>>) {
+    use slint::Model;
+    let weak = ui.as_weak();
+    ui.on_search_commands(move |text| {
+        let Some(u) = weak.upgrade() else { return };
+        let query = text.trim().to_lowercase();
+        let pages = u.get_pages();
+        let menus = pages
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| name.to_lowercase().contains(&query))
+            .map(|(i, name)| CommandRow {
+                title: name,
+                subtitle: "Menu".into(),
+                page: i as i32,
+            });
+        let games = data.borrow();
+        let entries = games
+            .iter()
+            .filter(|g| g.title.to_lowercase().contains(&query))
+            .map(|g| CommandRow {
+                title: g.title.as_str().into(),
+                subtitle: format!("{} · {}", g.platform, g.drive).into(),
+                page: 2,
+            });
+        u.set_commands(Rc::new(VecModel::from(menus.chain(entries).collect::<Vec<_>>())).into());
+    });
 }
 fn render(ui: &AppWindow, data: &[Game], q: &str, scope: &str, ds: bool) {
     let map = totals(data.iter().map(|g| (g.drive.as_str(), g.size)));
@@ -141,6 +170,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     let data = Rc::new(RefCell::new(Vec::<Game>::new()));
     let weak = ui.as_weak();
+    wire_commands(&ui, data.clone());
     let cache = data.clone();
     ui.on_filter(move |q, scope, ds| {
         if let Some(u) = weak.upgrade() {
@@ -151,26 +181,18 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = ui.as_weak();
     let (tx, rx) = std::sync::mpsc::channel::<(Vec<Game>, String)>();
     let analysis_tx = tx.clone();
-    ui.on_scan(move |add| {
+    let scan = Rc::new(move |added: Option<PathBuf>| {
         let Some(u) = weak.upgrade() else { return };
         if u.get_busy() {
+            if added.is_some() {
+                u.set_notice("Tunggu proses selesai lalu seret satu folder lagi.".into());
+            }
             return;
         }
-        let added = if add {
-            let Some(p) = rfd::FileDialog::new()
-                .set_title("Pilih folder satu game")
-                .pick_folder()
-            else {
-                return;
-            };
-            if p.file_name().is_none() {
-                u.set_notice("Pilih satu folder, bukan seluruh drive".into());
-                return;
-            }
-            Some(p)
-        } else {
-            None
-        };
+        if added.is_some() && (u.get_palette_open() || u.get_drawer_open()) {
+            return;
+        }
+
         u.set_busy(true);
         u.set_notice("".into());
         let tx = tx.clone();
@@ -178,6 +200,30 @@ fn main() -> Result<(), slint::PlatformError> {
         std::thread::spawn(move || {
             let mut entries = discovery::discover();
             let mut notice = String::new();
+            let added = if let Some(path) = added {
+                let known = store::load(None)
+                    .map(|manual| {
+                        entries
+                            .iter()
+                            .map(|(p, _, _)| p)
+                            .chain(manual.iter())
+                            .filter_map(|p| p.canonicalize().ok())
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|e| e.to_string());
+                match known.and_then(|roots| catalog::manual(&path, &roots)) {
+                    Ok(dir) => Some(dir),
+                    Err(reason) => {
+                        let _ = weak.upgrade_in_event_loop(move |u| {
+                            u.set_busy(false);
+                            u.set_notice(reason.into());
+                        });
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let paths = store::load(added.as_deref()).unwrap_or_else(|e| {
                 notice = format!("Folder manual tidak tersimpan: {e}");
                 added.into_iter().collect()
@@ -318,7 +364,27 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     });
+    let picker = scan.clone();
+    ui.on_scan(move |add| {
+        if !add {
+            picker(None);
+        } else if let Some(p) = rfd::FileDialog::new()
+            .set_title("Pilih folder satu game")
+            .pick_folder()
+        {
+            picker(Some(p));
+        }
+    });
+    use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+    ui.window().on_winit_window_event(move |_, event| {
+        if let WindowEvent::DroppedFile(path) = event {
+            scan(Some(path.clone()));
+            return EventResult::PreventDefault;
+        }
+        EventResult::Propagate
+    });
     let weak = ui.as_weak();
+    let watched = data.clone();
     let library = data.clone();
     let analysis = data.clone();
     let w = ui.as_weak();
@@ -464,6 +530,12 @@ fn main() -> Result<(), slint::PlatformError> {
         u.set_running(true);
         u.set_progress(0.);
 
+        let mode = u.get_worker_mode();
+        let roots: Vec<_> = if mode == 3 {
+            watched.borrow().iter().map(|g| g.path.clone()).collect()
+        } else {
+            Vec::new()
+        };
         let control = signal.clone();
         control.store(0, Ordering::Release);
         let weak = u.as_weak();
@@ -471,7 +543,13 @@ fn main() -> Result<(), slint::PlatformError> {
             let last = std::cell::Cell::new(std::time::Instant::now());
             let result = store::connect().and_then(|mut db| {
                 let previous = std::cell::Cell::new(usize::MAX);
-                engine::batch(&mut db, plan, &control, |done, bytes, index| {
+                performance::apply(mode)?;
+                let gate = || {
+                    engine::wait_for_games(&control, &roots, &mut |waiting| {
+                        let _ = weak.upgrade_in_event_loop(move |u| u.set_gaming_wait(waiting));
+                    })
+                };
+                engine::batch(&mut db, plan, &control, gate, |done, bytes, index| {
                     if index != previous.replace(index)
                         || done == total
                         || last.get().elapsed().as_millis() >= 100
@@ -495,6 +573,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             let _ = weak.upgrade_in_event_loop(move |u| {
                 u.set_running(false);
+                u.set_gaming_wait(false);
                 u.set_busy(false);
                 u.set_success(success);
                 u.set_job_text(msg.into());
@@ -560,6 +639,82 @@ fn os_queue_view() {
             app.window()
                 .dispatch_event(WindowEvent::PointerReleased { position, button });
         };
+        wire_commands(
+            &app,
+            Rc::new(RefCell::new(vec![Game {
+                title: "Fixture Game".into(),
+                ..Default::default()
+            }])),
+        );
+        let key = |text: slint::SharedString| {
+            app.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            app.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        let open = || {
+            app.window().dispatch_event(WindowEvent::KeyPressed {
+                text: slint::platform::Key::Control.into(),
+            });
+            key("k".into());
+            app.window().dispatch_event(WindowEvent::KeyReleased {
+                text: slint::platform::Key::Control.into(),
+            });
+        };
+        open();
+        for c in "antrean".chars() {
+            key(c.to_string().into());
+        }
+        key(slint::platform::Key::Return.into());
+        assert_eq!(app.get_page(), 9);
+        open();
+        key(slint::platform::Key::Escape.into());
+        assert!(!app.get_palette_open());
+        assert_eq!(app.get_page(), 9);
+        open();
+        for c in "fixture".chars() {
+            key(c.to_string().into());
+        }
+        key(slint::platform::Key::Return.into());
+        assert_eq!(app.get_page(), 2);
+        assert_eq!(app.get_query(), "Fixture Game");
+        let choice = Rc::new(std::cell::Cell::new(-1));
+        let capture = choice.clone();
+        let window = app.as_weak();
+        app.on_preference(move |i| {
+            capture.set(i);
+            if (7..=11).contains(&i) {
+                window.unwrap().set_theme(i - 7);
+            }
+        });
+        click(90., 304.);
+        assert_eq!(app.get_page(), 5);
+        click(710., 420.);
+        assert_eq!(choice.get(), 6);
+        for i in 0..5 {
+            click(305. + 110. * i as f32, 555.);
+            assert_eq!(choice.get(), 7 + i);
+            assert_eq!(app.get_theme(), i);
+            let image = app.window().take_snapshot().unwrap();
+            let pixel = |x: usize, y: usize| {
+                let offset = 4
+                    * ((y * image.height() as usize / 760) * image.width() as usize
+                        + x * image.width() as usize / 1180);
+                &image.as_bytes()[offset..offset + 3]
+            };
+            if i < 4 {
+                assert_eq!(
+                    pixel(220, 12),
+                    [[13, 16, 21], [25, 26, 29], [0, 0, 0], [244, 246, 251]][i as usize]
+                );
+            }
+            let background = pixel(19, 95);
+            assert!(
+                (87..105).any(|y| (24..42).any(|x| pixel(x, y) != background)),
+                "Dashboard icon missing"
+            );
+        }
+        app.set_theme(0);
         app.set_queue(rows(vec![Row {
             name: "Test".into(),
             ..Default::default()
