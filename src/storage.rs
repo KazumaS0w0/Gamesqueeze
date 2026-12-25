@@ -99,3 +99,119 @@ pub fn capacity_with_quota(path: &str) -> Option<(u64, u64, u64)> {
     let ok = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut avail, &mut total, &mut total_free) };
     (ok != 0 && total > 0 && avail <= total).then_some((total, avail, total_free))
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveTopology {
+    pub disk_key: String,
+    pub is_hdd: bool,
+}
+
+/// Detect physical disk identity (`IOCTL_STORAGE_GET_DEVICE_NUMBER`) and rotational media
+/// seek penalty (`IOCTL_STORAGE_QUERY_PROPERTY`) without administrator privileges (`access = 0`).
+pub fn drive_topology(drive: &str) -> DriveTopology {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{
+        Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE},
+        System::{
+            IO::DeviceIoControl,
+            Ioctl::{
+                IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY,
+                PropertyStandardQuery, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
+                StorageDeviceSeekPenaltyProperty,
+            },
+        },
+    };
+    let clean = drive
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches('\\')
+        .to_ascii_uppercase();
+    let fallback = DriveTopology {
+        disk_key: clean.clone(),
+        is_hdd: false,
+    };
+    if clean.len() != 2 || !clean.ends_with(':') {
+        return fallback;
+    }
+    let vol_path = format!(r"\\.\{clean}");
+    let Ok(handle) = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&vol_path)
+    else {
+        return fallback;
+    };
+    let raw = handle.as_raw_handle();
+
+    let mut is_hdd = false;
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    #[repr(C)]
+    #[derive(Default)]
+    struct SeekPenaltyOut {
+        version: u32,
+        size: u32,
+        incurs_seek_penalty: u8,
+        _pad: [u8; 3],
+    }
+    let mut sp = SeekPenaltyOut::default();
+    let mut returned = 0u32;
+    let ok_sp = unsafe {
+        DeviceIoControl(
+            raw,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            (&raw mut sp).cast(),
+            std::mem::size_of::<SeekPenaltyOut>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok_sp != 0 && returned >= 9 {
+        is_hdd = sp.incurs_seek_penalty != 0;
+    }
+
+    let mut dev = STORAGE_DEVICE_NUMBER {
+        DeviceType: 0,
+        DeviceNumber: 0,
+        PartitionNumber: 0,
+    };
+    let mut dev_ret = 0u32;
+    let ok_dev = unsafe {
+        DeviceIoControl(
+            raw,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            std::ptr::null(),
+            0,
+            (&raw mut dev).cast(),
+            std::mem::size_of::<STORAGE_DEVICE_NUMBER>() as u32,
+            &mut dev_ret,
+            std::ptr::null_mut(),
+        )
+    };
+    let disk_key = if ok_dev != 0 && dev_ret >= 8 {
+        format!("disk:{}:{}", dev.DeviceType, dev.DeviceNumber)
+    } else {
+        clean
+    };
+    DriveTopology { disk_key, is_hdd }
+}
+
+#[test]
+fn local_topology() {
+    let exe = std::env::current_exe().unwrap();
+    let drive = exe
+        .components()
+        .next()
+        .unwrap()
+        .as_os_str()
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_owned();
+    let topo = drive_topology(&drive);
+    assert!(!topo.disk_key.is_empty());
+    assert_eq!(drive_topology("").disk_key, "");
+}

@@ -1,6 +1,7 @@
 use crate::recommend::Measurement;
 use std::{io, path::Path};
 pub const MODES: [&str; 4] = ["XPRESS4K", "LZX", "XPRESS8K", "XPRESS16K"];
+pub const ESTIMATE_SAMPLE_BYTES: usize = 256 * 1024;
 #[test]
 #[ignore = "requires local NTFS"]
 fn os_roundtrip() {
@@ -56,6 +57,109 @@ pub(crate) fn probe(p: &Path) -> io::Result<Option<&'static str>> {
         .copied()
         .map(Some)
         .ok_or(io::Error::other("Unknown method"))
+}
+
+fn probe_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> io::Result<Option<&'static str>> {
+    use windows_sys::Win32::{
+        Foundation::{
+            ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_A_REPARSE_POINT,
+            ERROR_NOT_SUPPORTED, ERROR_OBJECT_NOT_FOUND, GetLastError,
+        },
+        System::{
+            IO::DeviceIoControl,
+            Ioctl::{
+                FILE_PROVIDER_EXTERNAL_INFO_V1, FSCTL_GET_EXTERNAL_BACKING, WOF_EXTERNAL_INFO,
+            },
+        },
+    };
+    #[repr(C)]
+    #[derive(Default)]
+    struct BackingInfo {
+        ext: WOF_EXTERNAL_INFO,
+        file: FILE_PROVIDER_EXTERNAL_INFO_V1,
+        _extra: [u32; 4],
+    }
+    let mut out = BackingInfo::default();
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_GET_EXTERNAL_BACKING,
+            std::ptr::null(),
+            0,
+            (&raw mut out).cast(),
+            std::mem::size_of::<BackingInfo>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if matches!(
+            err,
+            ERROR_OBJECT_NOT_FOUND
+                | ERROR_NOT_A_REPARSE_POINT
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_FUNCTION
+                | ERROR_INVALID_PARAMETER
+        ) {
+            return Ok(None);
+        }
+        return Err(io::Error::from_raw_os_error(err as i32));
+    }
+    if returned < 16 {
+        return Err(io::Error::other("Truncated WOF backing info"));
+    }
+    if out.ext.Provider != WOF_PROVIDER_FILE {
+        return Err(io::Error::other(format!("provider {}", out.ext.Provider)));
+    }
+    MODES
+        .get(out.file.Algorithm as usize)
+        .copied()
+        .map(Some)
+        .ok_or_else(|| io::Error::other("Unknown method"))
+}
+
+fn compressed_size_handle(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    let mut info = FILE_COMPRESSION_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileCompressionInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_COMPRESSION_INFO>() as u32,
+        )
+    };
+    (ok != 0 && info.CompressedFileSize > 0).then_some(info.CompressedFileSize as u64)
+}
+
+/// Probe WOF backing and read compressed allocation size using ONE metadata-only
+/// `FILE_READ_ATTRIBUTES` handle (no `FILE_READ_DATA`, avoiding AV content scans
+/// and cutting per-file kernel opens by 50-67% compared to `probe` + `allocation`).
+pub(crate) fn probe_and_alloc(p: &Path) -> io::Result<Option<(&'static str, Option<u64>)>> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(p)?;
+    let raw = handle.as_raw_handle();
+    match probe_handle(raw) {
+        Ok(Some(method)) => {
+            let alloc = compressed_size_handle(raw).or_else(|| wof_backing_allocation(p));
+            Ok(Some((method, alloc)))
+        }
+        Ok(None) => Ok(None),
+        Err(_) => {
+            drop(handle);
+            match probe(p)? {
+                Some(method) => Ok(Some((method, allocation(p)))),
+                None => Ok(None),
+            }
+        }
+    }
 }
 #[cfg(test)]
 pub(crate) fn arguments(p: &Path, method: Option<&str>) -> io::Result<[std::ffi::OsString; 4]> {
@@ -147,20 +251,28 @@ pub fn samples_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> io::Result<Vec<Measurement>> {
     let d = scratch_dir()?;
-    let res = samples_in_dir(src, modes, cancel, d.path(), true);
+    let res = samples_in_dir(src, modes, cancel, d.path(), true, 1_048_576);
     let _ = d.close();
     res
 }
 
-/// Fast scratch estimation using a caller-owned shared TempDir and WofSetFileDataLocation
-/// handle API (no compact.exe child process spawn, no redundant 1 MiB readback).
+/// Fast scratch estimation using a caller-owned shared TempDir, 256 KiB slice, and
+/// single-handle `WofSetFileDataLocation` + `FileCompressionInfo` (no compact.exe spawn,
+/// no redundant path-based `probe` or `GetCompressedFileSizeW` opens).
 pub fn samples_for_estimate(
     src: &Path,
     modes: &[&'static str],
     cancel: &std::sync::atomic::AtomicBool,
     scratch_root: &Path,
 ) -> io::Result<Vec<Measurement>> {
-    samples_in_dir(src, modes, cancel, scratch_root, false)
+    samples_in_dir(
+        src,
+        modes,
+        cancel,
+        scratch_root,
+        false,
+        ESTIMATE_SAMPLE_BYTES,
+    )
 }
 
 fn samples_in_dir(
@@ -169,20 +281,25 @@ fn samples_in_dir(
     cancel: &std::sync::atomic::AtomicBool,
     scratch_root: &Path,
     verify_content: bool,
+    sample_bytes: usize,
 ) -> io::Result<Vec<Measurement>> {
     use std::io::{Read, Seek, SeekFrom};
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    };
     use std::sync::atomic::Ordering;
     if cancel.load(Ordering::Acquire) {
         return Err(io::Error::other("Uji dibatalkan"));
     }
+    let min_len = sample_bytes as u64;
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(src)?;
     let m = f.metadata()?;
     if !m.is_file()
-        || m.len() < 1_048_576
+        || m.len() < min_len
         || m.file_attributes()
             & (FILE_ATTRIBUTE_REPARSE_POINT
                 | FILE_ATTRIBUTE_ENCRYPTED
@@ -193,8 +310,8 @@ fn samples_in_dir(
     {
         return Err(io::Error::other("Pilih file data biasa minimal 1 MiB"));
     }
-    f.seek(SeekFrom::Start((m.len() - 1_048_576) / 2))?;
-    let mut data = vec![0; 1_048_576];
+    f.seek(SeekFrom::Start((m.len() - min_len) / 2))?;
+    let mut data = vec![0; sample_bytes];
     f.read_exact(&mut data)?;
     let mut results = vec![];
     for &mode in modes {
@@ -211,32 +328,57 @@ fn samples_in_dir(
             .share_mode(FILE_SHARE_READ)
             .open(&file)?;
         let wof_res = crate::engine::apply_wof_handle(&handle, Some(mode));
-        drop(handle);
         let micros = start.elapsed().as_micros().max(1) as u64;
         let size = match wof_res {
             Ok(()) => {
-                let actual = probe(&file)?;
-                if actual != Some(mode) || (verify_content && std::fs::read(&file)? != data) {
-                    let _ = std::fs::remove_file(&file);
-                    return Err(io::Error::other(
-                        "Metode atau isi salinan tidak terverifikasi",
-                    ));
+                if verify_content {
+                    drop(handle);
+                    let actual = probe(&file)?;
+                    if actual != Some(mode) || std::fs::read(&file)? != data {
+                        let _ = std::fs::remove_file(&file);
+                        return Err(io::Error::other(
+                            "Metode atau isi salinan tidak terverifikasi",
+                        ));
+                    }
+                    let measured = unsafe {
+                        GetCompressedFileSizeW(wide(&file).as_ptr(), std::ptr::null_mut())
+                    };
+                    if measured == 0 || measured == u32::MAX {
+                        let _ = std::fs::remove_file(&file);
+                        return Err(io::Error::other(format!("Ukuran tidak valid: {measured}")));
+                    }
+                    measured
+                } else {
+                    let measured = compressed_size_handle(handle.as_raw_handle())
+                        .and_then(|v| u32::try_from(v).ok());
+                    drop(handle);
+                    match measured {
+                        Some(v) if v > 0 && v != u32::MAX => v,
+                        _ => {
+                            let fallback = unsafe {
+                                GetCompressedFileSizeW(wide(&file).as_ptr(), std::ptr::null_mut())
+                            };
+                            if fallback == 0 || fallback == u32::MAX {
+                                let _ = std::fs::remove_file(&file);
+                                return Err(io::Error::other(format!(
+                                    "Ukuran tidak valid: {fallback}"
+                                )));
+                            }
+                            fallback
+                        }
+                    }
                 }
-                let measured =
-                    unsafe { GetCompressedFileSizeW(wide(&file).as_ptr(), std::ptr::null_mut()) };
-                if measured == 0 || measured == u32::MAX {
-                    let _ = std::fs::remove_file(&file);
-                    return Err(io::Error::other(format!("Ukuran tidak valid: {measured}")));
-                }
-                measured
-            }
-            Err(_) if matches!(probe(&file), Ok(None)) => {
-                // WOF rejected compression as not beneficial (incompressible asset): 0% savings.
-                1_048_576
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&file);
-                return Err(e);
+                let is_plain = matches!(probe_handle(handle.as_raw_handle()), Ok(None));
+                drop(handle);
+                if is_plain {
+                    // WOF rejected compression as not beneficial (incompressible asset): 0% savings.
+                    sample_bytes as u32
+                } else {
+                    let _ = std::fs::remove_file(&file);
+                    return Err(e);
+                }
             }
         };
         let _ = std::fs::remove_file(&file);

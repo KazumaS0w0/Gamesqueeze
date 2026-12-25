@@ -321,39 +321,74 @@ pub fn prepare_undo_job(db: &Connection, job_id: i64) -> Result<Plan> {
     })
 }
 
+const EXCLUDED_NAMES: [&str; 13] = [
+    "save",
+    "mod",
+    "cache",
+    "log",
+    "anticheat",
+    "anti-cheat",
+    "battleye",
+    "easyanticheat",
+    "config",
+    "profile",
+    "crash",
+    "dump",
+    "shader",
+];
+const EXCLUDED_EXTS: [&str; 34] = [
+    "exe", "dll", "sys", "drv", "ocx", "cpl", "scr", "com", "bat", "cmd", "ps1", "vbs", "msi",
+    "pdb", "ini", "cfg", "sav", "save", "log", "tmp", "bak", "lock", "lck", "db", "sqlite", "json",
+    "xml", "yaml", "yml", "toml", "txt", "md", "lnk", "url",
+];
+
+/// Allocation-free ASCII check for whether a single directory or file name segment is excluded.
+pub fn segment_excluded(name: &std::ffi::OsStr) -> bool {
+    let Some(s) = name.to_str() else {
+        return true;
+    };
+    if s.contains([':', '*', '?']) {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    if bytes.is_ascii() {
+        EXCLUDED_NAMES.iter().any(|needle| {
+            let nb = needle.as_bytes();
+            bytes.len() >= nb.len() && bytes.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+        })
+    } else {
+        let n = s.to_lowercase();
+        EXCLUDED_NAMES.iter().any(|key| n.contains(key))
+    }
+}
+
+/// Fast file eligibility check when parent directories have already been checked via `dir_excluded`.
+pub fn file_eligible_fast(
+    file_name: &std::ffi::OsStr,
+    len: u64,
+    dir_excluded: bool,
+    excluded: &[String],
+) -> bool {
+    if dir_excluded || len < 65536 || segment_excluded(file_name) {
+        return false;
+    }
+    if let Some(ext) = Path::new(file_name).extension().and_then(|x| x.to_str()) {
+        if EXCLUDED_EXTS.iter().any(|v| ext.eq_ignore_ascii_case(v)) {
+            return false;
+        }
+        if excluded.iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn eligible(rel: &Path, len: u64) -> bool {
-    const EXCLUDED_NAMES: [&str; 13] = [
-        "save",
-        "mod",
-        "cache",
-        "log",
-        "anticheat",
-        "anti-cheat",
-        "battleye",
-        "easyanticheat",
-        "config",
-        "profile",
-        "crash",
-        "dump",
-        "shader",
-    ];
-    const EXCLUDED_EXTS: [&str; 34] = [
-        "exe", "dll", "sys", "drv", "ocx", "cpl", "scr", "com", "bat", "cmd", "ps1", "vbs", "msi",
-        "pdb", "ini", "cfg", "sav", "save", "log", "tmp", "bak", "lock", "lck", "db", "sqlite",
-        "json", "xml", "yaml", "yml", "toml", "txt", "md", "lnk", "url",
-    ];
     if len < 65536 {
         return false;
     }
     let components_ok = rel.components().all(|part| {
-        matches!(part, std::path::Component::Normal(_))
-            && part.as_os_str().to_str().is_some_and(|s| {
-                if s.contains([':', '*', '?']) {
-                    return false;
-                }
-                let n = s.to_lowercase();
-                !EXCLUDED_NAMES.iter().any(|key| n.contains(key))
-            })
+        matches!(part, std::path::Component::Normal(_)) && !segment_excluded(part.as_os_str())
     });
     if !components_ok {
         return false;
@@ -363,6 +398,33 @@ pub fn eligible(rel: &Path, len: u64) -> bool {
         .and_then(|x| x.to_str())
         .is_some_and(|ext| EXCLUDED_EXTS.iter().any(|v| ext.eq_ignore_ascii_case(v)));
     !ext_blocked
+}
+
+#[test]
+fn fast_eligible_parity() {
+    let ex = parse_exclusions("bik, mp4");
+    for (dir, file, len) in [
+        ("Data/Assets", "world.pak", 1 << 20),
+        ("Data/Assets", "world.bik", 1 << 20),
+        ("Data/Assets", "tiny.pak", 1024),
+        ("SaveGames/slot1", "world.pak", 1 << 20),
+        ("EasyAntiCheat", "data.bin", 1 << 20),
+        ("Engine/Shaders", "mesh.bin", 1 << 20),
+        ("Bin", "game.exe", 1 << 20),
+        ("遊戲", "データ.ucas", 1 << 20),
+        ("Data", "x:ads.pak", 1 << 20),
+    ] {
+        let rel = Path::new(dir).join(file);
+        let dir_excluded = Path::new(dir).components().any(|c| {
+            !matches!(c, std::path::Component::Normal(_)) || segment_excluded(c.as_os_str())
+        });
+        assert_eq!(
+            file_eligible_fast(std::ffi::OsStr::new(file), len, dir_excluded, &ex),
+            eligible_with_exclusions(&rel, len, &ex),
+            "mismatch on {}",
+            rel.display()
+        );
+    }
 }
 
 #[test]
@@ -541,6 +603,100 @@ fn identity(f: &File) -> Result<String> {
         b.dwVolumeSerialNumber, b.nFileIndexHigh, b.nFileIndexLow
     ))
 }
+/// Precomputed protected roots & local NTFS drive cache used only for read-only scan
+/// validation (write operations in `prepare()`/`run_guarded()` still call full `check_root()`).
+pub(crate) struct ScanRootValidator {
+    protected: Vec<PathBuf>,
+    ntfs_drives: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+}
+
+impl ScanRootValidator {
+    pub fn new() -> Self {
+        let protected = ["USERPROFILE", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .filter_map(|v| PathBuf::from(v).canonicalize().ok())
+            .collect();
+        Self {
+            protected,
+            ntfs_drives: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Validate a canonicalized root path without redundant env canonicalization or repeated
+    /// `GetVolumeInformationW` calls per game on the same drive.
+    pub fn check_canonical(&self, p: &Path) -> std::result::Result<(), &'static str> {
+        let s = p.to_str().ok_or("Path tidak didukung")?.to_lowercase();
+        if !s.starts_with(r"\\?\")
+            || s.as_bytes().get(5) != Some(&b':')
+            || p.file_name().is_none()
+            || p.components().any(|c| {
+                matches!(
+                    c.as_os_str().to_string_lossy().to_lowercase().as_str(),
+                    "windows"
+                        | "windowsapps"
+                        | "system volume information"
+                        | "$recycle.bin"
+                        | "system32"
+                )
+            })
+            || matches!(
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .as_str(),
+                "users"
+                    | "steamapps"
+                    | "common"
+                    | "steam"
+                    | "epic games"
+                    | "program files"
+                    | "program files (x86)"
+                    | "games"
+                    | "programdata"
+            )
+        {
+            return Err("Pilih folder satu game pada drive lokal");
+        }
+        if self.protected.iter().any(|dir| dir.starts_with(p)) {
+            return Err("Folder dilindungi");
+        }
+        let drive_root = p.ancestors().last().ok_or("Drive salah")?;
+        let key = drive_root.to_string_lossy().to_ascii_uppercase();
+        if let Some(&ok) = self.ntfs_drives.lock().unwrap().get(&key) {
+            return if ok {
+                Ok(())
+            } else {
+                Err("Butuh drive NTFS lokal")
+            };
+        }
+        let drive_w = wide(drive_root);
+        let mut fmt = [0u16; 32];
+        let null = std::ptr::null_mut();
+        let is_ntfs = unsafe { GetDriveTypeW(drive_w.as_ptr()) } == 3
+            && unsafe {
+                GetVolumeInformationW(
+                    drive_w.as_ptr(),
+                    null,
+                    0,
+                    null.cast(),
+                    null.cast(),
+                    null.cast(),
+                    fmt.as_mut_ptr(),
+                    32,
+                )
+            } != 0
+            && fmt[..5] == [78, 84, 70, 83, 0];
+        self.ntfs_drives.lock().unwrap().insert(key, is_ntfs);
+        if is_ntfs {
+            Ok(())
+        } else {
+            Err("Butuh drive NTFS lokal")
+        }
+    }
+}
+
 pub(crate) fn check_root(p: &Path) -> Result<String> {
     let s = p.to_str().ok_or("Path tidak didukung")?.to_lowercase();
     if !s.starts_with(r"\\?\")

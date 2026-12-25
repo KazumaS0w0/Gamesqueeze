@@ -633,6 +633,474 @@ fn refresh_trends(ui: &AppWindow, scope: &str) {
     }
 }
 
+enum UiMsg {
+    Cached {
+        games: Vec<Game>,
+        stamp: String,
+    },
+    ScanPartial {
+        gen_id: u64,
+        games: Vec<Game>,
+    },
+    ScanComplete {
+        gen_id: u64,
+        games: Vec<Game>,
+        notice: String,
+        stamp: String,
+    },
+    AnalyzeDelta {
+        expected_gen: u64,
+        updates: Vec<(String, estimate::EstimateResult)>,
+    },
+    AnalyzeDone {
+        expected_gen: u64,
+        updates: Vec<(String, estimate::EstimateResult)>,
+        note: String,
+    },
+}
+
+fn drive_letter_of(path: &Path) -> String {
+    path.components()
+        .next()
+        .map(|v| {
+            v.as_os_str()
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_ascii_uppercase()
+        })
+        .unwrap_or_default()
+}
+
+/// Build round-robin initial index order across physical disks so every physical drive
+/// (including slower HDDs) starts working immediately at t = 0 without idling.
+fn interleave_by_disk(topos: &[storage::DriveTopology]) -> std::collections::VecDeque<usize> {
+    use std::collections::{BTreeMap, VecDeque};
+    let mut buckets: BTreeMap<&str, VecDeque<usize>> = BTreeMap::new();
+    for (i, t) in topos.iter().enumerate() {
+        buckets.entry(t.disk_key.as_str()).or_default().push_back(i);
+    }
+    let mut order = VecDeque::with_capacity(topos.len());
+    loop {
+        let mut progressed = false;
+        for q in buckets.values_mut() {
+            if let Some(i) = q.pop_front() {
+                order.push_back(i);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    order
+}
+
+fn resolve_topologies(drives: &[String]) -> Vec<storage::DriveTopology> {
+    let mut cache: std::collections::HashMap<&str, storage::DriveTopology> =
+        std::collections::HashMap::new();
+    drives
+        .iter()
+        .map(|d| {
+            cache
+                .entry(d.as_str())
+                .or_insert_with(|| storage::drive_topology(d))
+                .clone()
+        })
+        .collect()
+}
+
+fn run_profile_scan() {
+    use std::collections::HashMap;
+    use std::sync::{Condvar, Mutex, atomic::AtomicBool, mpsc};
+    use std::time::Instant;
+
+    let t_total = Instant::now();
+    let _ = store::load(None);
+    let mut db = match store::connect() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("PROFILE_ERROR db={e}");
+            return;
+        }
+    };
+    let _ = store::cleanup_corrupt_games(&db);
+    let method_idx: usize = db
+        .query_row(
+            "SELECT coalesce((SELECT value FROM settings WHERE key='default_method'),'2')",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    let method = compact::MODES
+        .get(method_idx)
+        .copied()
+        .unwrap_or("XPRESS8K");
+    let excluded = engine::load_exclusions(&db);
+    let ds_sources = direct_storage::bundled_sources();
+
+    let t_disc = Instant::now();
+    let mut entries = discovery::discover();
+    if let Ok(paths) = store::manual_folders(&mut db, None) {
+        for path in paths {
+            if let Some(name) = path.file_name() {
+                entries.push(discovery::DiscoveredGame {
+                    path: path.clone(),
+                    title: name.to_string_lossy().into_owned(),
+                    platform: "Manual".into(),
+                    app_id: String::new(),
+                    build: None,
+                });
+            }
+        }
+    }
+    let mut unique_groups: Vec<(PathBuf, Vec<discovery::DiscoveredGame>)> = Vec::new();
+    let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+    for entry in entries {
+        if entry.path.file_name().is_none() || !entry.path.is_absolute() {
+            continue;
+        }
+        let Ok(canon) = entry.path.canonicalize() else {
+            continue;
+        };
+        let norm = canon.to_string_lossy().to_lowercase();
+        if let Some(&idx) = key_to_idx.get(&norm) {
+            unique_groups[idx].1.push(entry);
+        } else {
+            let idx = unique_groups.len();
+            key_to_idx.insert(norm, idx);
+            unique_groups.push((canon, vec![entry]));
+        }
+    }
+    let disc_ms = t_disc.elapsed().as_millis();
+
+    let t_cache_load = Instant::now();
+    let all_wof_cache = store::load_all_wof_cache(&db);
+    let cache_load_ms = t_cache_load.elapsed().as_millis();
+
+    let drives: Vec<String> = unique_groups
+        .iter()
+        .map(|(p, _)| drive_letter_of(p))
+        .collect();
+    let topos = resolve_topologies(&drives);
+    let validator = engine::ScanRootValidator::new();
+    let total_unique = unique_groups.len();
+
+    let t_walk = Instant::now();
+    let mut per_game_timings: Vec<(u128, String, String, bool, catalog::WalkStats)> = Vec::new();
+    let mut games: Vec<Game> = Vec::new();
+    let mut wof_deltas: Vec<(String, store::WofCacheDelta)> = Vec::new();
+    let mut total_stats = catalog::WalkStats::default();
+
+    {
+        struct WorkState {
+            queue: std::collections::VecDeque<usize>,
+            active_per_disk: HashMap<String, usize>,
+            remaining_per_disk: HashMap<String, usize>,
+        }
+        let mut remaining_per_disk: HashMap<String, usize> = HashMap::new();
+        for t in &topos {
+            *remaining_per_disk.entry(t.disk_key.clone()).or_default() += 1;
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min(total_unique.max(1));
+        let state = Mutex::new(WorkState {
+            queue: interleave_by_disk(&topos),
+            active_per_disk: HashMap::new(),
+            remaining_per_disk,
+        });
+        let cv = Condvar::new();
+        let (done_tx, done_rx) = mpsc::channel::<(usize, u128, catalog::InspectOutcome)>();
+        let groups_ref = &unique_groups;
+        let topos_ref = &topos;
+        let excluded_ref = &excluded;
+        let validator_ref = &validator;
+        let wof_cache_ref = &all_wof_cache;
+        let state_ref = &state;
+        let cv_ref = &cv;
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let tx_w = done_tx.clone();
+                scope.spawn(move || {
+                    loop {
+                        let (idx, disk_key, is_hdd, intra_threads) = {
+                            let mut st = state_ref.lock().unwrap();
+                            loop {
+                                if st.queue.is_empty() {
+                                    return;
+                                }
+                                let pick = st.queue.iter().position(|&i| {
+                                    let t = &topos_ref[i];
+                                    let cap = if t.is_hdd { 1 } else { 4 };
+                                    st.active_per_disk.get(&t.disk_key).copied().unwrap_or(0) < cap
+                                });
+                                if let Some(pos) = pick {
+                                    let i = st.queue.remove(pos).unwrap();
+                                    let t = &topos_ref[i];
+                                    *st.active_per_disk.entry(t.disk_key.clone()).or_default() += 1;
+                                    let rem = st
+                                        .remaining_per_disk
+                                        .get(&t.disk_key)
+                                        .copied()
+                                        .unwrap_or(1);
+                                    let intra = if t.is_hdd {
+                                        1
+                                    } else if rem <= 2 {
+                                        4
+                                    } else if rem <= 4 {
+                                        2
+                                    } else {
+                                        1
+                                    };
+                                    break (i, t.disk_key.clone(), t.is_hdd, intra);
+                                }
+                                st = cv_ref.wait(st).unwrap();
+                            }
+                        };
+                        let t0 = Instant::now();
+                        let canon = &groups_ref[idx].0;
+                        let gid = catalog::dir_volume_and_id(canon).map(|(_, id)| id);
+                        let gcache = gid.as_deref().and_then(|id| wof_cache_ref.get(id));
+                        let outcome = catalog::inspect_with_cache(
+                            canon,
+                            excluded_ref,
+                            Some(validator_ref),
+                            gcache,
+                            is_hdd,
+                            intra_threads,
+                            None,
+                        );
+                        let elapsed = t0.elapsed().as_millis();
+                        {
+                            let mut st = state_ref.lock().unwrap();
+                            if let Some(cnt) = st.active_per_disk.get_mut(&disk_key) {
+                                *cnt = cnt.saturating_sub(1);
+                            }
+                            if let Some(rem) = st.remaining_per_disk.get_mut(&disk_key) {
+                                *rem = rem.saturating_sub(1);
+                            }
+                            cv_ref.notify_all();
+                        }
+                        let _ = tx_w.send((idx, elapsed, outcome));
+                    }
+                });
+            }
+            drop(done_tx);
+            while let Ok((idx, ms, outcome)) = done_rx.recv() {
+                let stats = outcome.stats;
+                total_stats.dirs += stats.dirs;
+                total_stats.files += stats.files;
+                total_stats.wof_cache_hits += stats.wof_cache_hits;
+                total_stats.wof_cache_misses += stats.wof_cache_misses;
+                let title = unique_groups[idx]
+                    .1
+                    .first()
+                    .map(|e| e.title.clone())
+                    .unwrap_or_default();
+                per_game_timings.push((ms, title, drives[idx].clone(), topos[idx].is_hdd, stats));
+                let mut base = outcome.game;
+                if let Ok((managed, restore)) =
+                    engine::managed_from_walk(&db, &base.id, &base.wof_files)
+                {
+                    base.managed = managed;
+                    base.restore = restore;
+                }
+                base.wof_files.clear();
+                if !outcome.wof_delta.upserts.is_empty() || !outcome.wof_delta.stale_fids.is_empty()
+                {
+                    wof_deltas.push((base.id.clone(), outcome.wof_delta));
+                }
+                for entry in &unique_groups[idx].1 {
+                    let mut g = base.clone();
+                    let doc = direct_storage::match_source(
+                        &ds_sources,
+                        &entry.platform,
+                        (!entry.app_id.is_empty()).then_some(entry.app_id.as_str()),
+                        entry.build.as_deref(),
+                    );
+                    g.ds = direct_storage::classify(g.hints.clone(), doc, !g.incomplete, None);
+                    if let Ok(info) =
+                        updates::detect(&db, &g.id, entry.build.as_deref(), g.candidates)
+                    {
+                        g.update_info = info;
+                    }
+                    g.title = entry.title.clone();
+                    g.platform = entry.platform.clone();
+                    g.app_id = (!entry.app_id.is_empty()).then_some(entry.app_id.clone());
+                    g.build = entry.build.clone();
+                    if g.ready() && !g.id.is_empty() {
+                        let fp = estimate::fingerprint(&g.candidate_list);
+                        match estimate::load_cache_status(&db, &g.id, &fp, method) {
+                            Ok(estimate::CacheLookup::Hit(cached)) => {
+                                g.covered = cached.covered;
+                                g.estimate = Some(cached.potential);
+                                g.estimate_checked = true;
+                            }
+                            Ok(estimate::CacheLookup::Unmeasurable) => {
+                                g.estimate_checked = true;
+                            }
+                            _ => (),
+                        }
+                    }
+                    catalog::merge_alias(&mut games, g);
+                }
+            }
+        });
+    }
+    let walk_ms = t_walk.elapsed().as_millis();
+
+    let t_db = Instant::now();
+    let _ = store::save_scan_batch(&mut db, &games, &wof_deltas, 1, false);
+    let db_ms = t_db.elapsed().as_millis();
+
+    let t_ana = Instant::now();
+    let uncached: Vec<_> = games
+        .iter()
+        .filter(|g| {
+            g.ready()
+                && !g.id.is_empty()
+                && !g.estimate_checked
+                && g.estimate.is_none()
+                && estimate::has_sampleable_candidate(&g.candidate_list)
+        })
+        .map(|g| {
+            (
+                g.id.clone(),
+                g.path.clone(),
+                g.drive.clone(),
+                g.candidate_list.clone(),
+                estimate::fingerprint(&g.candidate_list),
+            )
+        })
+        .collect();
+    let uncached_count = uncached.len();
+    let mut computed: Vec<(String, String, Option<estimate::EstimateResult>)> = Vec::new();
+    let mut computed_hits = 0usize;
+    if !uncached.is_empty() {
+        let cancel = AtomicBool::new(false);
+        let a_drives: Vec<String> = uncached.iter().map(|x| x.2.clone()).collect();
+        let a_topos = resolve_topologies(&a_drives);
+        struct AnaState {
+            queue: std::collections::VecDeque<usize>,
+            active_per_disk: HashMap<String, usize>,
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 6)
+            .min(uncached.len());
+        let state = Mutex::new(AnaState {
+            queue: interleave_by_disk(&a_topos),
+            active_per_disk: HashMap::new(),
+        });
+        let cv = Condvar::new();
+        let (tx_a, rx_a) = mpsc::channel::<(String, String, Option<estimate::EstimateResult>)>();
+        let unc_ref = &uncached;
+        let topos_ref = &a_topos;
+        let state_ref = &state;
+        let cv_ref = &cv;
+        let cancel_ref = &cancel;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let tx_w = tx_a.clone();
+                scope.spawn(move || {
+                    let Ok(scratch) = compact::scratch_dir() else {
+                        return;
+                    };
+                    loop {
+                        let (idx, disk_key, is_hdd) = {
+                            let mut st = state_ref.lock().unwrap();
+                            loop {
+                                if st.queue.is_empty() {
+                                    let _ = scratch.close();
+                                    return;
+                                }
+                                let pick = st.queue.iter().position(|&i| {
+                                    let t = &topos_ref[i];
+                                    let cap = if t.is_hdd { 1 } else { 4 };
+                                    st.active_per_disk.get(&t.disk_key).copied().unwrap_or(0) < cap
+                                });
+                                if let Some(pos) = pick {
+                                    let i = st.queue.remove(pos).unwrap();
+                                    let t = &topos_ref[i];
+                                    *st.active_per_disk.entry(t.disk_key.clone()).or_default() += 1;
+                                    break (i, t.disk_key.clone(), t.is_hdd);
+                                }
+                                st = cv_ref.wait(st).unwrap();
+                            }
+                        };
+                        let (ref gid, ref root, _, ref cands, ref fp) = unc_ref[idx];
+                        let max_samples = if is_hdd { 4 } else { 8 };
+                        let res = estimate::analyze_candidates_in_dir(
+                            root,
+                            cands,
+                            method,
+                            max_samples,
+                            cancel_ref,
+                            scratch.path(),
+                        );
+                        {
+                            let mut st = state_ref.lock().unwrap();
+                            if let Some(cnt) = st.active_per_disk.get_mut(&disk_key) {
+                                *cnt = cnt.saturating_sub(1);
+                            }
+                            cv_ref.notify_all();
+                        }
+                        let _ = tx_w.send((gid.clone(), fp.clone(), res));
+                    }
+                });
+            }
+            drop(tx_a);
+            while let Ok((gid, fp, res)) = rx_a.recv() {
+                if res.is_some() {
+                    computed_hits += 1;
+                }
+                computed.push((gid, fp, res));
+            }
+        });
+        let _ = store::save_estimates_batch(&mut db, method, &computed);
+    }
+    let ana_ms = t_ana.elapsed().as_millis();
+    let total_ms = t_total.elapsed().as_millis();
+
+    println!(
+        "PROFILE total={}ms discover={}ms cache_load={}ms walk={}ms db={}ms analyze={}ms (method={} games={} uncached={} computed={} dirs={} files={} wof_hits={} wof_misses={})",
+        total_ms,
+        disc_ms,
+        cache_load_ms,
+        walk_ms,
+        db_ms,
+        ana_ms,
+        method,
+        games.len(),
+        uncached_count,
+        computed_hits,
+        total_stats.dirs,
+        total_stats.files,
+        total_stats.wof_cache_hits,
+        total_stats.wof_cache_misses,
+    );
+    per_game_timings.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (ms, title, drv, hdd, st) in per_game_timings.into_iter().take(8) {
+        println!(
+            "  SLOW {:>5}ms  {} ({})  dirs={} files={} wof_hits={} wof_misses={}  {}",
+            ms,
+            drv,
+            if hdd { "HDD" } else { "SSD" },
+            st.dirs,
+            st.files,
+            st.wof_cache_hits,
+            st.wof_cache_misses,
+            title
+        );
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let portable = std::env::args_os().skip(1).any(|v| v == "--portable")
         || std::env::current_exe()
@@ -640,6 +1108,10 @@ fn main() -> Result<(), slint::PlatformError> {
             .and_then(|p| p.parent().map(|d| d.join("portable.flag").exists()))
             .unwrap_or(false);
     store::set_portable(portable);
+    if std::env::args_os().skip(1).any(|v| v == "--profile-scan") {
+        run_profile_scan();
+        return Ok(());
+    }
     let silent = std::env::args_os().skip(1).any(|v| v == "--tray");
     // Claim single-instance guard BEFORE touching SQLite or scratch directories (f04_single).
     let Some(instance) =
@@ -674,11 +1146,18 @@ fn main() -> Result<(), slint::PlatformError> {
     wire_commands(&ui, data.clone());
     let cache = data.clone();
     let sel_filter = selected.clone();
+    let last_trend_scope: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let trend_scope_filter = last_trend_scope.clone();
     ui.on_filter(move |q, scope, ds| {
         if let Some(u) = weak.upgrade() {
             render(&u, &cache.borrow(), &q, &scope, ds, &sel_filter.borrow());
             if u.get_page() == 0 || u.get_page() == 1 {
-                refresh_trends(&u, &scope);
+                let s = scope.to_string();
+                let changed = trend_scope_filter.borrow().as_deref() != Some(s.as_str());
+                if changed {
+                    *trend_scope_filter.borrow_mut() = Some(s);
+                    refresh_trends(&u, &scope);
+                }
             }
         }
     });
@@ -748,7 +1227,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     let scan_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<Game>, String, String)>();
+    let (tx, rx) = std::sync::mpsc::channel::<UiMsg>();
     // Load cached snapshot lazily on first reveal so --tray does zero DB/model work until opened (b10_refresh & f06_hidden)
     {
         let cache_tx = tx.clone();
@@ -760,7 +1239,14 @@ fn main() -> Result<(), slint::PlatformError> {
             worker_cache.send(move |db| {
                 if let Some(conn) = db {
                     let (cached, stamp) = store::load_cached_snapshot(conn);
-                    if !cached.is_empty() && tx.send((0, cached, String::new(), stamp)).is_ok() {
+                    if !cached.is_empty()
+                        && tx
+                            .send(UiMsg::Cached {
+                                games: cached,
+                                stamp,
+                            })
+                            .is_ok()
+                    {
                         let _ = weak.upgrade_in_event_loop(|u| u.invoke_ready());
                     }
                 }
@@ -791,9 +1277,21 @@ fn main() -> Result<(), slint::PlatformError> {
 
         worker_scan.cancel_idle_analysis();
         let gen_id = scan_gen_for_scan.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let active_method = compact::MODES
+            .get(u.get_method() as usize)
+            .copied()
+            .unwrap_or("XPRESS8K");
         u.set_busy(true);
         u.set_analyzing(false);
         u.set_notice("".into());
+        u.set_scan_progress(
+            if metrics::is_english() {
+                "Scanning library…"
+            } else {
+                "Memindai library…"
+            }
+            .into(),
+        );
         let tx = tx.clone();
         let weak = u.as_weak();
         worker_scan.send(move |worker_db| {
@@ -921,163 +1419,242 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             }
 
-            // Bounded parallel NTFS inspection: max 4 threads total, max 2 per drive letter.
+            // Physical-disk-aware parallel NTFS inspection:
+            // - Strictly 1 worker per physical HDD (eliminates seek thrashing)
+            // - Up to 4 workers per SSD + intra-game subtree parallelism for large SSD games
+            // - Persistent wof_cache hit = 0 syscalls on already-compressed games
+            // - Progressive per-game streaming to UI so fast SSD games appear immediately
             let total_unique = unique_groups.len();
-            let inspected: Vec<Option<catalog::Game>> = {
-                use std::collections::{HashMap, VecDeque};
-                use std::sync::{Condvar, Mutex};
+            let all_wof_cache = worker_db
+                .as_ref()
+                .map(store::load_all_wof_cache)
+                .unwrap_or_default();
+            let drives: Vec<String> = unique_groups
+                .iter()
+                .map(|(p, _)| drive_letter_of(p))
+                .collect();
+            let topos = resolve_topologies(&drives);
+            let validator = engine::ScanRootValidator::new();
+
+            if total_unique > 0 {
+                let first_title = unique_groups[0]
+                    .1
+                    .first()
+                    .map(|e| e.title.as_str())
+                    .unwrap_or_default();
+                let init_label = if en {
+                    format!("Scanning 0/{total_unique} · {first_title}…")
+                } else {
+                    format!("Memindai 0/{total_unique} · {first_title}…")
+                };
+                let _ = weak.upgrade_in_event_loop(move |u| u.set_scan_progress(init_label.into()));
+            }
+
+            let mut games: Vec<Game> = Vec::with_capacity(total_unique);
+            let mut wof_deltas: Vec<(String, store::WofCacheDelta)> = Vec::new();
+            {
+                use std::collections::HashMap;
+                use std::sync::{Condvar, Mutex, mpsc};
                 struct WorkState {
-                    queue: VecDeque<usize>,
-                    active_per_drive: HashMap<String, usize>,
-                    done: usize,
+                    queue: std::collections::VecDeque<usize>,
+                    active_per_disk: HashMap<String, usize>,
+                    remaining_per_disk: HashMap<String, usize>,
                 }
-                let drives: Vec<String> = unique_groups
-                    .iter()
-                    .map(|(p, _)| {
-                        p.components()
-                            .next()
-                            .map(|v| {
-                                v.as_os_str()
-                                    .to_string_lossy()
-                                    .trim_start_matches(r"\\?\")
-                                    .to_ascii_uppercase()
-                            })
-                            .unwrap_or_default()
-                    })
-                    .collect();
-                let results: Mutex<Vec<Option<catalog::Game>>> =
-                    Mutex::new((0..total_unique).map(|_| None).collect());
-                let last_ui = Mutex::new(
-                    std::time::Instant::now() - std::time::Duration::from_millis(200),
-                );
+                let mut remaining_per_disk: HashMap<String, usize> = HashMap::new();
+                for t in &topos {
+                    *remaining_per_disk.entry(t.disk_key.clone()).or_default() += 1;
+                }
                 let workers = std::thread::available_parallelism()
                     .map(|n| n.get())
-                    .unwrap_or(2)
-                    .clamp(1, 4)
+                    .unwrap_or(4)
+                    .clamp(2, 8)
                     .min(total_unique.max(1));
                 let state = Mutex::new(WorkState {
-                    queue: (0..total_unique).collect(),
-                    active_per_drive: HashMap::new(),
-                    done: 0,
+                    queue: interleave_by_disk(&topos),
+                    active_per_disk: HashMap::new(),
+                    remaining_per_disk,
                 });
                 let cv = Condvar::new();
+                let (done_tx, done_rx) = mpsc::channel::<(usize, catalog::InspectOutcome)>();
                 let groups_ref = &unique_groups;
-                let drives_ref = &drives;
+                let topos_ref = &topos;
                 let excluded_ref = &excluded;
-                let results_ref = &results;
+                let validator_ref = &validator;
+                let wof_cache_ref = &all_wof_cache;
                 let state_ref = &state;
                 let cv_ref = &cv;
-                let last_ui_ref = &last_ui;
-                let weak_prog = weak.clone();
 
                 std::thread::scope(|scope| {
                     for _ in 0..workers {
-                        let weak_w = weak_prog.clone();
+                        let tx_w = done_tx.clone();
                         scope.spawn(move || {
                             loop {
-                                let (idx, drv) = {
+                                let (idx, disk_key, is_hdd, intra_threads) = {
                                     let mut st = state_ref.lock().unwrap();
                                     loop {
                                         if st.queue.is_empty() {
                                             return;
                                         }
                                         let pick = st.queue.iter().position(|&i| {
-                                            st.active_per_drive
-                                                .get(&drives_ref[i])
+                                            let t = &topos_ref[i];
+                                            let cap = if t.is_hdd { 1 } else { 4 };
+                                            st.active_per_disk
+                                                .get(&t.disk_key)
                                                 .copied()
                                                 .unwrap_or(0)
-                                                < 2
+                                                < cap
                                         });
                                         if let Some(pos) = pick {
                                             let i = st.queue.remove(pos).unwrap();
-                                            let d = drives_ref[i].clone();
-                                            *st.active_per_drive.entry(d.clone()).or_default() += 1;
-                                            break (i, d);
+                                            let t = &topos_ref[i];
+                                            *st.active_per_disk
+                                                .entry(t.disk_key.clone())
+                                                .or_default() += 1;
+                                            let rem = st
+                                                .remaining_per_disk
+                                                .get(&t.disk_key)
+                                                .copied()
+                                                .unwrap_or(1);
+                                            let intra = if t.is_hdd {
+                                                1
+                                            } else if rem <= 2 {
+                                                4
+                                            } else if rem <= 4 {
+                                                2
+                                            } else {
+                                                1
+                                            };
+                                            break (i, t.disk_key.clone(), t.is_hdd, intra);
                                         }
                                         st = cv_ref.wait(st).unwrap();
                                     }
                                 };
 
-                                let (ref canon, ref group_entries) = groups_ref[idx];
-                                let title = group_entries
-                                    .first()
-                                    .map(|e| e.title.as_str())
-                                    .unwrap_or_default();
-                                let game = catalog::inspect_with_exclusions(canon, excluded_ref);
-                                results_ref.lock().unwrap()[idx] = Some(game);
-
-                                let done_now = {
+                                let canon = &groups_ref[idx].0;
+                                let gid = catalog::dir_volume_and_id(canon).map(|(_, id)| id);
+                                let gcache = gid.as_deref().and_then(|id| wof_cache_ref.get(id));
+                                let outcome = catalog::inspect_with_cache(
+                                    canon,
+                                    excluded_ref,
+                                    Some(validator_ref),
+                                    gcache,
+                                    is_hdd,
+                                    intra_threads,
+                                    None,
+                                );
+                                {
                                     let mut st = state_ref.lock().unwrap();
-                                    if let Some(cnt) = st.active_per_drive.get_mut(&drv) {
+                                    if let Some(cnt) = st.active_per_disk.get_mut(&disk_key) {
                                         *cnt = cnt.saturating_sub(1);
                                     }
-                                    st.done += 1;
-                                    let d = st.done;
-                                    cv_ref.notify_all();
-                                    d
-                                };
-
-                                let should_emit = {
-                                    let mut last = last_ui_ref.lock().unwrap();
-                                    if done_now == total_unique || last.elapsed().as_millis() >= 100
-                                    {
-                                        *last = std::time::Instant::now();
-                                        true
-                                    } else {
-                                        false
+                                    if let Some(rem) = st.remaining_per_disk.get_mut(&disk_key) {
+                                        *rem = rem.saturating_sub(1);
                                     }
-                                };
-                                if should_emit {
-                                    let label = if en {
-                                        format!("Scanning {done_now}/{total_unique} · {title}…")
-                                    } else {
-                                        format!("Memindai {done_now}/{total_unique} · {title}…")
-                                    };
-                                    let _ = weak_w.upgrade_in_event_loop(move |u| {
-                                        u.set_scan_progress(label.into());
-                                    });
+                                    cv_ref.notify_all();
                                 }
+                                let _ = tx_w.send((idx, outcome));
                             }
                         });
                     }
-                });
-                results.into_inner().unwrap()
-            };
+                    drop(done_tx);
 
-            let mut games = vec![];
-            for (idx, (_, group_entries)) in unique_groups.into_iter().enumerate() {
-                let Some(base_game) = inspected[idx].clone() else {
-                    continue;
-                };
-                for entry in group_entries {
-                    let mut g = base_game.clone();
-                    let doc = direct_storage::match_source(
-                        &ds_sources,
-                        &entry.platform,
-                        (!entry.app_id.is_empty()).then_some(entry.app_id.as_str()),
-                        entry.build.as_deref(),
-                    );
-                    g.ds = direct_storage::classify(g.hints.clone(), doc, !g.incomplete, None);
-                    if let Some(db) = worker_db.as_ref() {
-                        if let Ok((managed, restore)) =
-                            engine::managed_from_walk(db, &g.id, &g.wof_files)
+                    let mut done_now = 0usize;
+                    let mut last_ui =
+                        std::time::Instant::now() - std::time::Duration::from_millis(250);
+                    let mut last_partial =
+                        std::time::Instant::now() - std::time::Duration::from_millis(250);
+                    while let Ok((idx, outcome)) = done_rx.recv() {
+                        done_now += 1;
+                        let mut base_game = outcome.game;
+                        if let Some(db) = worker_db.as_ref()
+                            && let Ok((managed, restore)) =
+                                engine::managed_from_walk(db, &base_game.id, &base_game.wof_files)
                         {
-                            g.managed = managed;
-                            g.restore = restore;
+                            base_game.managed = managed;
+                            base_game.restore = restore;
                         }
-                        if let Ok(info) =
-                            updates::detect(db, &g.id, entry.build.as_deref(), g.candidates)
+                        base_game.wof_files.clear();
+                        if !outcome.wof_delta.upserts.is_empty()
+                            || !outcome.wof_delta.stale_fids.is_empty()
                         {
-                            g.update_info = info;
+                            wof_deltas.push((base_game.id.clone(), outcome.wof_delta));
                         }
-                        g.recent_jobs = store::recent_game_jobs(db, &g.id, 3);
+                        let mut title_for_ui = String::new();
+                        for entry in &unique_groups[idx].1 {
+                            if title_for_ui.is_empty() {
+                                title_for_ui = entry.title.clone();
+                            }
+                            let mut g = base_game.clone();
+                            let doc = direct_storage::match_source(
+                                &ds_sources,
+                                &entry.platform,
+                                (!entry.app_id.is_empty()).then_some(entry.app_id.as_str()),
+                                entry.build.as_deref(),
+                            );
+                            g.ds =
+                                direct_storage::classify(g.hints.clone(), doc, !g.incomplete, None);
+                            if let Some(db) = worker_db.as_ref() {
+                                if let Ok(info) = updates::detect(
+                                    db,
+                                    &g.id,
+                                    entry.build.as_deref(),
+                                    g.candidates,
+                                ) {
+                                    g.update_info = info;
+                                }
+                                g.recent_jobs = store::recent_game_jobs(db, &g.id, 3);
+                            }
+                            g.title = entry.title.clone();
+                            g.platform = entry.platform.clone();
+                            g.app_id = (!entry.app_id.is_empty()).then_some(entry.app_id.clone());
+                            g.build = entry.build.clone();
+                            if g.ready()
+                                && !g.id.is_empty()
+                                && let Some(db) = worker_db.as_ref()
+                            {
+                                let fp = estimate::fingerprint(&g.candidate_list);
+                                match estimate::load_cache_status(db, &g.id, &fp, active_method) {
+                                    Ok(estimate::CacheLookup::Hit(cached)) => {
+                                        g.covered = cached.covered;
+                                        g.estimate = Some(cached.potential);
+                                        g.estimate_checked = true;
+                                    }
+                                    Ok(estimate::CacheLookup::Unmeasurable) => {
+                                        g.estimate_checked = true;
+                                    }
+                                    _ => (),
+                                }
+                            }
+                            catalog::merge_alias(&mut games, g);
+                        }
+
+                        if done_now == total_unique || last_ui.elapsed().as_millis() >= 100 {
+                            last_ui = std::time::Instant::now();
+                            let label = if en {
+                                format!("Scanning {done_now}/{total_unique} · {title_for_ui}…")
+                            } else {
+                                format!("Memindai {done_now}/{total_unique} · {title_for_ui}…")
+                            };
+                            let _ = weak
+                                .upgrade_in_event_loop(move |u| u.set_scan_progress(label.into()));
+                        }
+
+                        if done_now < total_unique && last_partial.elapsed().as_millis() >= 200 {
+                            last_partial = std::time::Instant::now();
+                            let mut snap = games.clone();
+                            snap.sort_by_key(|g| std::cmp::Reverse(g.size));
+                            if tx
+                                .send(UiMsg::ScanPartial {
+                                    gen_id,
+                                    games: snap,
+                                })
+                                .is_ok()
+                            {
+                                let _ = weak.upgrade_in_event_loop(|u| u.invoke_ready());
+                            }
+                        }
                     }
-                    g.title = entry.title;
-                    g.platform = entry.platform;
-                    g.app_id = (!entry.app_id.is_empty()).then_some(entry.app_id);
-                    g.build = entry.build;
-                    catalog::merge_alias(&mut games, g);
-                }
+                });
             }
             if let Some(db) = worker_db.as_mut() {
                 let active_ids: std::collections::HashSet<String> =
@@ -1090,7 +1667,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     )
                     .unwrap_or(false);
                 if let Ok(Some(alert_title)) =
-                    store::save_scan_batch(db, &games, gen_id as i64, alert_opt_in)
+                    store::save_scan_batch(db, &games, &wof_deltas, gen_id as i64, alert_opt_in)
                     && notice.is_empty()
                 {
                     notice = if en {
@@ -1208,7 +1785,15 @@ fn main() -> Result<(), slint::PlatformError> {
                     .ok()
                 })
                 .unwrap_or_default();
-            if tx.send((gen_id, games, notice, stamp)).is_ok() {
+            if tx
+                .send(UiMsg::ScanComplete {
+                    gen_id,
+                    games,
+                    notice,
+                    stamp,
+                })
+                .is_ok()
+            {
                 let _ = weak.upgrade_in_event_loop(|u| u.invoke_ready());
             }
         });
@@ -1264,26 +1849,54 @@ fn main() -> Result<(), slint::PlatformError> {
             u.set_notice(reason.into());
             return;
         }
-        u.set_analyzing(true);
         let method = compact::MODES
             .get(u.get_method() as usize)
             .copied()
             .unwrap_or("XPRESS8K");
         let expected_gen = scan_gen_for_analyze.load(std::sync::atomic::Ordering::Acquire);
+        struct AnalyzeTarget {
+            gid: String,
+            title: String,
+            root: PathBuf,
+            drive: String,
+            cands: std::sync::Arc<Vec<estimate::Candidate>>,
+        }
+        struct UncachedTarget {
+            target: AnalyzeTarget,
+            fp: String,
+        }
+        let targets: Vec<AnalyzeTarget> = analysis
+            .borrow()
+            .iter()
+            .filter(|g| {
+                g.ready()
+                    && !g.id.is_empty()
+                    && estimate::has_sampleable_candidate(&g.candidate_list)
+            })
+            .map(|g| AnalyzeTarget {
+                gid: g.id.clone(),
+                title: g.title.clone(),
+                root: g.path.clone(),
+                drive: g.drive.clone(),
+                cands: g.candidate_list.clone(),
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        u.set_analyzing(true);
         let gen_ref = scan_gen_for_analyze.clone();
-        let mut games = analysis.borrow().clone();
         let tx = analysis_tx.clone();
         let weak = u.as_weak();
         let cancel = cancel_for_analyze.clone();
         cancel.store(false, std::sync::atomic::Ordering::Release);
         worker_analyze.send(move |worker_db| {
-            let db = worker_db.as_ref();
             let en = metrics::is_english();
-            let mut uncached_indices = Vec::new();
-            let mut cached_hits = 0usize;
+            let mut cached_deltas: Vec<(String, estimate::EstimateResult)> = Vec::new();
+            let mut uncached: Vec<UncachedTarget> = Vec::new();
 
             // Pass 1: instant SQLite cache lookup keyed by true `game.id` (vol:hi:lo)
-            for (idx, game) in games.iter_mut().enumerate() {
+            for target in targets {
                 if cancel.load(std::sync::atomic::Ordering::Acquire) {
                     let _ = weak.upgrade_in_event_loop(|u| {
                         u.set_analyzing(false);
@@ -1291,71 +1904,197 @@ fn main() -> Result<(), slint::PlatformError> {
                     });
                     return;
                 }
-                if !game.ready() || game.id.is_empty() {
-                    continue;
+                let fp = estimate::fingerprint(&target.cands);
+                if let Some(db) = worker_db.as_ref() {
+                    match estimate::load_cache_status(db, &target.gid, &fp, method) {
+                        Ok(estimate::CacheLookup::Hit(cached)) => {
+                            cached_deltas.push((target.gid, cached));
+                            continue;
+                        }
+                        Ok(estimate::CacheLookup::Unmeasurable) => {
+                            continue;
+                        }
+                        _ => (),
+                    }
                 }
-                let fp = estimate::fingerprint(&game.candidate_list);
-                if let Some(db) = db
-                    && let Ok(Some(cached)) = estimate::load_cache(db, &game.id, &fp, method)
-                {
-                    game.covered = cached.covered;
-                    game.estimate = Some(cached.potential);
-                    cached_hits += 1;
-                } else {
-                    uncached_indices.push((idx, fp));
-                }
+                uncached.push(UncachedTarget { target, fp });
             }
 
-            // Publish cache hits immediately before running disk sampling on uncached games
-            if cached_hits > 0
-                && !uncached_indices.is_empty()
+            // Publish cache hits immediately as lightweight delta
+            if !cached_deltas.is_empty()
+                && !uncached.is_empty()
                 && !cancel.load(std::sync::atomic::Ordering::Acquire)
                 && gen_ref.load(std::sync::atomic::Ordering::Acquire) == expected_gen
-                && tx.send((0, games.clone(), String::new(), String::new())).is_ok()
+                && tx
+                    .send(UiMsg::AnalyzeDelta {
+                        expected_gen,
+                        updates: std::mem::take(&mut cached_deltas),
+                    })
+                    .is_ok()
             {
                 let _ = weak.upgrade_in_event_loop(|u| u.invoke_ready());
             }
 
-            // Pass 2: sample only uncached games with per-game live progress & progressive UI publish
-            let total_uncached = uncached_indices.len();
-            for (step, (idx, fp)) in uncached_indices.into_iter().enumerate() {
-                if cancel.load(std::sync::atomic::Ordering::Acquire)
-                    || gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected_gen
-                {
-                    let _ = weak.upgrade_in_event_loop(|u| {
-                        u.set_analyzing(false);
-                        u.set_scan_progress("".into());
-                    });
-                    return;
-                }
-                let title = games[idx].title.clone();
-                let prog = if en {
-                    format!("Analyzing {}/{total_uncached} · {title}…", step + 1)
-                } else {
-                    format!("Analisis {}/{total_uncached} · {title}…", step + 1)
-                };
-                let _ = weak.upgrade_in_event_loop(move |u| u.set_scan_progress(prog.into()));
+            // Pass 2: physical-disk-aware parallel estimation across uncached games (256 KiB slices)
+            let total_uncached = uncached.len();
+            let mut computed_db: Vec<(String, String, Option<estimate::EstimateResult>)> = Vec::new();
+            let mut pending_ui: Vec<(String, estimate::EstimateResult)> = cached_deltas;
 
-                games[idx].analyze_with(method, &cancel);
-                if let (Some(db), Some(potential)) = (db, games[idx].estimate) {
-                    let _ = estimate::save_cache(
-                        db,
-                        &games[idx].id,
-                        &fp,
-                        method,
-                        estimate::EstimateResult {
-                            covered: games[idx].covered,
-                            potential,
-                        },
-                    );
+            if total_uncached > 0 {
+                use std::collections::HashMap;
+                use std::sync::{Condvar, Mutex, mpsc};
+                let drives: Vec<String> =
+                    uncached.iter().map(|x| x.target.drive.clone()).collect();
+                let topos = resolve_topologies(&drives);
+                struct AnaState {
+                    queue: std::collections::VecDeque<usize>,
+                    active_per_disk: HashMap<String, usize>,
                 }
-                if !cancel.load(std::sync::atomic::Ordering::Acquire)
-                    && gen_ref.load(std::sync::atomic::Ordering::Acquire) == expected_gen
-                    && step + 1 < total_uncached
-                    && tx.send((0, games.clone(), String::new(), String::new())).is_ok()
-                {
-                    let _ = weak.upgrade_in_event_loop(|u| u.invoke_ready());
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(2, 6)
+                    .min(total_uncached);
+                let state = Mutex::new(AnaState {
+                    queue: interleave_by_disk(&topos),
+                    active_per_disk: HashMap::new(),
+                });
+                let cv = Condvar::new();
+                let (done_tx, done_rx) =
+                    mpsc::channel::<(String, String, String, Option<estimate::EstimateResult>)>();
+                let unc_ref = &uncached;
+                let topos_ref = &topos;
+                let state_ref = &state;
+                let cv_ref = &cv;
+                let cancel_ref = &cancel;
+                let gen_ref_inner = &gen_ref;
+
+                if let Some(first_title) = uncached.first().map(|x| x.target.title.clone()) {
+                    let init = if en {
+                        format!("Analyzing 0/{total_uncached} · {first_title}…")
+                    } else {
+                        format!("Analisis 0/{total_uncached} · {first_title}…")
+                    };
+                    let _ = weak.upgrade_in_event_loop(move |u| u.set_scan_progress(init.into()));
                 }
+
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let tx_w = done_tx.clone();
+                        scope.spawn(move || {
+                            let Ok(scratch) = compact::scratch_dir() else {
+                                return;
+                            };
+                            loop {
+                                let (idx, disk_key, is_hdd) = {
+                                    let mut st = state_ref.lock().unwrap();
+                                    loop {
+                                        if cancel_ref.load(std::sync::atomic::Ordering::Acquire)
+                                            || gen_ref_inner
+                                                .load(std::sync::atomic::Ordering::Acquire)
+                                                != expected_gen
+                                            || st.queue.is_empty()
+                                        {
+                                            let _ = scratch.close();
+                                            return;
+                                        }
+                                        let pick = st.queue.iter().position(|&i| {
+                                            let t = &topos_ref[i];
+                                            let cap = if t.is_hdd { 1 } else { 4 };
+                                            st.active_per_disk
+                                                .get(&t.disk_key)
+                                                .copied()
+                                                .unwrap_or(0)
+                                                < cap
+                                        });
+                                        if let Some(pos) = pick {
+                                            let i = st.queue.remove(pos).unwrap();
+                                            let t = &topos_ref[i];
+                                            *st.active_per_disk
+                                                .entry(t.disk_key.clone())
+                                                .or_default() += 1;
+                                            break (i, t.disk_key.clone(), t.is_hdd);
+                                        }
+                                        st = cv_ref.wait(st).unwrap();
+                                    }
+                                };
+                                let item = &unc_ref[idx];
+                                let max_samples = if is_hdd { 4 } else { 8 };
+                                let res = estimate::analyze_candidates_in_dir(
+                                    &item.target.root,
+                                    &item.target.cands,
+                                    method,
+                                    max_samples,
+                                    cancel_ref,
+                                    scratch.path(),
+                                );
+                                {
+                                    let mut st = state_ref.lock().unwrap();
+                                    if let Some(cnt) = st.active_per_disk.get_mut(&disk_key) {
+                                        *cnt = cnt.saturating_sub(1);
+                                    }
+                                    cv_ref.notify_all();
+                                }
+                                let _ = tx_w.send((
+                                    item.target.gid.clone(),
+                                    item.target.title.clone(),
+                                    item.fp.clone(),
+                                    res,
+                                ));
+                            }
+                        });
+                    }
+                    drop(done_tx);
+
+                    let mut done_now = 0usize;
+                    let mut last_ui =
+                        std::time::Instant::now() - std::time::Duration::from_millis(200);
+                    let mut last_delta =
+                        std::time::Instant::now() - std::time::Duration::from_millis(200);
+                    while let Ok((gid, title, fp, res)) = done_rx.recv() {
+                        done_now += 1;
+                        if let Some(r) = res {
+                            pending_ui.push((gid.clone(), r));
+                            computed_db.push((gid, fp, Some(r)));
+                        } else if !cancel.load(std::sync::atomic::Ordering::Acquire) {
+                            computed_db.push((gid, fp, None));
+                        }
+                        if done_now == total_uncached || last_ui.elapsed().as_millis() >= 100 {
+                            last_ui = std::time::Instant::now();
+                            let prog = if en {
+                                format!("Analyzing {done_now}/{total_uncached} · {title}…")
+                            } else {
+                                format!("Analisis {done_now}/{total_uncached} · {title}…")
+                            };
+                            let _ = weak
+                                .upgrade_in_event_loop(move |u| u.set_scan_progress(prog.into()));
+                        }
+                        if done_now < total_uncached
+                            && !pending_ui.is_empty()
+                            && last_delta.elapsed().as_millis() >= 180
+                            && !cancel.load(std::sync::atomic::Ordering::Acquire)
+                            && gen_ref.load(std::sync::atomic::Ordering::Acquire) == expected_gen
+                        {
+                            last_delta = std::time::Instant::now();
+                            if tx
+                                .send(UiMsg::AnalyzeDelta {
+                                    expected_gen,
+                                    updates: std::mem::take(&mut pending_ui),
+                                })
+                                .is_ok()
+                            {
+                                let _ = weak.upgrade_in_event_loop(|u| u.invoke_ready());
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Persist any completed estimates even if cancelled mid-run so progress is never wasted.
+            if let Some(db) = worker_db.as_mut()
+                && !computed_db.is_empty()
+            {
+                let _ = store::save_estimates_batch(db, method, &computed_db);
             }
 
             if cancel.load(std::sync::atomic::Ordering::Acquire)
@@ -1369,48 +2108,126 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             let note = if en {
                 format!(
-                    "{method} · ≈ Sample estimate (up to 8 weighted assets by extension & size). Not guaranteed."
+                    "{method} · ≈ Sample estimate (4–8 weighted assets by extension & size). Not guaranteed."
                 )
             } else {
                 format!(
-                    "{method} · ≈ Estimasi sampel (maks 8 aset berbobot per ekstensi & ukuran). Bukan jaminan."
+                    "{method} · ≈ Estimasi sampel (4–8 aset berbobot per ekstensi & ukuran). Bukan jaminan."
                 )
             };
-            if tx.send((0, games, note, String::new())).is_ok() {
-                let _ = weak.upgrade_in_event_loop(|u| {
-                    u.set_analyzing(false);
-                    u.set_scan_progress("".into());
-                    u.invoke_ready();
-                });
+            if tx
+                .send(UiMsg::AnalyzeDone {
+                    expected_gen,
+                    updates: pending_ui,
+                    note,
+                })
+                .is_ok()
+            {
+                let _ = weak.upgrade_in_event_loop(|u| u.invoke_ready());
             }
         });
     });
     let scan_gen_ready = scan_gen.clone();
+    let trend_scope_ready = last_trend_scope.clone();
     ui.on_ready(move || {
-        if let (Some(u), Ok((gen_id, games, notice, stamp))) = (weak.upgrade(), rx.try_recv()) {
-            if gen_id != 0 && gen_id < scan_gen_ready.load(std::sync::atomic::Ordering::Acquire) {
-                return;
+        let Some(u) = weak.upgrade() else { return };
+        let current_gen = scan_gen_ready.load(std::sync::atomic::Ordering::Acquire);
+        let mut need_refresh = false;
+        let mut trigger_analyze = false;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                UiMsg::Cached { games, stamp } => {
+                    if data.borrow().is_empty() {
+                        data.replace(games);
+                        if !stamp.is_empty() {
+                            u.set_scanned_at(stamp.into());
+                        }
+                        need_refresh = true;
+                    }
+                }
+                UiMsg::ScanPartial { gen_id, games } => {
+                    if gen_id == current_gen {
+                        data.replace(games);
+                        need_refresh = true;
+                    }
+                }
+                UiMsg::ScanComplete {
+                    gen_id,
+                    games,
+                    notice,
+                    stamp,
+                } => {
+                    if gen_id < current_gen {
+                        continue;
+                    }
+                    let has_uncached = games.iter().any(|g| {
+                        g.ready()
+                            && !g.id.is_empty()
+                            && !g.estimate_checked
+                            && g.estimate.is_none()
+                            && estimate::has_sampleable_candidate(&g.candidate_list)
+                    });
+                    data.replace(games);
+                    if !stamp.is_empty() {
+                        u.set_scanned_at(stamp.into());
+                    }
+                    u.set_notice(notice.into());
+                    u.set_scan_progress("".into());
+                    u.set_busy(false);
+                    *trend_scope_ready.borrow_mut() = None;
+                    need_refresh = true;
+                    trigger_analyze = has_uncached
+                        && u.get_auto_estimate()
+                        && !u.get_running()
+                        && !u.get_in_tray();
+                }
+                UiMsg::AnalyzeDelta {
+                    expected_gen,
+                    updates,
+                } => {
+                    if expected_gen != current_gen {
+                        continue;
+                    }
+                    let mut list = data.borrow_mut();
+                    for (gid, res) in updates {
+                        if let Some(g) = list.iter_mut().find(|g| g.id == gid) {
+                            g.covered = res.covered;
+                            g.estimate = Some(res.potential);
+                        }
+                    }
+                    need_refresh = true;
+                }
+                UiMsg::AnalyzeDone {
+                    expected_gen,
+                    updates,
+                    note,
+                } => {
+                    if expected_gen != current_gen {
+                        continue;
+                    }
+                    if !updates.is_empty() {
+                        let mut list = data.borrow_mut();
+                        for (gid, res) in updates {
+                            if let Some(g) = list.iter_mut().find(|g| g.id == gid) {
+                                g.covered = res.covered;
+                                g.estimate = Some(res.potential);
+                            }
+                        }
+                    }
+                    u.set_analyzing(false);
+                    u.set_scan_progress("".into());
+                    if !note.is_empty() {
+                        u.set_notice(note.into());
+                    }
+                    need_refresh = true;
+                }
             }
-            data.replace(games);
-            if !stamp.is_empty() {
-                u.set_scanned_at(stamp.into());
-            }
-            if !notice.is_empty() || gen_id > 0 {
-                u.set_notice(notice.into());
-            }
-            if gen_id > 0 {
-                u.set_scan_progress("".into());
-            }
+        }
+        if need_refresh {
             u.invoke_refresh();
-            u.set_busy(false);
-            if gen_id > 0
-                && u.get_auto_estimate()
-                && !u.get_running()
-                && !u.get_in_tray()
-                && u.get_available() > 0
-            {
-                u.invoke_analyze();
-            }
+        }
+        if trigger_analyze {
+            u.invoke_analyze();
         }
     });
     let bench_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     fs,
     os::windows::{
@@ -8,7 +8,10 @@ use std::{
         io::AsRawHandle,
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[test]
@@ -80,8 +83,9 @@ pub struct Game {
     pub offline: bool,
     pub block_reason: Option<String>,
     pub samples: Vec<(u64, PathBuf)>,
-    pub candidate_list: Vec<crate::estimate::Candidate>,
+    pub candidate_list: Arc<Vec<crate::estimate::Candidate>>,
     pub estimate: Option<u128>,
+    pub estimate_checked: bool,
     pub covered: u128,
     pub eligible: u128,
     pub candidates: usize,
@@ -91,7 +95,21 @@ pub struct Game {
     pub path: PathBuf,
 }
 
-fn dir_volume_and_id(path: &Path) -> Option<(u32, String)> {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WalkStats {
+    pub dirs: usize,
+    pub files: usize,
+    pub wof_cache_hits: usize,
+    pub wof_cache_misses: usize,
+}
+
+pub struct InspectOutcome {
+    pub game: Game,
+    pub wof_delta: crate::store::WofCacheDelta,
+    pub stats: WalkStats,
+}
+
+pub(crate) fn dir_volume_and_id(path: &Path) -> Option<(u32, String)> {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
     };
@@ -131,6 +149,7 @@ struct FastDirEntry {
     eof: u64,
     alloc: u64,
     mtime: i64,
+    ctime: i64,
     file_id: i64,
 }
 
@@ -141,7 +160,7 @@ enum DirReadOutcome {
 }
 
 /// Enumerate an entire NTFS directory in 64 KiB batches via FileIdBothDirectoryInfo.
-/// Returns attributes, logical size, default-stream allocation size, mtime, and 64-bit FileId
+/// Returns attributes, logical size, default-stream allocation size, mtime, ctime, and 64-bit FileId
 /// without opening any child file (avoiding per-file CreateFileW and AV minifilter hooks).
 fn read_dir_fast(dir: &Path, buf: &mut [u64]) -> DirReadOutcome {
     use windows_sys::Win32::{
@@ -150,9 +169,10 @@ fn read_dir_fast(dir: &Path, buf: &mut [u64]) -> DirReadOutcome {
             ERROR_NOT_SUPPORTED, GetLastError,
         },
         Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, FileIdBothDirectoryInfo, GetFileInformationByHandleEx,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
+            FileIdBothDirectoryInfo, GetFileInformationByHandleEx,
         },
     };
     let Ok(handle) = fs::File::options()
@@ -163,10 +183,17 @@ fn read_dir_fast(dir: &Path, buf: &mut [u64]) -> DirReadOutcome {
     else {
         return DirReadOutcome::Failed;
     };
-    // Guard against TOCTOU junction swap on directory handle itself.
-    if handle
-        .metadata()
-        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    // Guard against TOCTOU junction swap on directory handle via lightweight FileAttributeTagInfo.
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut tag).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    } != 0
+        && (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     {
         return DirReadOutcome::Failed;
     }
@@ -232,6 +259,7 @@ fn read_dir_fast(dir: &Path, buf: &mut [u64]) -> DirReadOutcome {
                         eof: u64::try_from(info.EndOfFile).unwrap_or(0),
                         alloc: u64::try_from(info.AllocationSize).unwrap_or(0),
                         mtime: info.LastWriteTime,
+                        ctime: info.ChangeTime,
                         file_id: info.FileId,
                     });
                 }
@@ -292,20 +320,394 @@ pub fn inspect(path: &Path) -> Game {
     inspect_with_exclusions(path, &[])
 }
 
+#[allow(dead_code)]
 pub fn inspect_with_exclusions(path: &Path, excluded: &[String]) -> Game {
-    inspect_with_exclusions_cancel(path, excluded, None)
+    inspect_with_cache(path, excluded, None, None, false, 1, None).game
 }
 
-pub fn inspect_with_exclusions_cancel(
-    path: &Path,
+#[derive(Default)]
+struct WalkAcc {
+    size: u128,
+    allocated: u128,
+    saved: u128,
+    wof_logical: u128,
+    wof: usize,
+    eligible: u128,
+    candidates: usize,
+    incomplete: bool,
+    wof_files: Vec<WofEntry>,
+    samples: Vec<(u64, PathBuf)>,
+    candidate_list: Vec<crate::estimate::Candidate>,
+    hints: Vec<String>,
+    upserts: Vec<(i64, crate::store::WofCacheEntry)>,
+    seen_cache_fids: Vec<i64>,
+    stats: WalkStats,
+}
+
+impl WalkAcc {
+    fn record_candidate(&mut self, full: PathBuf, rel: PathBuf, logical: u64, mtime: i64) {
+        self.eligible += u128::from(logical);
+        self.candidates += 1;
+        if logical >= 1_048_576
+            && (self.samples.len() < 8 || logical > self.samples.last().map_or(0, |x| x.0))
+        {
+            self.samples.push((logical, full));
+            self.samples.sort_unstable_by(|a, b| b.cmp(a));
+            self.samples.truncate(8);
+        }
+        self.candidate_list.push(crate::estimate::Candidate {
+            rel: rel.display().to_string(),
+            logical,
+            mtime,
+            wof: false,
+        });
+    }
+
+    fn record_wof_measured(
+        &mut self,
+        logical: u64,
+        alloc: Option<u64>,
+        rel: PathBuf,
+        fid: String,
+        mtime: i64,
+        method: &'static str,
+    ) {
+        self.wof += 1;
+        self.wof_logical += u128::from(logical);
+        if let Some(a) = alloc {
+            self.allocated += u128::from(a);
+        }
+        if let Some(s) = crate::metrics::saved(logical, alloc, true) {
+            self.saved += u128::from(s);
+        } else {
+            self.incomplete = true;
+        }
+        self.wof_files.push(WofEntry {
+            rel,
+            fid,
+            logical,
+            mtime,
+            method,
+        });
+    }
+
+    fn merge(&mut self, mut other: WalkAcc) {
+        self.size += other.size;
+        self.allocated += other.allocated;
+        self.saved += other.saved;
+        self.wof_logical += other.wof_logical;
+        self.wof += other.wof;
+        self.eligible += other.eligible;
+        self.candidates += other.candidates;
+        self.incomplete |= other.incomplete;
+        self.wof_files.append(&mut other.wof_files);
+        self.candidate_list.append(&mut other.candidate_list);
+        self.hints.append(&mut other.hints);
+        self.upserts.append(&mut other.upserts);
+        self.seen_cache_fids.append(&mut other.seen_cache_fids);
+        self.stats.dirs += other.stats.dirs;
+        self.stats.files += other.stats.files;
+        self.stats.wof_cache_hits += other.stats.wof_cache_hits;
+        self.stats.wof_cache_misses += other.stats.wof_cache_misses;
+        for s in other.samples {
+            if self.samples.len() < 8 || s.0 > self.samples.last().map_or(0, |x| x.0) {
+                self.samples.push(s);
+                self.samples.sort_unstable_by(|a, b| b.cmp(a));
+                self.samples.truncate(8);
+            }
+        }
+    }
+}
+
+fn read_dir_entries(
+    dir: &Path,
+    buf: &mut [u64],
+    incomplete: &mut bool,
+) -> Option<Vec<FastDirEntry>> {
+    match read_dir_fast(dir, buf) {
+        DirReadOutcome::Entries(list) => Some(list),
+        DirReadOutcome::UnsupportedFs => match fs::read_dir(dir) {
+            Ok(rd) => {
+                let mut fallback = Vec::new();
+                for item in rd {
+                    let Ok(e) = item else {
+                        *incomplete = true;
+                        continue;
+                    };
+                    let Ok(m) = e.path().symlink_metadata() else {
+                        *incomplete = true;
+                        continue;
+                    };
+                    fallback.push(FastDirEntry {
+                        name: e.file_name(),
+                        attributes: m.file_attributes(),
+                        eof: m.len(),
+                        alloc: m.len(),
+                        mtime: m.last_write_time() as i64,
+                        ctime: m.last_write_time() as i64,
+                        file_id: 0,
+                    });
+                }
+                Some(fallback)
+            }
+            Err(_) => {
+                *incomplete = true;
+                None
+            }
+        },
+        DirReadOutcome::Failed => {
+            *incomplete = true;
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_dir_entries(
+    dir: &Path,
+    rel_dir: &Path,
+    dir_excluded: bool,
+    entries: Vec<FastDirEntry>,
+    keep_mask: Option<&[bool]>,
+    vol_serial: u32,
     excluded: &[String],
-    cancel: Option<&AtomicBool>,
-) -> Game {
+    wof_cache: Option<&HashMap<i64, crate::store::WofCacheEntry>>,
+    acc: &mut WalkAcc,
+    subdirs: &mut Vec<(PathBuf, PathBuf, bool)>,
+) {
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_ATTRIBUTE_SPARSE_FILE,
+        FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
     };
 
+    let make_rel = |name: &OsString| -> PathBuf {
+        if rel_dir.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            rel_dir.join(name)
+        }
+    };
+
+    for (i, entry) in entries.into_iter().enumerate() {
+        let attr = entry.attributes;
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            if (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SPARSE_FILE)) != 0 {
+                acc.incomplete = true;
+                continue;
+            }
+            let child_excluded = dir_excluded || crate::engine::segment_excluded(&entry.name);
+            subdirs.push((dir.join(&entry.name), make_rel(&entry.name), child_excluded));
+            continue;
+        }
+
+        if keep_mask.is_some_and(|m| !m[i]) {
+            continue;
+        }
+        acc.stats.files += 1;
+
+        // Explicit reparse/sparse attribute on a file (junction/symlink/sparse/unmasked WOF)
+        if (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SPARSE_FILE)) != 0 {
+            if (attr & FILE_ATTRIBUTE_OFFLINE) == 0 {
+                if entry.file_id != 0
+                    && let Some(cached) = wof_cache.and_then(|c| c.get(&entry.file_id))
+                    && cached.logical == entry.eof
+                    && cached.mtime == entry.mtime
+                    && cached.ctime == entry.ctime
+                {
+                    acc.stats.wof_cache_hits += 1;
+                    acc.seen_cache_fids.push(entry.file_id);
+                    if let Some(method) = cached.method {
+                        let fid = format_fid(vol_serial, entry.file_id);
+                        acc.record_wof_measured(
+                            entry.eof,
+                            Some(cached.allocated),
+                            make_rel(&entry.name),
+                            fid,
+                            entry.mtime,
+                            method,
+                        );
+                        acc.size += u128::from(entry.eof);
+                        continue;
+                    }
+                    acc.incomplete = true;
+                    continue;
+                }
+                acc.stats.wof_cache_misses += 1;
+                let full = dir.join(&entry.name);
+                if let Ok(Some((method, alloc))) = crate::compact::probe_and_alloc(&full) {
+                    let fid = if entry.file_id != 0 {
+                        if let Some(a) = alloc {
+                            acc.upserts.push((
+                                entry.file_id,
+                                crate::store::WofCacheEntry {
+                                    logical: entry.eof,
+                                    mtime: entry.mtime,
+                                    ctime: entry.ctime,
+                                    method: Some(method),
+                                    allocated: a,
+                                },
+                            ));
+                            acc.seen_cache_fids.push(entry.file_id);
+                        }
+                        format_fid(vol_serial, entry.file_id)
+                    } else {
+                        String::new()
+                    };
+                    acc.record_wof_measured(
+                        entry.eof,
+                        alloc,
+                        make_rel(&entry.name),
+                        fid,
+                        entry.mtime,
+                        method,
+                    );
+                    acc.size += u128::from(entry.eof);
+                    continue;
+                }
+            }
+            acc.incomplete = true;
+            continue;
+        }
+
+        // DirectStorage hint check directly on filename (zero PathBuf alloc unless matched)
+        if entry.name.to_str().is_some_and(|n| {
+            n.eq_ignore_ascii_case("dstorage.dll") || n.eq_ignore_ascii_case("dstoragecore.dll")
+        }) {
+            acc.hints.push(make_rel(&entry.name).display().to_string());
+        }
+
+        acc.size += u128::from(entry.eof);
+
+        // Offline cloud files: count logical size only, never probe or trigger hydration.
+        if (attr & FILE_ATTRIBUTE_OFFLINE) != 0 {
+            acc.allocated += u128::from(entry.eof);
+            continue;
+        }
+
+        // Zero-syscall WOF pre-filter: verified across all 4 WOF modes that WOF FILE backing
+        // always has default-stream AllocationSize == 0 < EndOfFile and never sets
+        // FILE_ATTRIBUTE_COMPRESSED (NTFS LZNT1).
+        let maybe_wof =
+            entry.alloc == 0 && entry.eof > 0 && (attr & FILE_ATTRIBUTE_COMPRESSED) == 0;
+        let is_eligible = crate::engine::ordinary(attr)
+            && crate::engine::file_eligible_fast(&entry.name, entry.eof, dir_excluded, excluded);
+
+        if maybe_wof {
+            // Fast path: persistent SQLite WOF cache hit keyed by (fid, logical, mtime, ctime) -> 0 syscalls!
+            if entry.file_id != 0
+                && let Some(cached) = wof_cache.and_then(|c| c.get(&entry.file_id))
+                && cached.logical == entry.eof
+                && cached.mtime == entry.mtime
+                && cached.ctime == entry.ctime
+            {
+                acc.stats.wof_cache_hits += 1;
+                acc.seen_cache_fids.push(entry.file_id);
+                if let Some(method) = cached.method {
+                    let fid = format_fid(vol_serial, entry.file_id);
+                    acc.record_wof_measured(
+                        entry.eof,
+                        Some(cached.allocated),
+                        make_rel(&entry.name),
+                        fid,
+                        entry.mtime,
+                        method,
+                    );
+                } else {
+                    acc.allocated += u128::from(entry.eof);
+                    if is_eligible {
+                        acc.record_candidate(
+                            dir.join(&entry.name),
+                            make_rel(&entry.name),
+                            entry.eof,
+                            entry.mtime,
+                        );
+                    }
+                }
+                continue;
+            }
+
+            // Cold miss: single metadata-only FILE_READ_ATTRIBUTES handle (FSCTL_GET_EXTERNAL_BACKING + FileCompressionInfo)
+            acc.stats.wof_cache_misses += 1;
+            let full = dir.join(&entry.name);
+            match crate::compact::probe_and_alloc(&full) {
+                Ok(Some((method, alloc))) => {
+                    let fid = if entry.file_id != 0 {
+                        if let Some(a) = alloc {
+                            acc.upserts.push((
+                                entry.file_id,
+                                crate::store::WofCacheEntry {
+                                    logical: entry.eof,
+                                    mtime: entry.mtime,
+                                    ctime: entry.ctime,
+                                    method: Some(method),
+                                    allocated: a,
+                                },
+                            ));
+                            acc.seen_cache_fids.push(entry.file_id);
+                        }
+                        format_fid(vol_serial, entry.file_id)
+                    } else {
+                        String::new()
+                    };
+                    acc.record_wof_measured(
+                        entry.eof,
+                        alloc,
+                        make_rel(&entry.name),
+                        fid,
+                        entry.mtime,
+                        method,
+                    );
+                }
+                Ok(None) => {
+                    if entry.file_id != 0 {
+                        acc.upserts.push((
+                            entry.file_id,
+                            crate::store::WofCacheEntry {
+                                logical: entry.eof,
+                                mtime: entry.mtime,
+                                ctime: entry.ctime,
+                                method: None,
+                                allocated: entry.eof,
+                            },
+                        ));
+                        acc.seen_cache_fids.push(entry.file_id);
+                    }
+                    acc.allocated += u128::from(entry.eof);
+                    if is_eligible {
+                        acc.record_candidate(full, make_rel(&entry.name), entry.eof, entry.mtime);
+                    }
+                }
+                Err(_) => {
+                    if is_eligible {
+                        acc.incomplete = true;
+                    } else {
+                        acc.allocated += u128::from(entry.eof);
+                    }
+                }
+            }
+        } else {
+            acc.allocated += u128::from(entry.eof);
+            if is_eligible {
+                acc.record_candidate(
+                    dir.join(&entry.name),
+                    make_rel(&entry.name),
+                    entry.eof,
+                    entry.mtime,
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn inspect_with_cache(
+    path: &Path,
+    excluded: &[String],
+    validator: Option<&crate::engine::ScanRootValidator>,
+    wof_cache: Option<&HashMap<i64, crate::store::WofCacheEntry>>,
+    is_hdd: bool,
+    intra_threads: usize,
+    cancel: Option<&AtomicBool>,
+) -> InspectOutcome {
     let (vol_serial, id) =
         dir_volume_and_id(path).unwrap_or_else(|| (0, path.to_string_lossy().into_owned()));
     let mut g = Game {
@@ -323,207 +725,194 @@ pub fn inspect_with_exclusions_cancel(
             .unwrap_or_default(),
         ..Default::default()
     };
-    let check_path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
-    if let Err(err) = crate::engine::check_root(&check_path) {
-        g.block_reason = Some(err.to_string());
+    if let Some(v) = validator {
+        if let Err(err) = v.check_canonical(path) {
+            g.block_reason = Some(err.to_owned());
+        }
+    } else {
+        let check_path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        if let Err(err) = crate::engine::check_root(&check_path) {
+            g.block_reason = Some(err.to_string());
+        }
     }
 
+    let mut acc = WalkAcc::default();
     let mut seen_fids: HashSet<i64> = HashSet::new();
-    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(path.to_owned(), PathBuf::new())];
-    let mut dir_buf = vec![0u64; 8192]; // 64 KiB aligned buffer reused across directories
+    let mut queue: VecDeque<(PathBuf, PathBuf, bool)> = VecDeque::new();
+    queue.push_back((path.to_owned(), PathBuf::new(), false));
+    let mut dir_buf = vec![0u64; 8192]; // 64 KiB aligned buffer
+    let mut local_subdirs = Vec::new();
+    let use_parallel_ssd = !is_hdd && intra_threads > 1;
+    let mut warm_dirs = 0usize;
 
-    while let Some((dir, rel_dir)) = stack.pop() {
+    // Seed pass (or full walk for HDD / single-threaded mode).
+    while let Some((dir, rel_dir, dir_excluded)) = queue.pop_front() {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            g.incomplete = true;
-            return g;
+            acc.incomplete = true;
+            break;
         }
-        let entries = match read_dir_fast(&dir, &mut dir_buf) {
-            DirReadOutcome::Entries(list) => list,
-            DirReadOutcome::UnsupportedFs => {
-                // Non-NTFS fallback (e.g. exFAT/FAT32): use std::fs::read_dir without File::open
-                match fs::read_dir(&dir) {
-                    Ok(rd) => {
-                        let mut fallback = Vec::new();
-                        for item in rd {
-                            let Ok(e) = item else {
-                                g.incomplete = true;
-                                continue;
-                            };
-                            let Ok(m) = e.path().symlink_metadata() else {
-                                g.incomplete = true;
-                                continue;
-                            };
-                            fallback.push(FastDirEntry {
-                                name: e.file_name(),
-                                attributes: m.file_attributes(),
-                                eof: m.len(),
-                                alloc: m.len(),
-                                mtime: m.last_write_time() as i64,
-                                file_id: 0,
-                            });
-                        }
-                        fallback
-                    }
-                    Err(_) => {
-                        g.incomplete = true;
-                        continue;
-                    }
-                }
-            }
-            DirReadOutcome::Failed => {
-                g.incomplete = true;
-                continue;
-            }
+        acc.stats.dirs += 1;
+        let Some(entries) = read_dir_entries(&dir, &mut dir_buf, &mut acc.incomplete) else {
+            continue;
         };
-
-        for entry in entries {
-            let full = dir.join(&entry.name);
-            let rel = if rel_dir.as_os_str().is_empty() {
-                PathBuf::from(&entry.name)
-            } else {
-                rel_dir.join(&entry.name)
-            };
-            let attr = entry.attributes;
-            let is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
-
-            if is_dir {
-                if (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SPARSE_FILE)) != 0 {
-                    g.incomplete = true;
-                    continue;
+        let keep_mask: Vec<bool> = entries
+            .iter()
+            .map(|e| {
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+                if (e.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    true
+                } else {
+                    e.file_id == 0 || seen_fids.insert(e.file_id)
                 }
-                stack.push((full, rel));
-                continue;
-            }
+            })
+            .collect();
+        local_subdirs.clear();
+        process_dir_entries(
+            &dir,
+            &rel_dir,
+            dir_excluded,
+            entries,
+            Some(&keep_mask),
+            vol_serial,
+            excluded,
+            wof_cache,
+            &mut acc,
+            &mut local_subdirs,
+        );
+        for sub in local_subdirs.drain(..) {
+            queue.push_back(sub);
+        }
+        warm_dirs += 1;
+        if use_parallel_ssd && queue.len() >= intra_threads * 2 && warm_dirs >= 2 {
+            break;
+        }
+    }
 
-            // Hardlink deduplication via NTFS FileId without opening any file.
-            if entry.file_id != 0 && !seen_fids.insert(entry.file_id) {
-                continue;
-            }
+    // Intra-game parallel subtree walk on SSD when a game has plenty of remaining subdirectories.
+    if use_parallel_ssd && !queue.is_empty() && !cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        struct SharedQueue {
+            q: VecDeque<(PathBuf, PathBuf, bool)>,
+            active: usize,
+        }
+        let sq = Mutex::new(SharedQueue {
+            q: queue,
+            active: 0,
+        });
+        let cv = Condvar::new();
+        let shared_fids = Mutex::new(seen_fids);
+        let merged = Mutex::new(acc);
 
-            // Explicit reparse/sparse attribute on a file (junction/symlink/sparse/unmasked WOF)
-            if (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SPARSE_FILE)) != 0 {
-                if (attr & FILE_ATTRIBUTE_OFFLINE) == 0
-                    && let Ok(Some(method)) = crate::compact::probe(&full)
-                {
-                    let fid = if entry.file_id != 0 {
-                        format_fid(vol_serial, entry.file_id)
-                    } else {
-                        String::new()
-                    };
-                    g.record_wof(&full, entry.eof, rel, fid, entry.mtime, method);
-                    g.size += u128::from(entry.eof);
-                    continue;
-                }
-                g.incomplete = true;
-                continue;
-            }
-
-            // DirectStorage hint check (before size/eligibility filters, matching h01_evidence)
-            if entry.name.to_str().is_some_and(|n| {
-                ["dstorage.dll", "dstoragecore.dll"]
-                    .iter()
-                    .any(|h| n.eq_ignore_ascii_case(h))
-            }) {
-                g.hints.push(rel.display().to_string());
-            }
-
-            g.size += u128::from(entry.eof);
-
-            // Offline cloud files: count logical size only, never probe or trigger hydration.
-            if (attr & FILE_ATTRIBUTE_OFFLINE) != 0 {
-                g.allocated += u128::from(entry.eof);
-                continue;
-            }
-
-            // Zero-syscall WOF pre-filter: on NTFS, every WOF FILE external-backing file
-            // stores compressed bytes in `:WofCompressedData:$DATA` with default stream
-            // `AllocationSize == 0 < EndOfFile`, whereas plain files always have `alloc >= eof`.
-            let maybe_wof = entry.alloc < entry.eof;
-            let is_eligible = crate::engine::ordinary(attr)
-                && crate::engine::eligible_with_exclusions(&rel, entry.eof, excluded);
-
-            if maybe_wof {
-                match crate::compact::probe(&full) {
-                    Ok(Some(method)) => {
-                        let fid = if entry.file_id != 0 {
-                            format_fid(vol_serial, entry.file_id)
-                        } else {
-                            String::new()
+        std::thread::scope(|scope| {
+            for _ in 0..intra_threads {
+                scope.spawn(|| {
+                    let mut buf = vec![0u64; 8192];
+                    let mut local = WalkAcc::default();
+                    let mut subs = Vec::new();
+                    let mut mask = Vec::new();
+                    loop {
+                        let task = {
+                            let mut st = sq.lock().unwrap();
+                            loop {
+                                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                                    return;
+                                }
+                                if let Some(item) = st.q.pop_front() {
+                                    st.active += 1;
+                                    break Some(item);
+                                }
+                                if st.active == 0 {
+                                    break None;
+                                }
+                                st = cv.wait(st).unwrap();
+                            }
                         };
-                        g.record_wof(&full, entry.eof, rel, fid, entry.mtime, method);
-                    }
-                    Ok(None) => {
-                        g.allocated += u128::from(entry.eof);
-                        if is_eligible {
-                            g.record_candidate(full, rel, entry.eof, entry.mtime);
+                        let Some((dir, rel_dir, dir_excluded)) = task else {
+                            break;
+                        };
+                        local.stats.dirs += 1;
+                        if let Some(entries) = read_dir_entries(&dir, &mut buf, &mut local.incomplete)
+                        {
+                            // Batch FileId deduplication ONCE per directory (zero per-file lock contention).
+                            mask.clear();
+                            mask.reserve(entries.len());
+                            {
+                                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+                                let mut fids = shared_fids.lock().unwrap();
+                                for e in &entries {
+                                    if (e.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                                        mask.push(true);
+                                    } else {
+                                        mask.push(e.file_id == 0 || fids.insert(e.file_id));
+                                    }
+                                }
+                            }
+                            subs.clear();
+                            process_dir_entries(
+                                &dir,
+                                &rel_dir,
+                                dir_excluded,
+                                entries,
+                                Some(&mask),
+                                vol_serial,
+                                excluded,
+                                wof_cache,
+                                &mut local,
+                                &mut subs,
+                            );
+                        }
+                        let mut st = sq.lock().unwrap();
+                        let added = !subs.is_empty();
+                        for sub in subs.drain(..) {
+                            st.q.push_back(sub);
+                        }
+                        st.active = st.active.saturating_sub(1);
+                        if added || (st.q.is_empty() && st.active == 0) {
+                            cv.notify_all();
                         }
                     }
-                    Err(_) => {
-                        if is_eligible {
-                            g.incomplete = true;
-                        } else {
-                            g.allocated += u128::from(entry.eof);
-                        }
-                    }
-                }
-            } else {
-                g.allocated += u128::from(entry.eof);
-                if is_eligible {
-                    g.record_candidate(full, rel, entry.eof, entry.mtime);
-                }
+                    merged.lock().unwrap().merge(local);
+                });
+            }
+        });
+        acc = merged.into_inner().unwrap();
+    }
+
+    // Compute stale wof_cache fids ONLY when walk completed cleanly and fewer cached fids were seen.
+    let mut stale_fids = Vec::new();
+    if !acc.incomplete
+        && let Some(prev) = wof_cache
+        && !prev.is_empty()
+        && acc.seen_cache_fids.len() < prev.len()
+    {
+        let seen_set: HashSet<i64> = acc.seen_cache_fids.iter().copied().collect();
+        for &fid in prev.keys() {
+            if !seen_set.contains(&fid) {
+                stale_fids.push(fid);
             }
         }
     }
-    g
-}
 
-impl Game {
-    fn record_candidate(&mut self, path: PathBuf, rel: PathBuf, logical: u64, mtime: i64) {
-        self.eligible += u128::from(logical);
-        self.candidates += 1;
-        if logical >= 1_048_576
-            && (self.samples.len() < 8 || logical > self.samples.last().map_or(0, |x| x.0))
-        {
-            self.samples.push((logical, path.clone()));
-            self.samples.sort_unstable_by(|a, b| b.cmp(a));
-            self.samples.truncate(8);
-        }
-        self.candidate_list.push(crate::estimate::Candidate {
-            path,
-            rel: rel.display().to_string(),
-            logical,
-            mtime,
-            wof: false,
-        });
-    }
+    acc.hints.sort();
+    g.size = acc.size;
+    g.allocated = acc.allocated;
+    g.saved = acc.saved;
+    g.wof_logical = acc.wof_logical;
+    g.wof = acc.wof;
+    g.eligible = acc.eligible;
+    g.candidates = acc.candidates;
+    g.incomplete = acc.incomplete;
+    g.wof_files = acc.wof_files;
+    g.samples = acc.samples;
+    g.candidate_list = Arc::new(acc.candidate_list);
+    g.hints = acc.hints;
 
-    fn record_wof(
-        &mut self,
-        p: &Path,
-        logical: u64,
-        rel: PathBuf,
-        fid: String,
-        mtime: i64,
-        method: &'static str,
-    ) {
-        self.wof += 1;
-        self.wof_logical += u128::from(logical);
-        let alloc = crate::compact::allocation(p);
-        if let Some(a) = alloc {
-            self.allocated += u128::from(a);
-        }
-        if let Some(s) = crate::metrics::saved(logical, alloc, true) {
-            self.saved += u128::from(s);
-        } else {
-            self.incomplete = true;
-        }
-        self.wof_files.push(WofEntry {
-            rel,
-            fid,
-            logical,
-            mtime,
-            method,
-        });
+    InspectOutcome {
+        game: g,
+        wof_delta: crate::store::WofCacheDelta {
+            upserts: acc.upserts,
+            stale_fids,
+        },
+        stats: acc.stats,
     }
 }
 
@@ -664,19 +1053,112 @@ impl Game {
 
     #[cfg(test)]
     pub fn analyze(&mut self) {
-        self.analyze_with("XPRESS8K", &std::sync::atomic::AtomicBool::new(false));
+        self.analyze_with("XPRESS8K", 8, &std::sync::atomic::AtomicBool::new(false));
     }
 
-    pub fn analyze_with(&mut self, method: &'static str, cancel: &std::sync::atomic::AtomicBool) {
+    #[cfg(test)]
+    pub fn analyze_with(
+        &mut self,
+        method: &'static str,
+        max_samples: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) {
         self.covered = 0;
         self.estimate = None;
         if !self.ready() {
             return;
         }
-        if let Some(res) = crate::estimate::analyze_candidates(&self.candidate_list, method, cancel)
-        {
+        if let Some(res) = crate::estimate::analyze_candidates(
+            &self.path,
+            &self.candidate_list,
+            method,
+            max_samples,
+            cancel,
+        ) {
             self.covered = res.covered;
             self.estimate = Some(res.potential);
         }
     }
+}
+
+#[test]
+#[ignore = "NTFS"]
+fn os_wof_single_handle_and_cache() {
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    // Create 60 WOF files across 6 subdirs to test both intra-game SSD parallel walk & WOF cache
+    let payload: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i / 17) ^ (i % 29)) as u8)
+        .collect();
+    let mut wof_paths = Vec::new();
+    for d in 0..6 {
+        let sub = root.join(format!("dir_{d}"));
+        fs::create_dir(&sub).unwrap();
+        for f in 0..10 {
+            let p = sub.join(format!("asset_{f:02}.pak"));
+            fs::write(&p, &payload).unwrap();
+            let fh = fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&p)
+                .unwrap();
+            crate::engine::apply_wof_handle(&fh, Some("XPRESS8K")).unwrap();
+            wof_paths.push(p);
+        }
+    }
+
+    // Verify single-handle probe_and_alloc matches legacy probe + allocation byte-for-byte
+    let first = &wof_paths[0];
+    let (m_fast, a_fast) = crate::compact::probe_and_alloc(first).unwrap().unwrap();
+    assert_eq!(m_fast, crate::compact::probe(first).unwrap().unwrap());
+    assert_eq!(a_fast, crate::compact::allocation(first));
+
+    // Pass 1 (cold): all 60 WOF files probed, cache populated
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    crate::store::migrate(&mut db).unwrap();
+    let cold = inspect_with_cache(&root, &[], None, None, false, 4, None);
+    assert_eq!(cold.game.wof, 60);
+    assert_eq!(cold.stats.wof_cache_hits, 0);
+    assert_eq!(cold.stats.wof_cache_misses, 60);
+    assert_eq!(cold.wof_delta.upserts.len(), 60);
+    assert!(!cold.game.incomplete);
+
+    let gid = cold.game.id.clone();
+    crate::store::save_scan_batch(
+        &mut db,
+        std::slice::from_ref(&cold.game),
+        &[(gid.clone(), cold.wof_delta)],
+        1,
+        false,
+    )
+    .unwrap();
+
+    // Pass 2 (warm): 100% cache hit, 0 WOF probe misses, identical metrics!
+    let cache = crate::store::load_all_wof_cache(&db);
+    let warm = inspect_with_cache(&root, &[], None, cache.get(&gid), false, 4, None);
+    assert_eq!(warm.game.wof, 60);
+    assert_eq!(warm.game.saved, cold.game.saved);
+    assert_eq!(warm.game.allocated, cold.game.allocated);
+    assert_eq!(warm.stats.wof_cache_hits, 60);
+    assert_eq!(warm.stats.wof_cache_misses, 0);
+    assert!(warm.wof_delta.upserts.is_empty());
+    assert!(warm.wof_delta.stale_fids.is_empty());
+
+    // Pass 3: decompress 1 file -> ChangeTime + AllocationSize change immediately invalidates it
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    {
+        let fh = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(first)
+            .unwrap();
+        crate::engine::apply_wof_handle(&fh, None).unwrap();
+    }
+    let after = inspect_with_cache(&root, &[], None, cache.get(&gid), false, 4, None);
+    assert_eq!(after.game.wof, 59);
+    assert_eq!(after.game.candidates, 1);
+    assert_eq!(after.stats.wof_cache_hits, 59);
+    assert_eq!(after.stats.wof_cache_misses, 0);
+    assert_eq!(after.wof_delta.stale_fids.len(), 1);
 }

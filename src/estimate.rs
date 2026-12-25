@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -30,7 +30,6 @@ pub type GroupKey = (String, SizeClass);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
-    pub path: PathBuf,
     pub rel: String,
     pub logical: u64,
     pub mtime: i64,
@@ -39,14 +38,17 @@ pub struct Candidate {
 
 impl Candidate {
     pub fn group(&self) -> GroupKey {
-        let ext = self
-            .path
+        let ext = Path::new(&self.rel)
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
         (ext, SizeClass::of(self.logical))
     }
+}
+
+pub fn has_sampleable_candidate(candidates: &[Candidate]) -> bool {
+    candidates.iter().any(|c| !c.wof && c.logical >= (1 << 20))
 }
 
 /// Deterministic stratified selection of up to `limit` (default 8) non-WOF candidates >= 1 MiB,
@@ -160,25 +162,60 @@ pub fn fingerprint(candidates: &[Candidate]) -> String {
     format!("{hash:016x}")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheLookup {
+    Hit(EstimateResult),
+    Unmeasurable,
+    Miss,
+}
+
+pub fn load_cache_status(
+    db: &Connection,
+    game: &str,
+    fp: &str,
+    method: &str,
+) -> rusqlite::Result<CacheLookup> {
+    let row: Option<(i64, i64)> = db
+        .query_row(
+            "SELECT covered, estimate FROM samples WHERE game=? AND fingerprint=? AND method=?",
+            params![game, fp, method],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((c, _)) if c < 0 => CacheLookup::Unmeasurable,
+        Some((covered, estimate)) => CacheLookup::Hit(EstimateResult {
+            covered: u128::try_from(covered).unwrap_or(0),
+            potential: u128::try_from(estimate).unwrap_or(0),
+        }),
+        None => CacheLookup::Miss,
+    })
+}
+
+#[cfg(test)]
 pub fn load_cache(
     db: &Connection,
     game: &str,
     fp: &str,
     method: &str,
 ) -> rusqlite::Result<Option<EstimateResult>> {
-    db.query_row(
-        "SELECT covered, estimate FROM samples WHERE game=? AND fingerprint=? AND method=?",
+    match load_cache_status(db, game, fp, method)? {
+        CacheLookup::Hit(res) => Ok(Some(res)),
+        CacheLookup::Unmeasurable | CacheLookup::Miss => Ok(None),
+    }
+}
+
+pub fn save_unmeasurable(
+    db: &Connection,
+    game: &str,
+    fp: &str,
+    method: &str,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO samples(game,fingerprint,method,covered,estimate) VALUES(?,?,?,-1,0)",
         params![game, fp, method],
-        |r| {
-            let covered: i64 = r.get(0)?;
-            let estimate: i64 = r.get(1)?;
-            Ok(EstimateResult {
-                covered: u128::try_from(covered).unwrap_or(0),
-                potential: u128::try_from(estimate).unwrap_or(0),
-            })
-        },
-    )
-    .optional()
+    )?;
+    Ok(())
 }
 
 pub fn save_cache(
@@ -215,36 +252,36 @@ pub fn idle_deferred() -> Option<&'static str> {
     None
 }
 
-pub fn analyze_candidates(
+pub fn analyze_candidates_in_dir(
+    root: &Path,
     candidates: &[Candidate],
     method: &'static str,
+    max_samples: usize,
     cancel: &AtomicBool,
+    scratch_root: &Path,
 ) -> Option<EstimateResult> {
-    let picks = select_samples(candidates, 8);
+    let picks = select_samples(candidates, max_samples.max(1));
     if picks.is_empty() {
         return None;
     }
-    let Ok(scratch) = crate::compact::scratch_dir() else {
-        return None;
-    };
-    let mut outcomes = Vec::new();
+    let sample_bytes = crate::compact::ESTIMATE_SAMPLE_BYTES as u64;
+    let mut outcomes = Vec::with_capacity(picks.len());
     for pick in picks {
         if cancel.load(Ordering::Acquire) {
-            let _ = scratch.close();
             return None;
         }
+        let full = root.join(&pick.rel);
         if let Ok(measured) =
-            crate::compact::samples_for_estimate(&pick.path, &[method], cancel, scratch.path())
+            crate::compact::samples_for_estimate(&full, &[method], cancel, scratch_root)
             && let Some(m) = measured.first()
         {
             outcomes.push(SampleOutcome {
                 group: pick.group(),
-                before: 1 << 20,
+                before: sample_bytes,
                 after: u64::from(m.size),
             });
         }
     }
-    let _ = scratch.close();
     if outcomes.is_empty() {
         return None;
     }
@@ -253,12 +290,37 @@ pub fn analyze_candidates(
 }
 
 #[cfg(test)]
+pub fn analyze_candidates(
+    root: &Path,
+    candidates: &[Candidate],
+    method: &'static str,
+    max_samples: usize,
+    cancel: &AtomicBool,
+) -> Option<EstimateResult> {
+    if !has_sampleable_candidate(candidates) {
+        return None;
+    }
+    let Ok(scratch) = crate::compact::scratch_dir() else {
+        return None;
+    };
+    let res = analyze_candidates_in_dir(
+        root,
+        candidates,
+        method,
+        max_samples,
+        cancel,
+        scratch.path(),
+    );
+    let _ = scratch.close();
+    res
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn cand(rel: &str, logical: u64, mtime: i64, wof: bool) -> Candidate {
         Candidate {
-            path: PathBuf::from(rel),
             rel: rel.to_owned(),
             logical,
             mtime,
@@ -351,6 +413,16 @@ mod tests {
         let fp2 = fingerprint(&cands);
         assert_ne!(fp1, fp2);
         assert_eq!(load_cache(&db, "g1", &fp2, "XPRESS8K").unwrap(), None);
+        assert_eq!(
+            load_cache_status(&db, "g1", &fp2, "XPRESS8K").unwrap(),
+            CacheLookup::Miss
+        );
+        save_unmeasurable(&db, "g1", &fp2, "XPRESS8K").unwrap();
+        assert_eq!(load_cache(&db, "g1", &fp2, "XPRESS8K").unwrap(), None);
+        assert_eq!(
+            load_cache_status(&db, "g1", &fp2, "XPRESS8K").unwrap(),
+            CacheLookup::Unmeasurable
+        );
     }
 
     #[test]
@@ -360,7 +432,7 @@ mod tests {
         let game = crate::catalog::Game {
             id: "12345:0:6789".into(),
             title: "CachedGame".into(),
-            path: PathBuf::from(r"\\?\D:\Games\CachedGame"),
+            path: std::path::PathBuf::from(r"\\?\D:\Games\CachedGame"),
             aliases: vec!["Steam".into()],
             ..Default::default()
         };
