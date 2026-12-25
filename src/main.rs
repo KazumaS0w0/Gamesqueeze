@@ -4,6 +4,7 @@ mod compact;
 mod desktop;
 mod discovery;
 mod engine;
+mod estimate;
 mod metrics;
 mod monitor;
 mod performance;
@@ -75,9 +76,24 @@ fn wire_commands(ui: &AppWindow, data: Rc<RefCell<Vec<Game>>>) {
 fn render(ui: &AppWindow, data: &[Game], q: &str, scope: &str, ds: bool) {
     let map = totals(data.iter().map(|g| (g.drive.as_str(), g.size)));
     let max = map.values().copied().max().unwrap_or(1).max(1) as f32;
-    let saved: u128 = data.iter().map(|g| g.saved).sum();
-    let potential: u128 = data.iter().filter_map(|g| g.estimate).sum();
-    let coverage: u128 = data.iter().map(|g| g.covered).sum();
+    let scope_items: Vec<_> = data
+        .iter()
+        .map(|g| metrics::ScopeItem {
+            id: g.path.to_string_lossy().into_owned(),
+            drive: g.drive.clone(),
+            saved: g.saved,
+            offline: false,
+        })
+        .collect();
+    let active_scope = (!scope.is_empty()).then_some(scope);
+    let summary = metrics::aggregate_scope(&scope_items, active_scope);
+    let ready_estimates: Vec<_> = data
+        .iter()
+        .filter(|g| g.ready() && (scope.is_empty() || g.drive.eq_ignore_ascii_case(scope)))
+        .map(|g| g.estimate)
+        .collect();
+    let pot = metrics::summarize_potential(&ready_estimates);
+    let saved = summary.total_saved;
     ui.set_savings(
         if data.iter().any(|g| g.incomplete) {
             format!("{} *", iec(saved))
@@ -86,25 +102,11 @@ fn render(ui: &AppWindow, data: &[Game], q: &str, scope: &str, ds: bool) {
         }
         .into(),
     );
-    ui.set_potential(
-        if coverage == 0 {
-            "—".to_owned()
-        } else {
-            format!("≈ {}", iec(potential))
-        }
-        .into(),
-    );
-    ui.set_coverage(
-        if coverage == 0 {
-            "Belum dianalisis".to_owned()
-        } else {
-            format!("Dari {} aset", iec(coverage))
-        }
-        .into(),
-    );
-    ui.set_available(data.iter().filter(|g| g.ready()).count() as i32);
-    ui.set_total(iec(map.values().sum()).into());
-    ui.set_count(data.len() as i32);
+    ui.set_potential(pot.display.into());
+    ui.set_coverage(pot.coverage_label.into());
+    ui.set_available(ready_estimates.len() as i32);
+    ui.set_total(metrics::iec_opt(Some(map.values().sum())).into());
+    ui.set_count(summary.active_count as i32);
     ui.set_ds(data.iter().filter(|g| !g.hints.is_empty()).count() as i32);
     ui.set_drives(rows(
         map.into_iter()
@@ -186,6 +188,7 @@ fn render(ui: &AppWindow, data: &[Game], q: &str, scope: &str, ds: bool) {
     ui.set_games(rows(list));
 }
 fn main() -> Result<(), slint::PlatformError> {
+    compact::cleanup_stale_scratch();
     let silent = std::env::args_os().skip(1).any(|v| v == "--tray");
     let Some(instance) =
         desktop::instance(silent).map_err(|e| slint::PlatformError::Other(e.to_string()))?
@@ -413,7 +416,75 @@ fn main() -> Result<(), slint::PlatformError> {
     let library = data.clone();
     let analysis = data.clone();
     let w = ui.as_weak();
-    ui.on_analyze(move||{let Some(u)=w.upgrade() else{return};if u.get_busy(){return}u.set_busy(true);u.set_analyzing(true);let mut games=analysis.borrow().clone();let tx=analysis_tx.clone();let weak=u.as_weak();std::thread::spawn(move||{for game in &mut games{game.analyze();}let note="XPRESS8K · sampel 1 MiB dari maksimal 8 aset terbesar per game. Estimasi bukan jaminan.";if tx.send((games,note.into())).is_ok(){let _=weak.upgrade_in_event_loop(|u|{u.set_analyzing(false);u.invoke_ready();});}});});
+    let analysis_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_for_analyze = analysis_cancel.clone();
+    ui.on_analyze(move || {
+        let Some(u) = w.upgrade() else { return };
+        if u.get_busy() {
+            return;
+        }
+        if let Some(reason) = estimate::idle_deferred() {
+            u.set_notice(reason.into());
+            return;
+        }
+        u.set_busy(true);
+        u.set_analyzing(true);
+        let method = compact::MODES
+            .get(u.get_method() as usize)
+            .copied()
+            .unwrap_or("XPRESS8K");
+        let mut games = analysis.borrow().clone();
+        let tx = analysis_tx.clone();
+        let weak = u.as_weak();
+        let cancel = cancel_for_analyze.clone();
+        cancel.store(false, std::sync::atomic::Ordering::Release);
+        std::thread::spawn(move || {
+            let db = store::connect().ok();
+            for game in &mut games {
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                if !game.ready() {
+                    continue;
+                }
+                let fp = estimate::fingerprint(&game.candidate_list);
+                let gid = game.path.to_string_lossy().into_owned();
+                if let Some(db) = &db
+                    && let Ok(Some(cached)) = estimate::load_cache(db, &gid, &fp, method)
+                {
+                    game.covered = cached.covered;
+                    game.estimate = Some(cached.potential);
+                    continue;
+                }
+                game.analyze_with(method, &cancel);
+                if let (Some(db), Some(potential)) = (&db, game.estimate) {
+                    let _ = db.execute(
+                        "INSERT OR IGNORE INTO games(id,root,title,aliases,status) VALUES(?,?,?,'[]','local')",
+                        rusqlite::params![&gid, gid.as_bytes(), &game.title],
+                    );
+                    let _ = estimate::save_cache(
+                        db,
+                        &gid,
+                        &fp,
+                        method,
+                        estimate::EstimateResult {
+                            covered: game.covered,
+                            potential,
+                        },
+                    );
+                }
+            }
+            let note = format!(
+                "{method} · ≈ Estimasi sampel (maks 8 aset berbobot per ekstensi & ukuran). Bukan jaminan."
+            );
+            if tx.send((games, note)).is_ok() {
+                let _ = weak.upgrade_in_event_loop(|u| {
+                    u.set_analyzing(false);
+                    u.invoke_ready();
+                });
+            }
+        });
+    });
     ui.on_ready(move || {
         if let (Some(u), Ok((games, notice))) = (weak.upgrade(), rx.try_recv()) {
             data.replace(games);

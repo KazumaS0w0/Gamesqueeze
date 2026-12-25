@@ -61,6 +61,15 @@ pub(crate) fn probe(p: &Path) -> io::Result<Option<&'static str>> {
         .ok_or(io::Error::other("Unknown method"))
 }
 // Private: only call on a file created by us inside a scratch directory.
+pub(crate) fn arguments(p: &Path, method: Option<&str>) -> io::Result<[std::ffi::OsString; 4]> {
+    let (a, b) = match method {
+        Some(m) if MODES.contains(&m) => ("/C", format!("/EXE:{m}")),
+        None => ("/U", "/EXE".to_owned()),
+        _ => return Err(io::Error::other("Invalid algorithm")),
+    };
+    Ok([a.into(), b.into(), "/Q".into(), p.as_os_str().to_owned()])
+}
+
 fn apply(p: &Path, method: Option<&str>) -> io::Result<()> {
     let mut buf = [0u16; 512];
     let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
@@ -68,23 +77,32 @@ fn apply(p: &Path, method: Option<&str>) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let system = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
-    let mut cmd = std::process::Command::new(system.join("compact.exe"));
-    match method {
-        Some(m) if MODES.contains(&m) => {
-            cmd.arg("/C").arg(format!("/EXE:{m}"));
-        }
-        None => {
-            cmd.args(["/U", "/EXE"]);
-        }
-        _ => return Err(io::Error::other("Invalid algorithm")),
-    }
-    let out = cmd.arg("/Q").arg(p).creation_flags(0x08000000).output()?;
+    let args = arguments(p, method)?;
+    let out = std::process::Command::new(system.join("compact.exe"))
+        .args(args)
+        .creation_flags(0x08000000)
+        .output()?;
     if !out.status.success() {
         return Err(io::Error::other(
             String::from_utf8_lossy(&out.stderr).into_owned(),
         ));
     }
     Ok(())
+}
+
+#[test]
+fn c07_arguments() {
+    let p = Path::new(r"D:\Games\Ruang & ü\data.pak");
+    for m in MODES {
+        let a = arguments(p, Some(m)).unwrap();
+        assert_eq!(a[0], "/C");
+        assert_eq!(a[1], format!("/EXE:{m}").as_str());
+        assert_eq!(a[2], "/Q");
+        assert_eq!(a[3], p.as_os_str());
+    }
+    let u = arguments(p, None).unwrap();
+    assert_eq!(u, ["/U", "/EXE", "/Q", r"D:\Games\Ruang & ü\data.pak"]);
+    assert!(arguments(p, Some("INVALID")).is_err());
 }
 
 #[test]
@@ -133,7 +151,7 @@ pub fn samples(src: &Path, modes: &[&'static str]) -> io::Result<Vec<Measurement
     f.seek(SeekFrom::Start((m.len() - 1048576) / 2))?;
     let mut data = vec![0; 1048576];
     f.read_exact(&mut data)?;
-    let d = tempfile::tempdir()?;
+    let d = scratch_dir()?;
     let mut results = vec![];
     for &mode in modes {
         let file = d.path().join(format!("{mode}.bin"));
@@ -172,8 +190,68 @@ fn os_saved() {
 }
 
 pub fn allocation(path: &Path) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{GetLastError, NO_ERROR, SetLastError};
     let mut high = 0;
+    unsafe { SetLastError(NO_ERROR) };
     let low = unsafe { GetCompressedFileSizeW(wide(path).as_ptr(), &mut high) };
+    if low == u32::MAX && unsafe { GetLastError() } != NO_ERROR {
+        return None;
+    }
     let n = (u64::from(high) << 32) | u64::from(low);
-    (low != u32::MAX && n > 0).then_some(n)
+    (n > 0).then_some(n)
+}
+
+pub fn cleanup_stale_scratch() {
+    let base = std::env::temp_dir();
+    let Ok(entries) = std::fs::read_dir(&base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && s.starts_with("GameSqueeze-scratch-")
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+pub fn scratch_dir() -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("GameSqueeze-scratch-")
+        .tempdir()
+}
+
+#[test]
+#[ignore = "requires local NTFS"]
+fn os_allocation() {
+    use std::io::Write;
+    let t = scratch_dir().unwrap();
+    let p = t.path().join("alloc64m.bin");
+    {
+        let mut f = std::fs::File::create(&p).unwrap();
+        let chunk = vec![0x5Au8; 1 << 20];
+        for _ in 0..64 {
+            f.write_all(&chunk).unwrap();
+        }
+        f.sync_all().unwrap();
+    }
+    let alloc_before = allocation(&p).unwrap();
+    let free_before = crate::storage::capacity(&t.path().to_string_lossy())
+        .unwrap()
+        .1;
+    apply(&p, Some("LZX")).unwrap();
+    let alloc_after = allocation(&p).unwrap();
+    let free_after = crate::storage::capacity(&t.path().to_string_lossy())
+        .unwrap()
+        .1;
+    let alloc_drop = alloc_before.saturating_sub(alloc_after);
+    let free_gain = free_after.saturating_sub(free_before);
+    assert!(alloc_drop > (32 << 20), "alloc_drop={alloc_drop}");
+    assert!(free_gain > 0, "free_gain={free_gain}");
+    let diff = alloc_drop.abs_diff(free_gain);
+    assert!(
+        diff <= (4 << 20),
+        "alloc_drop={alloc_drop}, free_gain={free_gain}, diff={diff}"
+    );
 }

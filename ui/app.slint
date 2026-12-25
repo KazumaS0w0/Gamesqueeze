@@ -70,7 +70,7 @@ export component AppWindow inherits Window {
  in-out property<int> page:0; property<string> scope:""; in-out property<string> query:""; property<bool> onlyds:false; in-out property<int> theme <=> Theme.mode; in-out property<bool> reduce <=> Theme.reduce;in-out property<bool> minimize:true;in property<bool> autostart;in property<bool> supported;in property<string> problem;callback preference(int);callback exit-app();callback reveal();callback status();
  changed running=>{root.point="";root.status();}changed paused=>{root.status();}changed stopping=>{root.status();}changed progress=>{root.status();}
  in-out property<bool> reviewing; in-out property<bool> running; in-out property<bool> finished; in-out property<string> message; in property<float> progress;
- in-out property<bool> paused;in-out property<bool> stopping;property<int> method:2; property<Row> chosen;
+ in-out property<bool> paused;in-out property<bool> stopping;in-out property<int> method:2; property<Row> chosen;
  callback reorder(int,int);
  callback review(string,int); callback start(); callback control(int);
  property<length> metric-width:area.width < 740px ? 94px : 130px;

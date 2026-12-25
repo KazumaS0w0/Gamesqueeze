@@ -50,6 +50,7 @@ pub struct Game {
     pub managed: bool,
     pub restore: bool,
     pub samples: Vec<(u64, PathBuf)>,
+    pub candidate_list: Vec<crate::estimate::Candidate>,
     pub estimate: Option<u128>,
     pub covered: u128,
     pub eligible: u128,
@@ -125,6 +126,14 @@ pub fn inspect(path: &Path) -> Game {
                 match crate::compact::probe(&p) {
                     Ok(None) => {
                         g.eligible += m.len() as u128;
+                        let rel = p.strip_prefix(path).unwrap_or(&p).display().to_string();
+                        g.candidate_list.push(crate::estimate::Candidate {
+                            path: p.clone(),
+                            rel,
+                            logical: m.len(),
+                            mtime: m.last_write_time() as i64,
+                            wof: false,
+                        });
                         if m.len() >= 1048576 {
                             g.samples.push((m.len(), p.clone()));
                             g.samples.sort_unstable_by(|a, b| b.cmp(a));
@@ -151,10 +160,10 @@ pub fn inspect(path: &Path) -> Game {
 impl Game {
     fn record_wof(&mut self, p: &Path, logical: u64) {
         self.wof += 1;
-        if let Some(a) = crate::compact::allocation(p) {
-            self.saved += u128::from(logical.saturating_sub(a))
+        if let Some(s) = crate::metrics::saved(logical, crate::compact::allocation(p), true) {
+            self.saved += u128::from(s);
         } else {
-            self.incomplete = true
+            self.incomplete = true;
         }
     }
 }
@@ -180,20 +189,20 @@ impl Game {
             && self.hints.is_empty()
             && self.path.to_str().is_some()
     }
+    #[cfg(test)]
     pub fn analyze(&mut self) {
+        self.analyze_with("XPRESS8K", &std::sync::atomic::AtomicBool::new(false));
+    }
+    pub fn analyze_with(&mut self, method: &'static str, cancel: &std::sync::atomic::AtomicBool) {
         self.covered = 0;
         self.estimate = None;
         if !self.ready() {
             return;
         }
-        for (len, p) in &self.samples {
-            if let Ok(result) = crate::compact::samples(p, &["XPRESS8K"])
-                && let Some(crate::recommend::Measurement { size: n, .. }) = result.first()
-            {
-                self.covered += u128::from(*len);
-                *self.estimate.get_or_insert(0) +=
-                    u128::from(*len) * u128::from(1048576u32.saturating_sub(*n)) / 1048576;
-            }
+        if let Some(res) = crate::estimate::analyze_candidates(&self.candidate_list, method, cancel)
+        {
+            self.covered = res.covered;
+            self.estimate = Some(res.potential);
         }
     }
 }
