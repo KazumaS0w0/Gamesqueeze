@@ -1,0 +1,124 @@
+import { Theme } from "theme.slint";
+
+export struct CommandRow {
+    title: string,
+    subtitle: string,
+    page: int,
+}
+
+export struct Row {
+    saved-label: string,
+    estimate-label: string,
+    name: string,
+    meta: string,
+    size: string,
+    ratio: float,
+    saving: float,
+    potential-ratio: float,
+    tooltip: string,
+    detail: string,
+    key: string,
+    can: bool,
+    can-override: bool,
+    restore: bool,
+    selected: bool,
+}
+
+export struct Tile {
+    game: Row,
+    left: float,
+    top: float,
+    span: float,
+    depth: float,
+}
+
+export component Label inherits Text {
+    color: Theme.text;
+    font-size: 14px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Hint inherits Label {
+    color: Theme.muted;
+    font-size: 13px;
+}
+
+export component Panel inherits Rectangle {
+    background: Theme.panel;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.line;
+}
+
+export component Action inherits Rectangle {
+    in property <image> icon;
+    in property <string> caption;
+    in property <bool> primary;
+    in property <bool> selected;
+    in property <bool> busy;
+    in property <bool> compact: false;
+    callback run();
+
+    height: 40px;
+    border-radius: 8px;
+    opacity: busy ? 0.72 : 1;
+    background: t.pressed ? Theme.pressed
+        : primary ? (t.has-hover ? Theme.accent-hover : Theme.accent)
+        : selected ? Theme.selected
+        : t.has-hover ? Theme.hover
+        : Theme.control;
+    animate background { duration: Theme.reduce || Theme.system-reduce ? 0ms : (t.pressed ? 70ms : 100ms); }
+
+    if root.icon.width > 0: Image {
+        x: root.compact ? (parent.width - 18px) / 2 : 10px;
+        y: (parent.height - 18px) / 2;
+        width: 18px;
+        height: 18px;
+        source: root.icon;
+        colorize: root.selected ? Theme.selected-text : Theme.muted;
+    }
+
+    if !root.compact: Label {
+        x: root.icon.width > 0 ? 36px : 6px;
+        width: parent.width - self.x - 6px;
+        font-size: root.icon.width > 0 && parent.width < 150px ? 13px : 14px;
+        text: root.caption;
+        horizontal-alignment: root.icon.width > 0 ? left : center;
+        color: t.pressed ? #ffffff
+            : root.primary ? Theme.on-accent
+            : root.selected ? Theme.selected-text
+            : Theme.text;
+        font-weight: 600;
+    }
+
+    accessible-role: button;
+    accessible-label: root.caption;
+    accessible-action-default => {
+        if !root.busy {
+            root.run();
+        }
+    }
+
+    f := FocusScope {
+        enabled: !root.busy;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.run();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    border-width: f.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+
+    t := TouchArea {
+        enabled: !root.busy;
+        mouse-cursor: pointer;
+        clicked => {
+            root.run();
+        }
+    }
+}

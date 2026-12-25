@@ -711,14 +711,14 @@ fn run(
     control: &AtomicU8,
     progress: impl Fn(usize, usize),
 ) -> Result<usize> {
-    run_guarded(db, plan, control, &mut || Ok(()), progress)
+    run_guarded(db, plan, control, &mut || Ok(()), |n, t, _| progress(n, t))
 }
 fn run_guarded(
     db: &mut Connection,
     plan: Plan,
     control: &AtomicU8,
     gate: &mut dyn FnMut() -> Result<()>,
-    progress: impl Fn(usize, usize),
+    progress: impl Fn(usize, usize, i64),
 ) -> Result<usize> {
     let Plan {
         root,
@@ -795,10 +795,18 @@ fn run_guarded(
             if after.len() != item.len || identity(&f)? != item.id || probe(&item.path)? != method {
                 return Err("Verifikasi WOF gagal".into());
             }
+            let after_alloc = crate::compact::allocation(&item.path);
+            let file_delta = match (before, after_alloc) {
+                (Some(b), Some(a)) => i64::try_from(b)
+                    .ok()
+                    .and_then(|bi| i64::try_from(a).ok().map(|ai| bi - ai))
+                    .unwrap_or(0),
+                _ => 0,
+            };
             totals = totals.and_then(|(a, b)| {
                 Some((
                     a.checked_add(i64::try_from(before?).ok()?)?,
-                    b.checked_add(i64::try_from(crate::compact::allocation(&item.path)?).ok()?)?,
+                    b.checked_add(i64::try_from(after_alloc?).ok()?)?,
                 ))
             });
             let baseline = method.map(|m| {
@@ -829,7 +837,7 @@ fn run_guarded(
             )?;
             tx.commit()?;
             done_count += 1;
-            progress(idx + 1, items.len());
+            progress(idx + 1, items.len(), file_delta);
         }
         if !skipped && method.is_some() {
             let _ = crate::updates::record_baseline_build(db, &key);
@@ -1036,7 +1044,7 @@ fn os_batch() {
     let c = AtomicU8::new(0);
     let latest = std::cell::Cell::new(0u128);
     assert_eq!(
-        batch(&mut db, plans, &c, || Ok(()), |_, n, _| latest.set(n)).unwrap(),
+        batch(&mut db, plans, &c, || Ok(()), |_, n, _, _| latest.set(n)).unwrap(),
         2
     );
     assert_eq!(latest.get(), 2 * 1048576);
@@ -1056,9 +1064,10 @@ pub fn batch(
     plans: impl IntoIterator<Item = Plan>,
     ctrl: &AtomicU8,
     mut gate: impl FnMut() -> Result<()>,
-    notify: impl Fn(usize, u128, usize),
+    notify: impl Fn(usize, u128, usize, i128),
 ) -> Result<usize> {
     let bytes = std::cell::Cell::new(0u128);
+    let saved_total = std::cell::Cell::new(0i128);
     let mut done = 0;
     let mut failures = Vec::new();
     for (index, plan) in plans.into_iter().enumerate() {
@@ -1067,10 +1076,11 @@ pub fn batch(
         }
         let title = plan.title();
         let lengths: Vec<_> = plan.items.iter().map(|item| u128::from(item.len)).collect();
-        notify(done, bytes.get(), index);
-        match run_guarded(db, plan, ctrl, &mut gate, |n, _| {
+        notify(done, bytes.get(), index, saved_total.get());
+        match run_guarded(db, plan, ctrl, &mut gate, |n, _, delta| {
             bytes.set(bytes.get() + lengths[n - 1]);
-            notify(done + n, bytes.get(), index)
+            saved_total.set(saved_total.get() + i128::from(delta));
+            notify(done + n, bytes.get(), index, saved_total.get())
         }) {
             Ok(n) => done += n,
             Err(e) if ctrl.load(Ordering::Acquire) == 2 => return Err(e),

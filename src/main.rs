@@ -142,6 +142,11 @@ fn render(
                     .filter(|g| g.drive == name)
                     .map(|g| g.saved)
                     .sum();
+                let drv_alloc: u128 = active_data
+                    .iter()
+                    .filter(|g| g.drive == name)
+                    .map(|g| g.allocated)
+                    .sum();
                 let drv_pot: u128 = active_data
                     .iter()
                     .filter(|g| g.drive == name)
@@ -150,6 +155,11 @@ fn render(
                 let drv_has_pot = active_data
                     .iter()
                     .any(|g| g.drive == name && g.estimate.is_some());
+                let pot_str = if drv_has_pot {
+                    format!("≈ {}", iec(drv_pot))
+                } else {
+                    "Belum dianalisis".into()
+                };
                 Row {
                     name: name.into(),
                     meta: format!(
@@ -163,6 +173,14 @@ fn render(
                     )
                     .into(),
                     saving: drv_saved as f32 / max,
+                    potential_ratio: drv_pot as f32 / max,
+                    tooltip: format!(
+                        "{name}  ·  Asli {}  ·  Di disk {}  ·  Hemat {}  ·  Potensi {pot_str}",
+                        iec(n),
+                        iec(drv_alloc),
+                        iec(drv_saved)
+                    )
+                    .into(),
                     size: iec(n).into(),
                     ratio: n as f32 / max,
                     ..Default::default()
@@ -292,6 +310,8 @@ fn render(
             Row {
                 key: key_str.as_str().into(),
                 saving: g.saved as f32 / largest,
+                potential_ratio: g.estimate.unwrap_or(0) as f32 / largest,
+                tooltip: String::new().into(),
                 can: g.ready(),
                 can_override: g.ready_ignoring_ds() && !g.ready(),
                 restore: g.restore,
@@ -417,6 +437,54 @@ fn render(
     }
     ui.set_games(rows(list));
 }
+fn trend_bars(slice: &[store::TrendDay]) -> ModelRc<Row> {
+    let peak = slice
+        .iter()
+        .filter_map(|v| v.net)
+        .map(i64::unsigned_abs)
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    rows(
+        slice
+            .iter()
+            .map(|day| {
+                let tooltip = if !day.has_jobs {
+                    "Tidak ada aktivitas".into()
+                } else {
+                    match day.net {
+                        None => "Data tidak lengkap (parsial)".into(),
+                        Some(n) => format!(
+                            "Dihemat {} · Terpakai {} · Bersih {}{}",
+                            iec(day.saved.max(0) as u128),
+                            iec(day.restored.max(0) as u128),
+                            if n >= 0 { "+" } else { "−" },
+                            iec(n.unsigned_abs() as u128)
+                        ),
+                    }
+                };
+                Row {
+                    name: day.date.as_str().into(),
+                    meta: tooltip.as_str().into(),
+                    tooltip: tooltip.into(),
+                    ratio: day.net.unwrap_or_default() as f32 / peak,
+                    can: day.net.is_some(),
+                    ..Default::default()
+                }
+            })
+            .collect(),
+    )
+}
+
+fn refresh_trends(ui: &AppWindow, scope: &str) {
+    let drv = (!scope.is_empty()).then_some(scope);
+    if let Ok((has_any, days)) = store::connect().and_then(|db| store::trend_for_drive(&db, drv)) {
+        ui.set_has_history(has_any);
+        ui.set_week(trend_bars(&days[days.len().saturating_sub(7)..]));
+        ui.set_month(trend_bars(&days));
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let portable = std::env::args_os().skip(1).any(|v| v == "--portable")
         || std::env::current_exe()
@@ -444,7 +512,10 @@ fn main() -> Result<(), slint::PlatformError> {
     let sel_filter = selected.clone();
     ui.on_filter(move |q, scope, ds| {
         if let Some(u) = weak.upgrade() {
-            render(&u, &cache.borrow(), &q, &scope, ds, &sel_filter.borrow())
+            render(&u, &cache.borrow(), &q, &scope, ds, &sel_filter.borrow());
+            if u.get_page() == 0 || u.get_page() == 1 {
+                refresh_trends(&u, &scope);
+            }
         }
     });
     let weak = ui.as_weak();
@@ -579,40 +650,13 @@ fn main() -> Result<(), slint::PlatformError> {
                     });
                 }
             }
-            if let Ok(days) = store::connect().and_then(|db| store::trend(&db)) {
+            if let Ok((has_any, days)) =
+                store::connect().and_then(|db| store::trend_for_drive(&db, None))
+            {
                 let _ = weak.upgrade_in_event_loop(move |u| {
-                    let bars = |slice: &[(String, Option<i64>)]| {
-                        let peak = slice
-                            .iter()
-                            .filter_map(|v| v.1)
-                            .map(i64::unsigned_abs)
-                            .max()
-                            .unwrap_or(1)
-                            .max(1) as f32;
-                        rows(
-                            slice
-                                .iter()
-                                .map(|(date, delta)| Row {
-                                    name: date.as_str().into(),
-                                    meta: match delta {
-                                        None => "Data tidak lengkap".into(),
-                                        Some(0) => "0 B bersih".into(),
-                                        Some(n) => format!(
-                                            "{} {}",
-                                            if *n > 0 { "Hemat" } else { "Terpakai" },
-                                            iec(n.unsigned_abs().into())
-                                        )
-                                        .into(),
-                                    },
-                                    ratio: delta.unwrap_or_default() as f32 / peak,
-                                    can: delta.is_some(),
-                                    ..Default::default()
-                                })
-                                .collect(),
-                        )
-                    };
-                    u.set_week(bars(&days[days.len().saturating_sub(7)..]));
-                    u.set_month(bars(&days));
+                    u.set_has_history(has_any);
+                    u.set_week(trend_bars(&days[days.len().saturating_sub(7)..]));
+                    u.set_month(trend_bars(&days));
                 });
             }
             if let Ok(history) = store::connect().and_then(|db| store::history(&db)) {
@@ -1035,17 +1079,22 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
     let weak_hist = ui.as_weak();
-    ui.on_filter_history(move |flt| {
+    ui.on_filter_history(move |flt, date_filter| {
         let Some(u) = weak_hist.upgrade() else { return };
+        let date_str = date_filter.to_string();
         if let Ok(history) = store::connect().and_then(|db| store::history(&db)) {
             u.set_history(rows(
                 history
                     .into_iter()
-                    .filter(|h| match flt {
-                        1 => h.state == "Selesai",
-                        2 => h.state == "Parsial",
-                        3 => h.state == "Terhenti" || h.state == "Terputus",
-                        _ => true,
+                    .filter(|h| {
+                        let st_ok = match flt {
+                            1 => h.state == "Selesai",
+                            2 => h.state == "Parsial",
+                            3 => h.state == "Terhenti" || h.state == "Terputus",
+                            _ => true,
+                        };
+                        let date_ok = date_str.is_empty() || h.summary.starts_with(&date_str);
+                        st_ok && date_ok
                     })
                     .map(|h| Row {
                         key: h.id.to_string().into(),
@@ -1229,7 +1278,8 @@ fn main() -> Result<(), slint::PlatformError> {
      let Some(u)=weak.upgrade() else{return};if u.get_busy(){return}
      let method=if index==-1{None}else{let Some(m)=compact::MODES.get(index as usize)else{return};Some(*m)};
      let data=library.borrow();let all=key.is_empty();let updates_only=key.as_str()=="__updates__";
-     let targets=data.iter().filter(|g|if updates_only{g.ready() && (g.update_info.has_candidates() || g.managed)}else if all{g.ready()}else{g.path.to_str()==Some(key.as_str())}).map(|g|(g.title.clone(),g.path.clone(),g.update_info.last_method.clone())).collect::<Vec<_>>();
+     let drive_prefix = key.as_str().strip_prefix("__drive__:");
+     let targets=data.iter().filter(|g|if updates_only{g.ready() && (g.update_info.has_candidates() || g.managed)}else if let Some(drv) = drive_prefix {g.ready() && g.drive.eq_ignore_ascii_case(drv)}else if all{g.ready()}else{g.path.to_str()==Some(key.as_str())}).map(|g|(g.title.clone(),g.path.clone(),g.update_info.last_method.clone())).collect::<Vec<_>>();
      let excluded=data.len().saturating_sub(targets.len());
      let slot=slot.clone();let weak=u.as_weak();u.set_busy(true);u.set_message("Memeriksa aset dan ruang kosong…".into());
      std::thread::spawn(move||{
@@ -1286,6 +1336,7 @@ fn main() -> Result<(), slint::PlatformError> {
         u.set_eta("—".into());
         u.set_chart(rows(vec![]));
         u.set_bytes(iec(volume).into());
+        u.set_verified_saved("0 B".into());
         u.set_success(false);
         u.set_page(9);
         u.set_job_text("Memeriksa ulang…".into());
@@ -1322,22 +1373,36 @@ fn main() -> Result<(), slint::PlatformError> {
                         let _ = weak.upgrade_in_event_loop(move |u| u.set_gaming_wait(waiting));
                     })
                 };
-                engine::batch(&mut db, plan, &control, gate, |done, bytes, index| {
-                    if index != previous.replace(index)
-                        || done == total
-                        || last.get().elapsed().as_millis() >= 100
-                    {
-                        last.set(std::time::Instant::now());
-                        let _ = tx.send(bytes);
-                        let _ = weak.upgrade_in_event_loop(move |u| {
-                            u.invoke_record();
-                            u.set_current(index as i32);
-                            u.set_progress(bytes as f32 / volume.max(1) as f32);
-                            u.set_bytes(format!("{} / {}", iec(bytes), iec(volume)).into());
-                            u.set_job_text(format!("{done} / {total} file terverifikasi").into());
-                        });
-                    }
-                })
+                engine::batch(
+                    &mut db,
+                    plan,
+                    &control,
+                    gate,
+                    |done, bytes, index, saved_delta| {
+                        if index != previous.replace(index)
+                            || done == total
+                            || last.get().elapsed().as_millis() >= 100
+                        {
+                            last.set(std::time::Instant::now());
+                            let _ = tx.send(bytes);
+                            let saved_str = if saved_delta >= 0 {
+                                iec(saved_delta as u128)
+                            } else {
+                                format!("−{}", iec(saved_delta.unsigned_abs()))
+                            };
+                            let _ = weak.upgrade_in_event_loop(move |u| {
+                                u.invoke_record();
+                                u.set_current(index as i32);
+                                u.set_progress(bytes as f32 / volume.max(1) as f32);
+                                u.set_bytes(format!("{} / {}", iec(bytes), iec(volume)).into());
+                                u.set_verified_saved(saved_str.into());
+                                u.set_job_text(
+                                    format!("{done} / {total} file terverifikasi").into(),
+                                );
+                            });
+                        }
+                    },
+                )
             });
             let success = result.is_ok();
             let msg = match result {

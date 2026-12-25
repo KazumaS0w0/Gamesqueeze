@@ -1,0 +1,110 @@
+import { Theme } from "theme.slint";
+import { Hint, Label, Row } from "types.slint";
+import { ListView } from "std-widgets.slint";
+
+component DonutRing inherits Rectangle {
+    in property <float> ratio: 0.0;
+    in property <bool> warning: false;
+
+    width: 60px;
+    height: 60px;
+
+    // Background ring
+    Path {
+        width: 60px;
+        height: 60px;
+        viewbox-width: 60;
+        viewbox-height: 60;
+        stroke: Theme.track;
+        stroke-width: 7px;
+        MoveTo { x: 30; y: 6; }
+        ArcTo { radius-x: 24; radius-y: 24; x: 30; y: 54; large-arc: true; sweep: true; }
+        ArcTo { radius-x: 24; radius-y: 24; x: 30; y: 6; large-arc: true; sweep: true; }
+    }
+
+    // Active used arc (clamped to [0.01, 0.995] for valid SVG arc geometry)
+    property <float> clamped: clamp(root.ratio, 0.01, 0.995);
+    property <angle> deg: root.clamped * 360deg - 90deg;
+    property <float> ex: 30 + 24 * cos(deg);
+    property <float> ey: 30 + 24 * sin(deg);
+
+    if root.ratio > 0.005: Path {
+        width: 60px;
+        height: 60px;
+        viewbox-width: 60;
+        viewbox-height: 60;
+        stroke: root.warning ? Theme.warning : Theme.accent;
+        stroke-width: 7px;
+        MoveTo { x: 30; y: 6; }
+        ArcTo {
+            radius-x: 24;
+            radius-y: 24;
+            x: root.ex;
+            y: root.ey;
+            large-arc: root.clamped > 0.5;
+            sweep: true;
+        }
+    }
+
+    Label {
+        horizontal-alignment: center;
+        font-size: 12px;
+        font-weight: 600;
+        text: round(root.ratio * 100) + "%";
+    }
+}
+
+export component CapacityPanel inherits Rectangle {
+    in property <[Row]> volumes;
+    callback select-drive(string);
+
+    if root.volumes.length == 0: Hint {
+        y: 48px;
+        height: 40px;
+        horizontal-alignment: center;
+        text: "Belum ada volume lokal terdeteksi";
+    }
+
+    if root.volumes.length > 0: ListView {
+        x: 16px;
+        y: 8px;
+        width: parent.width - 32px;
+        height: parent.height - 16px;
+
+        for vol in root.volumes: Rectangle {
+            height: 80px;
+            border-radius: 10px;
+            background: vhit.has-hover ? Theme.hover : transparent;
+
+            DonutRing {
+                x: 10px;
+                y: 10px;
+                ratio: vol.can ? vol.ratio : 0;
+                warning: vol.ratio > 0.9;
+            }
+
+            Label {
+                x: 84px;
+                y: 12px;
+                height: 26px;
+                width: parent.width - 100px;
+                font-size: 16px;
+                font-weight: 600;
+                text: vol.name + "   ·   " + (vol.can ? round(vol.ratio * 100) + "% terpakai" : "Kapasitas tidak tersedia");
+            }
+
+            Hint {
+                x: 84px;
+                y: 40px;
+                height: 26px;
+                width: parent.width - 100px;
+                text: vol.meta;
+            }
+
+            vhit := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.select-drive(vol.name); }
+            }
+        }
+    }
+}

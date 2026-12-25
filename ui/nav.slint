@@ -1,0 +1,205 @@
+import { Theme } from "theme.slint";
+import { Action, Hint, Label } from "types.slint";
+
+export component NavRail inherits Rectangle {
+    in property <int> current-page: 0;
+    in property <bool> compact: false;
+    in property <bool> still: false;
+    in property <bool> running: false;
+    in property <int> updates-count: 0;
+    in property <int> queue-remaining: 0;
+    callback navigate(int);
+
+    property <string> hover-tip: "";
+
+    width: root.compact ? 68px : 208px;
+    background: Theme.rail;
+
+    Image {
+        x: root.compact ? 18px : 16px;
+        y: 22px;
+        width: 32px;
+        height: 32px;
+        source: @image-url("mark.svg");
+    }
+
+    if !root.compact: Label {
+        x: 56px;
+        y: 21px;
+        height: 34px;
+        width: parent.width - 62px;
+        font-size: 18px;
+        font-weight: 600;
+        text: "GameSqueeze";
+    }
+
+    // Ringkasan
+    if !root.compact: Hint {
+        x: 16px;
+        y: 68px;
+        height: 18px;
+        font-size: 11px;
+        font-weight: 600;
+        text: "RINGKASAN";
+    }
+    Action {
+        icon: @image-url("icons/dashboard.svg");
+        x: 10px;
+        y: 90px;
+        width: parent.width - 20px;
+        compact: root.compact;
+        caption: "Dashboard";
+        selected: root.current-page == 0;
+        run => { root.navigate(0); }
+    }
+    Action {
+        icon: @image-url("icons/analytics.svg");
+        x: 10px;
+        y: 134px;
+        width: parent.width - 20px;
+        compact: root.compact;
+        caption: "Analitik";
+        selected: root.current-page == 1;
+        run => { root.navigate(1); }
+    }
+
+    // Kelola
+    if !root.compact: Hint {
+        x: 16px;
+        y: 186px;
+        height: 18px;
+        font-size: 11px;
+        font-weight: 600;
+        text: "KELOLA";
+    }
+    Action {
+        icon: @image-url("icons/library.svg");
+        x: 10px;
+        y: 208px;
+        width: parent.width - 20px;
+        compact: root.compact;
+        caption: "Library";
+        selected: root.current-page == 2;
+        run => { root.navigate(2); }
+    }
+    Action {
+        icon: @image-url("icons/updates.svg");
+        x: 10px;
+        y: 252px;
+        width: parent.width - 20px;
+        compact: root.compact;
+        caption: root.updates-count > 0 ? "Pembaruan (" + root.updates-count + ")" : "Pembaruan";
+        selected: root.current-page == 7;
+        run => { root.navigate(7); }
+    }
+    Action {
+        icon: @image-url("icons/restore.svg");
+        x: 10px;
+        y: 296px;
+        width: parent.width - 20px;
+        compact: root.compact;
+        caption: "Dekompresi";
+        selected: root.current-page == 8;
+        run => { root.navigate(8); }
+    }
+    Action {
+        icon: @image-url("icons/queue.svg");
+        x: 10px;
+        y: 340px;
+        width: parent.width - 20px;
+        compact: root.compact;
+        caption: root.running ? "Antrean (" + max(1, root.queue-remaining) + ")" : "Antrean";
+        selected: root.current-page == 9;
+        run => { root.navigate(9); }
+    }
+    Action {
+        icon: @image-url("icons/test.svg");
+        x: 10px;
+        y: 384px;
+        width: parent.width - 20px;
+        compact: root.compact;
+        caption: "Uji kompresi";
+        selected: root.current-page == 3;
+        run => { root.navigate(3); }
+    }
+
+    // Aktivitas
+    if !root.compact: Hint {
+        x: 16px;
+        y: 436px;
+        height: 18px;
+        font-size: 11px;
+        font-weight: 600;
+        text: "AKTIVITAS";
+    }
+    Action {
+        icon: @image-url("icons/history.svg");
+        x: 10px;
+        y: 458px;
+        width: parent.width - 20px;
+        compact: root.compact;
+        caption: "Riwayat";
+        selected: root.current-page == 4;
+        run => { root.navigate(4); }
+    }
+
+    // Footer separator + Pengaturan + Tentang + Worker status
+    Rectangle {
+        x: 12px;
+        y: parent.height - 134px;
+        width: parent.width - 24px;
+        height: 1px;
+        background: Theme.line;
+    }
+    Action {
+        icon: @image-url("icons/settings.svg");
+        x: 10px;
+        y: parent.height - 124px;
+        width: parent.width - 20px;
+        compact: root.compact;
+        caption: "Pengaturan";
+        selected: root.current-page == 5;
+        run => { root.navigate(5); }
+    }
+    Action {
+        icon: @image-url("icons/about.svg");
+        x: 10px;
+        y: parent.height - 80px;
+        width: parent.width - 20px;
+        compact: root.compact;
+        caption: "Tentang";
+        selected: root.current-page == 6;
+        run => { root.navigate(6); }
+    }
+    Label {
+        x: root.compact ? 26px : 18px;
+        y: parent.height - 32px;
+        height: 22px;
+        font-size: 12px;
+        color: Theme.positive;
+        text: root.compact ? "●" : (root.running ? "●  Memproses" : "●  WOF lokal");
+    }
+
+    // Active indicator pill
+    Rectangle {
+        x: 0px;
+        y: root.current-page == 0 ? 96px
+            : root.current-page == 1 ? 140px
+            : root.current-page == 2 ? 214px
+            : root.current-page == 7 ? 258px
+            : root.current-page == 8 ? 302px
+            : root.current-page == 9 ? 346px
+            : root.current-page == 3 ? 390px
+            : root.current-page == 4 ? 464px
+            : root.current-page == 5 ? parent.height - 118px
+            : parent.height - 74px;
+        width: 4px;
+        height: 28px;
+        background: Theme.accent;
+        border-radius: 2px;
+        animate y {
+            duration: root.still ? 0ms : 150ms;
+            easing: ease-out;
+        }
+    }
+}

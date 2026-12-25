@@ -1,0 +1,152 @@
+import { Theme } from "theme.slint";
+import { Action, Hint, Label, Panel, Row } from "types.slint";
+import { DriveBarPanel } from "drive-bar.slint";
+import { TrendChart } from "trend.slint";
+import { ScrollView } from "std-widgets.slint";
+
+export component DashboardView inherits ScrollView {
+    in property <string> savings: "—";
+    in property <string> total: "—";
+    in property <string> potential: "—";
+    in property <string> coverage: "Belum dianalisis";
+    in property <int> count: 0;
+    in property <int> ds: 0;
+    in property <int> available: 0;
+    in property <int> updates-count: 0;
+    in property <bool> busy: false;
+    in property <bool> still: false;
+    in property <float> reveal-stats: 1.0;
+    in property <string> drive-scope: "";
+    in property <[Row]> drives;
+    in property <[Row]> week;
+    in property <[Row]> month;
+    in property <bool> has-history: false;
+    in-out property <bool> scale-pct: false;
+    in-out property <bool> long-range: false;
+    in-out property <bool> trend-table: false;
+
+    callback analyze();
+    callback compress-scope();
+    callback select-drive(string);
+    callback reset-drive();
+    callback open-library();
+    callback open-updates();
+    callback open-day-history(string);
+
+    property <bool> narrow: root.width < 740px;
+    property <length> kpi-height: root.narrow ? 286px : 124px;
+    property <length> drive-h: max(240px, min(360px, 132px + root.drives.length * 66px));
+    property <length> total-h: root.kpi-height + 58px + root.drive-h + 224px;
+
+    content-width: root.width - 14px;
+    content-height: max(root.height, root.total-h);
+
+    Rectangle {
+        width: root.content-width;
+        height: root.content-height;
+
+        // KPI cards: 3-column horizontal on wide, stacked on narrow (<960px window)
+        if !root.narrow: HorizontalLayout {
+            y: 0px;
+            height: 124px;
+            spacing: 14px;
+            for cell[i] in [
+                { k: "Ruang dihemat", v: root.savings, s: root.drive-scope == "" ? "Dari " + root.total + " · semua drive aktif" : "Drive " + root.drive-scope },
+                { k: "Potensi tambahan", v: root.potential, s: root.coverage },
+                { k: "Instalasi", v: root.count + " game", s: root.drives.length + " drive · " + root.ds + " indikasi DS" }
+            ]: Panel {
+                horizontal-stretch: 1;
+                Rectangle { x: 16px; y: 8px; width: 28px * root.reveal-stats; height: 3px; border-radius: 1px; background: i == 0 ? Theme.positive : i == 1 ? Theme.accent : Theme.bar; }
+                Hint { x: 16px; y: 16px; height: 22px; width: parent.width - 24px; text: cell.k; }
+                Label {
+                    x: 16px;
+                    y: 38px + 5px * (1 - root.reveal-stats);
+                    opacity: 0.65 + 0.35 * root.reveal-stats;
+                    height: 44px;
+                    width: parent.width - 24px;
+                    text: cell.v;
+                    font-size: parent.width < 220px ? 22px : 28px;
+                    font-weight: 600;
+                    color: i == 0 ? Theme.positive : Theme.text;
+                }
+                Hint { x: 16px; y: 82px; height: 34px; width: parent.width - 24px; wrap: word-wrap; text: cell.s; }
+            }
+        }
+
+        if root.narrow: VerticalLayout {
+            y: 0px;
+            height: 286px;
+            spacing: 10px;
+            for cell[i] in [
+                { k: "Ruang dihemat", v: root.savings, s: root.drive-scope == "" ? "Dari " + root.total : "Drive " + root.drive-scope },
+                { k: "Potensi tambahan", v: root.potential, s: root.coverage },
+                { k: "Instalasi", v: root.count + " game", s: root.drives.length + " drive · " + root.ds + " indikasi DS" }
+            ]: Panel {
+                height: 88px;
+                Hint { x: 16px; y: 10px; height: 20px; width: parent.width - 32px; text: cell.k; }
+                Label { x: 16px; y: 30px; height: 32px; width: parent.width - 32px; text: cell.v; font-size: 22px; font-weight: 600; color: i == 0 ? Theme.positive : Theme.text; }
+                Hint { x: 16px; y: 62px; height: 20px; width: parent.width - 32px; text: cell.s; }
+            }
+        }
+
+        // Action row
+        Rectangle {
+            y: root.kpi-height + 12px;
+            height: 40px;
+
+            Action {
+                x: 0px;
+                width: 156px;
+                caption: "Analisis potensi";
+                busy: root.busy || root.available == 0;
+                run => { root.analyze(); }
+            }
+            if root.updates-count > 0: Action {
+                x: 166px;
+                width: 248px;
+                selected: true;
+                caption: root.updates-count + " game berubah  ·  Tinjau →";
+                run => { root.open-updates(); }
+            }
+            Action {
+                x: parent.width - 248px;
+                width: 248px;
+                primary: true;
+                caption: root.drive-scope == ""
+                    ? "Kompres semua game (" + root.available + ")"
+                    : "Kompres game di " + root.drive-scope + " (" + root.available + ")";
+                busy: root.busy || root.available == 0;
+                run => { root.compress-scope(); }
+            }
+        }
+
+        // Drive bar chart (3-segment + drilldown)
+        DriveBarPanel {
+            y: root.kpi-height + 64px;
+            height: root.drive-h;
+            drives: root.drives;
+            game-count: root.count;
+            busy: root.busy;
+            still: root.still;
+            reveal-stats: root.reveal-stats;
+            selected-drive: root.drive-scope;
+            scale-pct <=> root.scale-pct;
+            select-drive(d) => { root.select-drive(d); }
+            reset-drive => { root.reset-drive(); }
+            open-library => { root.open-library(); }
+        }
+
+        // Daily storage change trend directly below drive bars (g04_trend)
+        TrendChart {
+            y: root.kpi-height + 64px + root.drive-h + 14px;
+            height: 204px;
+            week: root.week;
+            month: root.month;
+            has-history: root.has-history;
+            drive-scope: root.drive-scope;
+            long-range <=> root.long-range;
+            table-mode <=> root.trend-table;
+            open-day-history(date) => { root.open-day-history(date); }
+        }
+    }
+}

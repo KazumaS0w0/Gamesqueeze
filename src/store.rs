@@ -602,20 +602,92 @@ pub fn job_detail(db: &Connection, job_id: i64) -> Result<String> {
         }
     ))
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrendDay {
+    pub date: String,
+    pub saved: i64,
+    pub restored: i64,
+    pub net: Option<i64>,
+    pub has_jobs: bool,
+}
+
+#[test]
+fn g03_history() {
+    let mut db = Connection::open_in_memory().unwrap();
+    migrate(&mut db).unwrap();
+    db.execute_batch(
+        "INSERT INTO games(id,root,title,aliases,status) VALUES('x',x'01','Ex','[]','local');
+         INSERT INTO jobs(game,batch,action,drive_label,state,started,ended,before_bytes,after_bytes)
+         VALUES('x','a','Kompresi','D:','Selesai',1,unixepoch(),1000,200),
+               ('x','b','Dekompresi','D:','Selesai',2,unixepoch(),200,500),
+               ('x','c','Kompresi','C:','Selesai',3,unixepoch(),500,100);",
+    )
+    .unwrap();
+    let (has_d, days_d) = trend_for_drive(&db, Some("D:")).unwrap();
+    assert!(has_d);
+    let today = days_d.last().unwrap();
+    assert_eq!(today.saved, 800);
+    assert_eq!(today.restored, 300);
+    assert_eq!(today.net, Some(500));
+    let (has_e, _) = trend_for_drive(&db, Some("E:")).unwrap();
+    assert!(!has_e);
+}
+
 #[test]
 fn net_days() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(include_str!("schema.sql")).unwrap();
     db.execute_batch("INSERT INTO games(id,root,title,aliases,status) VALUES('x',x'01','Example','[]','local');INSERT INTO jobs(game,batch,action,state,started,ended,before_bytes,after_bytes)VALUES('x','a','Kompresi','Selesai',1,unixepoch(),100,40),('x','b','Dekompresi','Selesai',2,unixepoch(),30,50),('x','c','Kompresi','Selesai',3,unixepoch()-86400,NULL,NULL)").unwrap();
-    let v = trend(&db).unwrap();
+    let (_, v) = trend_for_drive(&db, None).unwrap();
     assert_eq!(v.len(), 30);
-    assert_eq!(v[29].1, Some(40));
-    assert_eq!(v[28].1, None);
-    assert_eq!(v[27].1, Some(0));
+    assert_eq!(v[29].net, Some(40));
+    assert_eq!(v[28].net, None);
+    assert_eq!(v[27].net, Some(0));
 }
-pub fn trend(db: &Connection) -> Result<Vec<(String, Option<i64>)>> {
-    let mut stmt=db.prepare("WITH RECURSIVE days(d) AS (SELECT date('now','localtime','-29 days') UNION ALL SELECT date(d,'+1 day') FROM days WHERE d<date('now','localtime')) SELECT d, CASE WHEN count(j.id)=0 THEN 0 WHEN count(j.id)=count(j.before_bytes-j.after_bytes) AND min(j.state='Selesai') THEN sum(j.before_bytes-j.after_bytes) END FROM days LEFT JOIN jobs j ON date(coalesce(j.ended,j.started),'unixepoch','localtime')=d GROUP BY d ORDER BY d")?;
-    Ok(stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+
+pub fn trend_for_drive(db: &Connection, drive: Option<&str>) -> Result<(bool, Vec<TrendDay>)> {
+    let drv = drive.filter(|d| !d.is_empty());
+    let has_any: bool = if let Some(d) = drv {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE drive_label=?)",
+            [d],
+            |r| r.get(0),
+        )?
+    } else {
+        db.query_row("SELECT EXISTS(SELECT 1 FROM jobs)", [], |r| r.get(0))?
+    };
+    let mut stmt = db.prepare(
+        "WITH RECURSIVE days(d) AS (
+            SELECT date('now','localtime','-29 days')
+            UNION ALL
+            SELECT date(d,'+1 day') FROM days WHERE d < date('now','localtime')
+        )
+        SELECT d,
+            coalesce(sum(CASE WHEN j.before_bytes > j.after_bytes THEN j.before_bytes - j.after_bytes ELSE 0 END), 0),
+            coalesce(sum(CASE WHEN j.after_bytes > j.before_bytes THEN j.after_bytes - j.before_bytes ELSE 0 END), 0),
+            CASE
+                WHEN count(j.id) = 0 THEN 0
+                WHEN count(j.id) = count(j.before_bytes - j.after_bytes) AND min(j.state = 'Selesai')
+                    THEN sum(j.before_bytes - j.after_bytes)
+            END,
+            count(j.id) > 0
+        FROM days
+        LEFT JOIN jobs j
+            ON date(coalesce(j.ended, j.started), 'unixepoch', 'localtime') = d
+            AND (?1 IS NULL OR j.drive_label = ?1)
+        GROUP BY d
+        ORDER BY d",
+    )?;
+    let list = stmt
+        .query_map([drv], |r| {
+            Ok(TrendDay {
+                date: r.get(0)?,
+                saved: r.get(1)?,
+                restored: r.get(2)?,
+                net: r.get(3)?,
+                has_jobs: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((has_any, list))
 }
