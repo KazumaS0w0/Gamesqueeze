@@ -21,7 +21,8 @@ impl Worker {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel::<Task>();
         let handle = thread::spawn(move || {
-            let mut db = crate::store::connect().ok();
+            // Lazy-open SQLite only when the first task executes so --tray stays idle.
+            let mut db: Option<rusqlite::Connection> = None;
             while let Ok(task) = rx.recv() {
                 if db.is_none() {
                     db = crate::store::connect().ok();

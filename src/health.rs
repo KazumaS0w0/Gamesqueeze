@@ -9,14 +9,30 @@ pub enum Health {
 }
 
 impl Health {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Unavailable => "✕ Tidak tersedia",
-            Self::Failed => "! Gagal",
-            Self::NeedsRecompress => "↻ Perlu kompres ulang",
-            Self::Partial => "◐ Parsial",
-            Self::Optimized => "✓ Dioptimalkan",
-            Self::Available => "○ Tersedia",
+        self.label_localized(false)
+    }
+
+    pub fn label_localized(self, en: bool) -> &'static str {
+        if en {
+            match self {
+                Self::Unavailable => "✕ Unavailable",
+                Self::Failed => "! Failed",
+                Self::NeedsRecompress => "↻ Needs recompress",
+                Self::Partial => "◐ Partial",
+                Self::Optimized => "✓ Optimized",
+                Self::Available => "○ Available",
+            }
+        } else {
+            match self {
+                Self::Unavailable => "✕ Tidak tersedia",
+                Self::Failed => "! Gagal",
+                Self::NeedsRecompress => "↻ Perlu kompres ulang",
+                Self::Partial => "◐ Parsial",
+                Self::Optimized => "✓ Dioptimalkan",
+                Self::Available => "○ Tersedia",
+            }
         }
     }
 }

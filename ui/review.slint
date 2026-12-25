@@ -7,6 +7,7 @@ export component DetailReviewDrawer inherits Rectangle {
     in property <string> detail: "";
     in property <string> message: "";
     in property <Row> chosen;
+    in property <[Row]> ds-candidates;
     in property <bool> busy: false;
     in property <bool> running: false;
     in property <bool> reviewing: false;
@@ -22,6 +23,7 @@ export component DetailReviewDrawer inherits Rectangle {
 
     callback review(string, int);
     callback review-override(string, int);
+    callback toggle-ds-game(string);
     callback open-folder(string);
     callback undo-job(string);
     callback retry-job(string);
@@ -82,6 +84,27 @@ export component DetailReviewDrawer inherits Rectangle {
                     wrap: word-wrap;
                     text: root.message != "" ? root.message : root.detail;
                 }
+
+                // Per-game DirectStorage opt-in checkboxes for THIS batch only (h07_consent)
+                if root.ds-candidates.length > 0 && !root.running && root.active-job-id == "": Panel {
+                    width: 370px;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+                        Hint {
+                            text: @tr("" => "Game berindikasi DirectStorage (lewati secara default · khusus batch ini)");
+                            wrap: word-wrap;
+                        }
+                        for dsg in root.ds-candidates: Action {
+                            height: 34px;
+                            selected: dsg.selected;
+                            busy: root.busy;
+                            caption: (dsg.selected ? "✓ " : "○ ") + dsg.name + "  ·  " + dsg.meta;
+                            run => { root.toggle-ds-game(dsg.key); }
+                        }
+                    }
+                }
+
                 if root.ds-help-open: Panel {
                     width: 370px;
                     Hint {
@@ -89,7 +112,7 @@ export component DetailReviewDrawer inherits Rectangle {
                         y: 10px;
                         width: 346px;
                         wrap: word-wrap;
-                        text: "Panduan DirectStorage\nDirectStorage adalah API pemuatan aset game, bukan metode kompresi disk WOF. Kehadiran dstorage.dll tidak membuktikan GPU decompression aktif.\n\nCara ukur pribadi: muat save game yang sama 2× sebelum kompresi (catat waktu muat kedua), kompres game, lalu muat save yang sama 2× lagi. Jika lebih lambat, pulihkan lewat Dekompresi.\nReferensi: https://github.com/microsoft/DirectStorage";
+                        text: @tr("" => "Panduan DirectStorage\nDirectStorage adalah API pemuatan aset game, bukan metode kompresi disk WOF. Kehadiran dstorage.dll tidak membuktikan GPU decompression aktif.\n\nCara ukur pribadi: muat save game yang sama 2× sebelum kompresi (catat waktu muat kedua), kompres game, lalu muat save yang sama 2× lagi. Jika lebih lambat, pulihkan lewat Dekompresi.\nReferensi: https://github.com/microsoft/DirectStorage");
                     }
                 }
             }
@@ -120,15 +143,15 @@ export component DetailReviewDrawer inherits Rectangle {
                 }
             }
 
-            // DirectStorage help & per-batch opt-in consent (h06_detail & h07_consent)
-            if root.chosen.can-override || root.chosen.key == "" || root.chosen.key == "__updates__": Rectangle {
+            // DirectStorage help & batch toggle (h06_detail & h07_consent)
+            if root.chosen.can-override || root.chosen.key == "" || root.chosen.key == "__updates__" || root.ds-candidates.length > 0: Rectangle {
                 y: 44px;
                 height: 36px;
                 Action {
                     x: 24px;
                     width: 170px;
                     height: 34px;
-                    caption: root.ds-help-open ? "Tutup panduan DS" : "Pelajari lebih lanjut";
+                    caption: root.ds-help-open ? @tr("" => "Tutup panduan DS") : @tr("" => "Pelajari lebih lanjut");
                     run => { root.ds-help-open = !root.ds-help-open; }
                 }
                 Action {
@@ -136,7 +159,7 @@ export component DetailReviewDrawer inherits Rectangle {
                     width: 214px;
                     height: 34px;
                     selected: root.ds-batch-override;
-                    caption: root.ds-batch-override ? "✓ Sertakan DS (batch ini)" : "Lewati DS (default aman)";
+                    caption: root.ds-batch-override ? @tr("" => "✓ Sertakan semua DS (batch ini)") : @tr("" => "Lewati DS (default aman)");
                     busy: root.busy;
                     run => {
                         root.ds-batch-override = !root.ds-batch-override;
@@ -155,7 +178,7 @@ export component DetailReviewDrawer inherits Rectangle {
                 x: 24px;
                 y: 88px;
                 width: 190px;
-                caption: root.chosen.can ? "Tinjau kompresi" : "Kompres (batch ini)";
+                caption: root.chosen.can ? @tr("" => "Tinjau kompresi") : @tr("" => "Kompres (batch ini)");
                 primary: true;
                 busy: root.busy || (!root.chosen.can && !root.chosen.can-override);
                 run => {
@@ -170,7 +193,7 @@ export component DetailReviewDrawer inherits Rectangle {
                 x: 222px;
                 y: 88px;
                 width: 194px;
-                caption: "Tinjau dekompresi";
+                caption: @tr("" => "Tinjau dekompresi");
                 busy: root.busy || !root.chosen.restore;
                 run => { root.review(root.chosen.key, -1); }
             }
@@ -178,7 +201,7 @@ export component DetailReviewDrawer inherits Rectangle {
                 x: 24px;
                 y: 138px;
                 width: 392px;
-                caption: "Buka folder di Explorer";
+                caption: @tr("" => "Buka folder di Explorer");
                 run => { root.open-folder(root.chosen.key); }
             }
             if root.reviewing: Action {
@@ -187,14 +210,14 @@ export component DetailReviewDrawer inherits Rectangle {
                 width: 392px;
                 height: 36px;
                 selected: root.shutdown-after;
-                caption: (root.shutdown-after ? "✓ " : "○ ") + @tr("Matikan PC setelah batch sukses (khusus batch ini)");
+                caption: (root.shutdown-after ? "✓ " : "○ ") + @tr("" => "Matikan PC setelah batch sukses (khusus batch ini)");
                 run => { root.shutdown-after = !root.shutdown-after; }
             }
             if root.reviewing: Action {
                 x: 24px;
                 y: 138px;
                 width: 392px;
-                caption: "Setujui dan mulai";
+                caption: @tr("" => "Setujui dan mulai");
                 primary: true;
                 busy: root.busy;
                 run => { root.start(); }
@@ -210,7 +233,7 @@ export component DetailReviewDrawer inherits Rectangle {
                 y: 0px;
                 width: 392px;
                 primary: true;
-                caption: "Coba lagi berkas gagal (" + root.active-job-failed + ")";
+                caption: @tr("" => "Coba lagi berkas gagal") + " (" + root.active-job-failed + ")";
                 busy: root.busy;
                 run => { root.retry-job(root.active-job-id); }
             }
@@ -218,7 +241,7 @@ export component DetailReviewDrawer inherits Rectangle {
                 x: 24px;
                 y: 48px;
                 width: 392px;
-                caption: "Pulihkan hasil kompresi ini";
+                caption: @tr("" => "Pulihkan hasil kompresi ini");
                 busy: root.busy;
                 run => { root.undo-job(root.active-job-id); }
             }
@@ -228,7 +251,7 @@ export component DetailReviewDrawer inherits Rectangle {
             x: 24px;
             y: parent.height - 120px;
             width: 392px;
-            caption: "Setujui dan mulai";
+            caption: @tr("" => "Setujui dan mulai");
             primary: true;
             busy: root.busy;
             run => { root.start(); }
@@ -238,7 +261,7 @@ export component DetailReviewDrawer inherits Rectangle {
             x: 24px;
             y: parent.height - 62px;
             width: 392px;
-            caption: root.reviewing ? "Batal" : "Tutup";
+            caption: root.reviewing ? @tr("" => "Batal") : @tr("" => "Tutup");
             busy: root.busy && !root.running && !root.finished;
             run => { root.close(); }
         }

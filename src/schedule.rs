@@ -58,7 +58,7 @@ pub fn check_conditions(rule: &ScheduleRule, c: Conditions) -> Result<(), &'stat
 }
 
 pub fn probe_windows_conditions(
-    game_running: bool,
+    game_running: Option<bool>,
     patching: bool,
     has_direct_storage: bool,
 ) -> Conditions {
@@ -94,11 +94,62 @@ pub fn probe_windows_conditions(
     Conditions {
         on_ac,
         idle,
-        game_running: Some(game_running),
+        game_running,
         battery_saver,
         patching: Some(patching),
         has_direct_storage,
     }
+}
+
+/// Pause at file boundary whenever scheduled conditions drop mid-batch, resuming
+/// only after conditions recover (or exiting cleanly on user cancel).
+pub fn wait_while_conditions_lost(
+    rule: &ScheduleRule,
+    signal: &std::sync::atomic::AtomicU8,
+    mut probe: impl FnMut() -> Conditions,
+    mut report: impl FnMut(Option<&'static str>),
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let mut paused_reason: Option<&'static str> = None;
+    loop {
+        if signal.load(Ordering::Acquire) == 2 {
+            if paused_reason.is_some() {
+                report(None);
+            }
+            return Err("Antrean dibatalkan".into());
+        }
+        match check_conditions(rule, probe()) {
+            Ok(()) => {
+                if paused_reason.is_some() {
+                    report(None);
+                }
+                return Ok(());
+            }
+            Err(reason) => {
+                if paused_reason != Some(reason) {
+                    paused_reason = Some(reason);
+                    report(Some(reason));
+                }
+                for _ in 0..10 {
+                    if signal.load(Ordering::Acquire) == 2 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+    }
+}
+
+pub fn toggle_approved(db: &rusqlite::Connection, game_id: &str) -> rusqlite::Result<ScheduleRule> {
+    let mut rule = load_rule(db);
+    if let Some(pos) = rule.approved_games.iter().position(|id| id == game_id) {
+        rule.approved_games.remove(pos);
+    } else if !game_id.is_empty() {
+        rule.approved_games.push(game_id.to_owned());
+    }
+    save_rule(db, &rule)?;
+    Ok(rule)
 }
 
 pub fn load_rule(db: &rusqlite::Connection) -> ScheduleRule {
@@ -256,5 +307,39 @@ mod tests {
             )
             .is_err()
         );
+
+        // Mid-batch condition drop pauses at file boundary and resumes on recovery
+        let sig = std::sync::atomic::AtomicU8::new(0);
+        let mut step = 0usize;
+        let mut events = Vec::new();
+        wait_while_conditions_lost(
+            &rule,
+            &sig,
+            || {
+                step += 1;
+                if step == 1 {
+                    Conditions {
+                        on_ac: Some(false),
+                        ..ok
+                    }
+                } else {
+                    ok
+                }
+            },
+            |r| events.push(r),
+        )
+        .unwrap();
+        assert_eq!(
+            events,
+            vec![Some("Perangkat tidak terhubung charger"), None]
+        );
+
+        // Approved games persistence toggle
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::store::migrate(&mut db).unwrap();
+        let r1 = toggle_approved(&db, "vol:1").unwrap();
+        assert_eq!(r1.approved_games, vec!["vol:1"]);
+        let r2 = toggle_approved(&db, "vol:1").unwrap();
+        assert!(r2.approved_games.is_empty());
     }
 }

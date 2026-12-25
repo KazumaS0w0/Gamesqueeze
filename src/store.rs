@@ -358,9 +358,8 @@ fn d09_recover() {
     assert_eq!(recover_interrupted(&db).unwrap(), 0);
 }
 
-pub fn remove_manual(path: &Path) -> Result<()> {
+pub fn remove_manual_conn(db: &Connection, path: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    let db = connect()?;
     let bytes: Vec<u8> = path
         .as_os_str()
         .encode_wide()
@@ -368,6 +367,11 @@ pub fn remove_manual(path: &Path) -> Result<()> {
         .collect();
     db.execute("DELETE FROM manual WHERE root=?", [bytes])?;
     Ok(())
+}
+
+pub fn remove_manual(path: &Path) -> Result<()> {
+    let db = connect()?;
+    remove_manual_conn(&db, path)
 }
 
 pub fn reset_preferences(db: &Connection) -> rusqlite::Result<()> {
@@ -520,10 +524,8 @@ fn location() -> Result<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     db_location(is_portable(), exe_dir.as_deref(), local.as_deref())
 }
-fn folders(file: &Path, add: Option<&Path>) -> Result<Vec<PathBuf>> {
+pub fn manual_folders(db: &mut Connection, add: Option<&Path>) -> Result<Vec<PathBuf>> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    let mut db = Connection::open(file)?;
-    migrate(&mut db).map_err(|_| "Versi basis data tidak didukung")?;
     let tx = db.transaction()?;
     if let Some(p) = add {
         let bytes = p
@@ -552,6 +554,12 @@ fn folders(file: &Path, add: Option<&Path>) -> Result<Vec<PathBuf>> {
     }
     tx.commit()?;
     Ok(paths)
+}
+
+fn folders(file: &Path, add: Option<&Path>) -> Result<Vec<PathBuf>> {
+    let mut db = Connection::open(file)?;
+    migrate(&mut db).map_err(|_| "Versi basis data tidak didukung")?;
+    manual_folders(&mut db, add)
 }
 #[test]
 fn history_order() {

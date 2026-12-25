@@ -9,11 +9,24 @@ pub enum Confidence {
 }
 
 impl Confidence {
+    #[allow(dead_code)]
     pub fn badge(self) -> &'static str {
-        match self {
-            Self::Documented => "DS · Terdokumentasi",
-            Self::Indicated => "DS · Indikasi",
-            Self::Unknown => "DS belum diketahui",
+        self.badge_localized(false)
+    }
+
+    pub fn badge_localized(self, en: bool) -> &'static str {
+        if en {
+            match self {
+                Self::Documented => "DS · Documented",
+                Self::Indicated => "DS · Indicated",
+                Self::Unknown => "DS unknown",
+            }
+        } else {
+            match self {
+                Self::Documented => "DS · Terdokumentasi",
+                Self::Indicated => "DS · Indikasi",
+                Self::Unknown => "DS belum diketahui",
+            }
         }
     }
 }

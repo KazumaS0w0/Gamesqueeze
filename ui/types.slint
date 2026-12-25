@@ -58,6 +58,7 @@ export component Action inherits Rectangle {
     in property <bool> selected;
     in property <bool> busy;
     in property <bool> compact: false;
+    out property <bool> hovered: t.has-hover || f.has-focus;
     callback run();
 
     height: 40px;

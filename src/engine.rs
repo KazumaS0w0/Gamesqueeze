@@ -1051,6 +1051,21 @@ fn os_cancel() {
     assert_eq!(probe(&root.join("b.pak")).unwrap(), None);
 }
 
+pub fn any_game_running(roots: &[PathBuf]) -> Option<bool> {
+    if roots.is_empty() {
+        return Some(false);
+    }
+    playing(roots.iter().map(PathBuf::as_path)).ok()
+}
+
+#[test]
+fn k02_any_game_running() {
+    assert_eq!(any_game_running(&[]), Some(false));
+    let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let parent = exe.parent().unwrap().to_path_buf();
+    assert_eq!(any_game_running(&[parent]), Some(true));
+}
+
 fn idle(root: &Path) -> Result<()> {
     if crate::discovery::steam_patching(root) {
         return Err("Steam sedang memperbarui atau mengunduh game ini".into());

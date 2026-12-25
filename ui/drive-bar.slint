@@ -16,25 +16,27 @@ export component DriveBarPanel inherits Panel {
     callback open-library();
 
     property <string> hover-tooltip: "";
+    property <bool> menu-open: false;
 
     Label {
         x: 20px;
         y: 14px;
         height: 28px;
-        width: parent.width - 320px;
+        width: parent.width - 336px;
         font-size: 18px;
         font-weight: 600;
-        text: root.scale-pct ? "Penyimpanan per drive (% dari ukuran game)" : "Penyimpanan per drive (ukuran game)";
+        text: root.scale-pct ? @tr("" => "Penyimpanan per drive (% dari ukuran game)") : @tr("" => "Penyimpanan per drive (ukuran game)");
     }
 
-    if root.selected-drive != "": Action {
-        x: parent.width - 310px;
+    // Explicit [Semua drive ▼] dropdown selector in header
+    Action {
+        x: parent.width - 322px;
         y: 10px;
-        width: 140px;
+        width: 154px;
         height: 32px;
-        selected: true;
-        caption: root.selected-drive + "  ·  Semua ×";
-        run => { root.reset-drive(); }
+        selected: root.selected-drive != "" || root.menu-open;
+        caption: root.selected-drive == "" ? @tr("" => "Semua drive ▼") : @tr("" => "Drive") + " " + root.selected-drive + " ▼";
+        run => { root.menu-open = !root.menu-open; }
     }
 
     Action {
@@ -56,7 +58,7 @@ export component DriveBarPanel inherits Panel {
         run => { root.scale-pct = true; }
     }
 
-    // 3-segment legend
+    // 3-segment legend + active reset chip
     HorizontalLayout {
         x: 20px;
         y: 46px;
@@ -65,25 +67,35 @@ export component DriveBarPanel inherits Panel {
         HorizontalLayout {
             spacing: 6px;
             Rectangle { y: 5px; width: 10px; height: 10px; border-radius: 2px; background: Theme.bar; }
-            Hint { text: "Ukuran setelah estimasi"; font-size: 12px; }
+            Hint { text: @tr("" => "Ukuran setelah estimasi"); font-size: 12px; }
         }
         HorizontalLayout {
             spacing: 6px;
             Rectangle { y: 5px; width: 10px; height: 10px; border-radius: 2px; background: Theme.accent; border-width: 1px; border-color: Theme.line; }
-            Hint { text: "Potensi tambahan (bergaris)"; font-size: 12px; }
+            Hint { text: @tr("" => "Potensi tambahan (bergaris)"); font-size: 12px; }
         }
         HorizontalLayout {
             spacing: 6px;
             Rectangle { y: 5px; width: 10px; height: 10px; border-radius: 2px; background: Theme.positive; }
-            Hint { text: "Sudah dihemat"; font-size: 12px; }
+            Hint { text: @tr("" => "Sudah dihemat"); font-size: 12px; }
         }
+    }
+
+    if root.selected-drive != "": Action {
+        x: parent.width - 122px;
+        y: 44px;
+        width: 104px;
+        height: 24px;
+        selected: true;
+        caption: root.selected-drive + "  ×";
+        run => { root.menu-open = false; root.reset-drive(); }
     }
 
     if root.game-count == 0: Label {
         y: 78px;
         height: parent.height - 128px;
         horizontal-alignment: center;
-        text: root.busy ? "Membaca folder game…" : "Belum ada game. Tambahkan folder instalasi untuk memulai.";
+        text: root.busy ? @tr("" => "Membaca folder game…") : @tr("" => "Belum ada game. Tambahkan folder instalasi untuk memulai.");
     }
 
     if root.game-count > 0: ListView {
@@ -171,6 +183,7 @@ export component DriveBarPanel inherits Panel {
             f := FocusScope {
                 key-pressed(e) => {
                     if e.text == " " || e.text == Key.Return {
+                        root.menu-open = false;
                         if root.selected-drive == item.name {
                             root.reset-drive();
                         } else {
@@ -196,6 +209,7 @@ export component DriveBarPanel inherits Panel {
                     }
                 }
                 clicked => {
+                    root.menu-open = false;
                     if root.selected-drive == item.name {
                         root.reset-drive();
                     } else {
@@ -212,14 +226,41 @@ export component DriveBarPanel inherits Panel {
         y: parent.height - 42px;
         height: 32px;
         width: parent.width - 178px;
-        text: root.hover-tooltip != "" ? root.hover-tooltip : "Klik drive untuk menyaring KPI Dashboard & target kompresi.";
+        text: root.hover-tooltip != "" ? root.hover-tooltip : @tr("" => "Klik drive untuk menyaring KPI Dashboard & target kompresi.");
     }
     Action {
         x: parent.width - 150px;
         y: parent.height - 46px;
         width: 134px;
         height: 36px;
-        caption: @tr("Lihat Library →");
+        caption: @tr("" => "Lihat Library →");
         run => { root.open-library(); }
+    }
+
+    // Dropdown overlay for [Semua drive ▼]
+    if root.menu-open: Panel {
+        x: parent.width - 322px;
+        y: 46px;
+        width: 176px;
+        height: min(192px, 40px + root.drives.length * 34px);
+        background: Theme.rail;
+        border-color: Theme.accent;
+
+        VerticalLayout {
+            padding: 4px;
+            spacing: 2px;
+            Action {
+                height: 32px;
+                selected: root.selected-drive == "";
+                caption: @tr("" => "Semua drive");
+                run => { root.menu-open = false; root.reset-drive(); }
+            }
+            for item in root.drives: Action {
+                height: 32px;
+                selected: root.selected-drive == item.name;
+                caption: item.name + "  ·  " + item.size;
+                run => { root.menu-open = false; root.select-drive(item.name); }
+            }
+        }
     }
 }

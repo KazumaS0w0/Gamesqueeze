@@ -7,6 +7,10 @@ pub fn set_english_locale(english: bool) {
     ENGLISH_LOCALE.store(english, Ordering::Release);
 }
 
+pub fn is_english() -> bool {
+    ENGLISH_LOCALE.load(Ordering::Acquire)
+}
+
 pub fn saved(logical: u64, allocated: Option<u64>, wof_file: bool) -> Option<u64> {
     if !wof_file {
         return Some(0);
@@ -89,10 +93,15 @@ pub fn summarize_potential(estimates: &[Option<u128>]) -> PotentialSummary {
         analyzed += 1;
         total = total.saturating_add(*v);
     }
+    let en = is_english();
     if analyzed == 0 {
         PotentialSummary {
             display: "—".into(),
-            coverage_label: "Belum dianalisis".into(),
+            coverage_label: if en {
+                "Not analyzed yet".into()
+            } else {
+                "Belum dianalisis".into()
+            },
             total: None,
             analyzed: 0,
             eligible,
@@ -100,7 +109,11 @@ pub fn summarize_potential(estimates: &[Option<u128>]) -> PotentialSummary {
     } else {
         PotentialSummary {
             display: format!("≈ {}", iec(total)),
-            coverage_label: format!("{analyzed} dari {eligible} dianalisis"),
+            coverage_label: if en {
+                format!("{analyzed} of {eligible} analyzed")
+            } else {
+                format!("{analyzed} dari {eligible} dianalisis")
+            },
             total: Some(total),
             analyzed,
             eligible,

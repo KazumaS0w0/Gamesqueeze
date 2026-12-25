@@ -10,23 +10,61 @@ export component NavRail inherits Rectangle {
     in property <int> queue-remaining: 0;
     callback navigate(int);
 
-    property <string> hover-tip: "";
+    property <bool> short: root.height < 640px;
+    property <length> btn-h: root.short ? 32px : 40px;
+    property <length> y-dash: root.short ? 50px : 90px;
+    property <length> y-ana: root.short ? 86px : 134px;
+    property <length> y-lib: root.short ? 128px : 208px;
+    property <length> y-upd: root.short ? 164px : 252px;
+    property <length> y-res: root.short ? 200px : 296px;
+    property <length> y-que: root.short ? 236px : 340px;
+    property <length> y-tst: root.short ? 272px : 384px;
+    property <length> y-his: root.short ? 314px : 458px;
+    property <length> y-sep: root.short ? root.height - 108px : root.height - 134px;
+    property <length> y-set: root.short ? root.height - 100px : root.height - 124px;
+    property <length> y-abt: root.short ? root.height - 64px : root.height - 80px;
+    property <length> y-dot: root.short ? root.height - 26px : root.height - 32px;
+
+    out property <string> hover-tip:
+        btn-dash.hovered ? @tr("" => "Dashboard")
+        : btn-ana.hovered ? @tr("" => "Analitik")
+        : btn-lib.hovered ? @tr("" => "Library")
+        : btn-upd.hovered ? (root.updates-count > 0 ? @tr("" => "Pembaruan") + " (" + root.updates-count + ")" : @tr("" => "Pembaruan"))
+        : btn-res.hovered ? @tr("" => "Dekompresi")
+        : btn-que.hovered ? (root.running ? @tr("" => "Antrean") + " (" + max(1, root.queue-remaining) + ")" : @tr("" => "Antrean"))
+        : btn-tst.hovered ? @tr("" => "Uji kompresi")
+        : btn-his.hovered ? @tr("" => "Riwayat")
+        : btn-set.hovered ? @tr("" => "Pengaturan")
+        : btn-abt.hovered ? @tr("" => "Tentang")
+        : "";
+
+    out property <length> hover-y:
+        btn-dash.hovered ? root.y-dash
+        : btn-ana.hovered ? root.y-ana
+        : btn-lib.hovered ? root.y-lib
+        : btn-upd.hovered ? root.y-upd
+        : btn-res.hovered ? root.y-res
+        : btn-que.hovered ? root.y-que
+        : btn-tst.hovered ? root.y-tst
+        : btn-his.hovered ? root.y-his
+        : btn-set.hovered ? root.y-set
+        : root.y-abt;
 
     width: root.compact ? 68px : 208px;
     background: Theme.rail;
 
     Image {
         x: root.compact ? 18px : 16px;
-        y: 22px;
-        width: 32px;
-        height: 32px;
+        y: root.short ? 12px : 22px;
+        width: root.short ? 28px : 32px;
+        height: root.short ? 28px : 32px;
         source: @image-url("mark.svg");
     }
 
     if !root.compact: Label {
         x: 56px;
-        y: 21px;
-        height: 34px;
+        y: root.short ? 10px : 21px;
+        height: 32px;
         width: parent.width - 62px;
         font-size: 18px;
         font-weight: 600;
@@ -34,111 +72,119 @@ export component NavRail inherits Rectangle {
     }
 
     // Ringkasan
-    if !root.compact: Hint {
+    if !root.compact && !root.short: Hint {
         x: 16px;
         y: 68px;
         height: 18px;
         font-size: 11px;
         font-weight: 600;
-        text: @tr("RINGKASAN");
+        text: @tr("" => "RINGKASAN");
     }
-    Action {
+    btn-dash := Action {
         icon: @image-url("icons/dashboard.svg");
         x: 10px;
-        y: 90px;
+        y: root.y-dash;
         width: parent.width - 20px;
+        height: root.btn-h;
         compact: root.compact;
-        caption: @tr("Dashboard");
+        caption: @tr("" => "Dashboard");
         selected: root.current-page == 0;
         run => { root.navigate(0); }
     }
-    Action {
+    btn-ana := Action {
         icon: @image-url("icons/analytics.svg");
         x: 10px;
-        y: 134px;
+        y: root.y-ana;
         width: parent.width - 20px;
+        height: root.btn-h;
         compact: root.compact;
-        caption: @tr("Analitik");
+        caption: @tr("" => "Analitik");
         selected: root.current-page == 1;
         run => { root.navigate(1); }
     }
 
     // Kelola
-    if !root.compact: Hint {
+    if !root.compact && !root.short: Hint {
         x: 16px;
         y: 186px;
         height: 18px;
         font-size: 11px;
         font-weight: 600;
-        text: @tr("KELOLA");
+        text: @tr("" => "KELOLA");
     }
-    Action {
+    btn-lib := Action {
         icon: @image-url("icons/library.svg");
         x: 10px;
-        y: 208px;
+        y: root.y-lib;
         width: parent.width - 20px;
+        height: root.btn-h;
         compact: root.compact;
-        caption: @tr("Library");
+        caption: @tr("" => "Library");
         selected: root.current-page == 2;
         run => { root.navigate(2); }
     }
-    Action {
+    btn-upd := Action {
         icon: @image-url("icons/updates.svg");
         x: 10px;
-        y: 252px;
+        y: root.y-upd;
         width: parent.width - 20px;
+        height: root.btn-h;
         compact: root.compact;
-        caption: root.updates-count > 0 ? @tr("Pembaruan") + " (" + root.updates-count + ")" : @tr("Pembaruan");
+        caption: root.updates-count > 0 ? @tr("" => "Pembaruan") + " (" + root.updates-count + ")" : @tr("" => "Pembaruan");
         selected: root.current-page == 7;
         run => { root.navigate(7); }
     }
-    Action {
+    btn-res := Action {
         icon: @image-url("icons/restore.svg");
         x: 10px;
-        y: 296px;
+        y: root.y-res;
         width: parent.width - 20px;
+        height: root.btn-h;
         compact: root.compact;
-        caption: @tr("Dekompresi");
+        caption: @tr("" => "Dekompresi");
         selected: root.current-page == 8;
         run => { root.navigate(8); }
     }
-    Action {
+    btn-que := Action {
         icon: @image-url("icons/queue.svg");
         x: 10px;
-        y: 340px;
+        y: root.y-que;
         width: parent.width - 20px;
+        height: root.btn-h;
         compact: root.compact;
-        caption: root.running ? @tr("Antrean") + " (" + max(1, root.queue-remaining) + ")" : @tr("Antrean");
+        caption: root.running ? @tr("" => "Antrean") + " (" + max(1, root.queue-remaining) + ")" : @tr("" => "Antrean");
         selected: root.current-page == 9;
         run => { root.navigate(9); }
     }
-    Action {
+    btn-tst := Action {
         icon: @image-url("icons/test.svg");
         x: 10px;
-        y: 384px;
+        y: root.y-tst;
         width: parent.width - 20px;
+        height: root.btn-h;
         compact: root.compact;
-        caption: @tr("Uji kompresi");
+        caption: @tr("" => "Uji kompresi");
         selected: root.current-page == 3;
         run => { root.navigate(3); }
     }
 
     // Aktivitas
-    if !root.compact: Hint {
+    if !root.compact && !root.short: Hint {
         x: 16px;
         y: 436px;
         height: 18px;
         font-size: 11px;
         font-weight: 600;
-        text: @tr("AKTIVITAS");
+        text: @tr("" => "AKTIVITAS");
     }
-    Action {
+    btn-his := Action {
         icon: @image-url("icons/history.svg");
         x: 10px;
-        y: 458px;
+        y: root.y-his;
         width: parent.width - 20px;
+        height: root.btn-h;
         compact: root.compact;
-        caption: @tr("Riwayat");
+        caption: @tr("" => "Riwayat");
         selected: root.current-page == 4;
         run => { root.navigate(4); }
     }
@@ -146,55 +192,57 @@ export component NavRail inherits Rectangle {
     // Footer separator + Pengaturan + Tentang + Worker status
     Rectangle {
         x: 12px;
-        y: parent.height - 134px;
+        y: root.y-sep;
         width: parent.width - 24px;
         height: 1px;
         background: Theme.line;
     }
-    Action {
+    btn-set := Action {
         icon: @image-url("icons/settings.svg");
         x: 10px;
-        y: parent.height - 124px;
+        y: root.y-set;
         width: parent.width - 20px;
+        height: root.btn-h;
         compact: root.compact;
-        caption: @tr("Pengaturan");
+        caption: @tr("" => "Pengaturan");
         selected: root.current-page == 5;
         run => { root.navigate(5); }
     }
-    Action {
+    btn-abt := Action {
         icon: @image-url("icons/about.svg");
         x: 10px;
-        y: parent.height - 80px;
+        y: root.y-abt;
         width: parent.width - 20px;
+        height: root.btn-h;
         compact: root.compact;
-        caption: @tr("Tentang");
+        caption: @tr("" => "Tentang");
         selected: root.current-page == 6;
         run => { root.navigate(6); }
     }
     Label {
         x: root.compact ? 26px : 18px;
-        y: parent.height - 32px;
+        y: root.y-dot;
         height: 22px;
         font-size: 12px;
         color: Theme.positive;
-        text: root.compact ? "●" : (root.running ? "●  Memproses" : "●  WOF lokal");
+        text: root.compact ? "●" : (root.running ? @tr("" => "●  Memproses") : @tr("" => "●  WOF lokal"));
     }
 
     // Active indicator pill
     Rectangle {
         x: 0px;
-        y: root.current-page == 0 ? 96px
-            : root.current-page == 1 ? 140px
-            : root.current-page == 2 ? 214px
-            : root.current-page == 7 ? 258px
-            : root.current-page == 8 ? 302px
-            : root.current-page == 9 ? 346px
-            : root.current-page == 3 ? 390px
-            : root.current-page == 4 ? 464px
-            : root.current-page == 5 ? parent.height - 118px
-            : parent.height - 74px;
+        y: (root.current-page == 0 ? root.y-dash
+            : root.current-page == 1 ? root.y-ana
+            : root.current-page == 2 ? root.y-lib
+            : root.current-page == 7 ? root.y-upd
+            : root.current-page == 8 ? root.y-res
+            : root.current-page == 9 ? root.y-que
+            : root.current-page == 3 ? root.y-tst
+            : root.current-page == 4 ? root.y-his
+            : root.current-page == 5 ? root.y-set
+            : root.y-abt) + (root.short ? 4px : 6px);
         width: 4px;
-        height: 28px;
+        height: root.short ? 24px : 28px;
         background: Theme.accent;
         border-radius: 2px;
         animate y {

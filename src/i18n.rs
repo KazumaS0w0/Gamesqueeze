@@ -61,5 +61,16 @@ mod tests {
         assert_eq!(Lang::En.format_decimal(1.5, "GiB"), "1.5 GiB");
         assert!(!include_str!("../i18n/id/LC_MESSAGES/gamesqueeze.po").is_empty());
         assert!(!include_str!("../i18n/en/LC_MESSAGES/gamesqueeze.po").is_empty());
+        let extract = |po: &str| -> std::collections::BTreeSet<String> {
+            po.lines()
+                .filter_map(|l| l.strip_prefix("msgid \"").and_then(|s| s.strip_suffix('"')))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let id_keys = extract(include_str!("../i18n/id/LC_MESSAGES/gamesqueeze.po"));
+        let en_keys = extract(include_str!("../i18n/en/LC_MESSAGES/gamesqueeze.po"));
+        assert_eq!(id_keys, en_keys, "ID and EN .po msgid sets must match");
+        assert!(id_keys.len() >= 150, "expected full UI .po coverage");
     }
 }

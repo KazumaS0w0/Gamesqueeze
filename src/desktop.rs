@@ -231,15 +231,106 @@ fn j14_notify() {
     assert!(!should_notify(true, 3));
 }
 
+pub const ICON_ICO: &[u8] = include_bytes!("../assets/gamesqueeze.ico");
+
+/// Select the best-matching PNG/DIB frame from a multi-size Windows .ico buffer.
+pub fn select_ico_frame(ico: &[u8], target_px: u8) -> Option<&[u8]> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+    if count == 0 || ico.len() < 6 + count * 16 {
+        return None;
+    }
+    let mut best: Option<(u16, usize, usize)> = None;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        let w = match ico[base] {
+            0 => 256u16,
+            v => u16::from(v),
+        };
+        let size =
+            u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]])
+                as usize;
+        let offset = u32::from_le_bytes([
+            ico[base + 12],
+            ico[base + 13],
+            ico[base + 14],
+            ico[base + 15],
+        ]) as usize;
+        if size == 0 || offset.checked_add(size).is_none_or(|end| end > ico.len()) {
+            continue;
+        }
+        let target = u16::from(target_px);
+        let better = match best {
+            None => true,
+            Some((bw, _, _)) => {
+                let cur_ge = w >= target;
+                let best_ge = bw >= target;
+                match (cur_ge, best_ge) {
+                    (true, false) => true,
+                    (true, true) => w < bw,
+                    (false, false) => w > bw,
+                    (false, true) => false,
+                }
+            }
+        };
+        if better {
+            best = Some((w, offset, size));
+        }
+    }
+    best.map(|(_, off, sz)| &ico[off..off + sz])
+}
+
+fn create_hicon(px: i32) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, LR_DEFAULTCOLOR};
+    let Some(frame) = select_ico_frame(ICON_ICO, px.clamp(16, 255) as u8) else {
+        return std::ptr::null_mut();
+    };
+    unsafe {
+        CreateIconFromResourceEx(
+            frame.as_ptr(),
+            frame.len() as u32,
+            1,
+            0x0003_0000,
+            px,
+            px,
+            LR_DEFAULTCOLOR,
+        )
+    }
+}
+
+#[test]
+fn f05_icon_ico() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
+    for px in [16u8, 20, 24, 32] {
+        let frame = select_ico_frame(ICON_ICO, px).expect("missing ico frame");
+        assert!(frame.starts_with(&[0x89, b'P', b'N', b'G']));
+        let hicon = create_hicon(i32::from(px));
+        assert!(
+            !hicon.is_null(),
+            "CreateIconFromResourceEx failed for {px}px"
+        );
+        unsafe {
+            DestroyIcon(hicon);
+        }
+    }
+    assert_eq!(
+        include_bytes!("../assets/tray-icon.png").as_slice(),
+        select_ico_frame(ICON_ICO, 32).unwrap(),
+        "tray-icon.png must stay byte-identical to 32px frame in gamesqueeze.ico"
+    );
+}
+
 pub fn notify_balloon(title: &str, body: &str) {
     use windows_sys::Win32::{
         Foundation::HWND,
         UI::{
             Shell::{
-                NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+                NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
                 Shell_NotifyIconW,
             },
-            WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE},
+            WindowsAndMessaging::{CreateWindowExW, DestroyIcon, DestroyWindow, HWND_MESSAGE},
         },
     };
     let title = title.to_owned();
@@ -265,11 +356,13 @@ pub fn notify_balloon(title: &str, body: &str) {
         if hwnd.is_null() {
             return;
         }
+        let hicon = create_hicon(32);
         let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         data.hWnd = hwnd;
         data.uID = 0x4753;
-        data.uFlags = NIF_INFO | NIF_TIP;
+        data.uFlags = NIF_INFO | NIF_TIP | if !hicon.is_null() { NIF_ICON } else { 0 };
+        data.hIcon = hicon;
         data.dwInfoFlags = NIIF_INFO;
         for (dst, ch) in data.szTip.iter_mut().zip("GameSqueeze".encode_utf16()) {
             *dst = ch;
@@ -287,6 +380,11 @@ pub fn notify_balloon(title: &str, body: &str) {
                 Shell_NotifyIconW(NIM_DELETE, &data);
             }
         }
+        if !hicon.is_null() {
+            unsafe {
+                DestroyIcon(hicon);
+            }
+        }
         unsafe {
             DestroyWindow(hwnd);
         }
@@ -299,9 +397,152 @@ pub fn register_taskbar_restart_message() -> u32 {
     unsafe { RegisterWindowMessageW(msg.as_ptr()) }
 }
 
+pub fn recreate_with_retries<T>(attempts: usize, mut make: impl FnMut() -> Option<T>) -> Option<T> {
+    for _ in 0..attempts.max(1) {
+        if let Some(v) = make() {
+            return Some(v);
+        }
+    }
+    None
+}
+
 #[test]
 fn f09_restart_msg() {
     assert_ne!(register_taskbar_restart_message(), 0);
+    let mut tries = 0usize;
+    let recovered = recreate_with_retries(3, || {
+        tries += 1;
+        (tries == 2).then_some(42)
+    });
+    assert_eq!(recovered, Some(42));
+    assert_eq!(tries, 2);
+    assert_eq!(recreate_with_retries::<i32>(3, || None), None);
+}
+
+static TASKBAR_MSG_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static TASKBAR_CALLBACK: std::sync::Mutex<Option<Box<dyn Fn() + Send + 'static>>> =
+    std::sync::Mutex::new(None);
+
+unsafe extern "system" fn taskbar_wnd_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, PostQuitMessage, WM_DESTROY,
+    };
+    let expected = TASKBAR_MSG_ID.load(std::sync::atomic::Ordering::Acquire);
+    if expected != 0 && msg == expected {
+        if let Ok(guard) = TASKBAR_CALLBACK.lock()
+            && let Some(cb) = guard.as_ref()
+        {
+            cb();
+        }
+        return 0;
+    }
+    if msg == WM_DESTROY {
+        unsafe { PostQuitMessage(0) };
+        return 0;
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+struct TaskbarWatcher {
+    thread_id: u32,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TaskbarWatcher {
+    fn spawn(on_restart: impl Fn() + Send + 'static) -> Option<Self> {
+        use std::sync::mpsc;
+        use windows_sys::Win32::{
+            System::Threading::GetCurrentThreadId,
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DispatchMessageW, GetMessageW, MSG, RegisterClassW,
+                TranslateMessage, WNDCLASSW,
+            },
+        };
+        let msg_id = register_taskbar_restart_message();
+        if msg_id == 0 {
+            return None;
+        }
+        TASKBAR_MSG_ID.store(msg_id, std::sync::atomic::Ordering::Release);
+        if let Ok(mut guard) = TASKBAR_CALLBACK.lock() {
+            *guard = Some(Box::new(on_restart));
+        }
+        let (tx, rx) = mpsc::channel::<u32>();
+        let handle = std::thread::spawn(move || {
+            let class_name: Vec<u16> = "GameSqueezeTaskbarWatcher\0".encode_utf16().collect();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(taskbar_wnd_proc),
+                lpszClassName: class_name.as_ptr(),
+                ..unsafe { std::mem::zeroed() }
+            };
+            unsafe {
+                RegisterClassW(&wc);
+            }
+            // Top-level hidden window (NULL parent, not HWND_MESSAGE) so Explorer's
+            // TaskbarCreated broadcast is delivered here without creating a taskbar button.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            let tid = unsafe { GetCurrentThreadId() };
+            let _ = tx.send(if hwnd.is_null() { 0 } else { tid });
+            if hwnd.is_null() {
+                return;
+            }
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+            }
+        });
+        let tid = rx.recv().ok()?;
+        if tid == 0 {
+            let _ = handle.join();
+            return None;
+        }
+        Some(Self {
+            thread_id: tid,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for TaskbarWatcher {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+        if let Ok(mut guard) = TASKBAR_CALLBACK.lock() {
+            *guard = None;
+        }
+        if self.thread_id != 0 {
+            unsafe {
+                PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+            }
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 fn motion_mode(db: &rusqlite::Connection, update: Option<i32>) -> rusqlite::Result<i32> {
@@ -405,6 +646,7 @@ fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::erro
     let _ = slint::select_bundled_translation(lang.code());
     crate::metrics::set_english_locale(lang == crate::i18n::Lang::En);
     if update == Some(20) {
+        ui.invoke_status();
         ui.invoke_refresh();
     }
     let mut sched = crate::schedule::load_rule(&db);
@@ -562,70 +804,14 @@ fn exit(u: &AppWindow) {
         let _ = slint::quit_event_loop();
     }
 }
-pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), PlatformError> {
-    let _taskbar_msg = register_taskbar_restart_message();
-    let tray = DesktopTray::new().ok().filter(|t| t.show().is_ok());
-    let supported = tray.is_some();
-    ui.set_supported(supported);
-    sync(ui, None);
-    let weak = ui.as_weak();
-    let first = std::cell::Cell::new(true);
-    ui.on_reveal(move || {
-        if let Some(u) = weak.upgrade() {
-            u.set_system_reduce(system_reduce());
-            if first.get()
-                && let Ok(db) = store::connect()
-                && let Ok(Some((x, y, w, h))) = window_bounds(&db, None)
-            {
-                let (cx, cy, cw, ch) = clamp_bounds(x, y, w, h, work_area());
-                u.window()
-                    .set_size(slint::LogicalSize::new(cw as f32, ch as f32));
-                u.window()
-                    .set_position(slint::PhysicalPosition::new(cx, cy));
-            }
-            let _ = u.show();
-            u.set_in_tray(false);
-            u.set_win_minimized(false);
-            u.window().set_minimized(false);
-            if first.replace(false) && u.get_scan_on_open() {
-                u.invoke_scan(false);
-            }
-        }
-    });
-    let weak = ui.as_weak();
-    ui.on_preference(move |id| {
-        if let Some(u) = weak.upgrade() {
-            sync(&u, Some(id))
-        }
-    });
-    let weak = ui.as_weak();
-    ui.on_exit_app(move || {
-        if let Some(u) = weak.upgrade() {
-            exit(&u)
-        }
-    });
-    let weak = ui.as_weak();
-    ui.window().on_close_requested(move || {
-        if let Some(u) = weak.upgrade() {
-            save_window_bounds(&u);
-            if supported && u.get_minimize() {
-                u.set_in_tray(true);
-                if let Ok(db) = store::connect()
-                    && !pref(&db, "first_tray_hint", false, None).unwrap_or(true)
-                {
-                    let _ = pref(&db, "first_tray_hint", false, Some(true));
-                    notify_balloon(
-                        "GameSqueeze berjalan di system tray",
-                        "Klik ikon tray untuk membuka kembali, atau klik kanan → Keluar untuk menutup.",
-                    );
-                }
-                return CloseRequestResponse::HideWindow;
-            }
-            exit(&u)
-        }
-        CloseRequestResponse::KeepWindowShown
-    });
-    if let Some(t) = &tray {
+fn attach_tray(
+    ui: &AppWindow,
+    slot: &std::rc::Rc<std::cell::RefCell<Option<DesktopTray>>>,
+) -> bool {
+    // Drop previous tray handle first so we never duplicate icons on TaskbarCreated.
+    slot.borrow_mut().take();
+    let created = recreate_with_retries(3, || DesktopTray::new().ok().filter(|t| t.show().is_ok()));
+    if let Some(t) = created {
         let weak = ui.as_weak();
         t.on_open_app(move || {
             if let Some(u) = weak.upgrade() {
@@ -658,41 +844,174 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
                 u.invoke_status()
             }
         });
-        let tw = t.as_weak();
-        let weak = ui.as_weak();
-        let last = std::cell::Cell::new(None::<std::time::Instant>);
-        ui.on_status(move || {
-            if let (Some(u), Some(tray)) = (weak.upgrade(), tw.upgrade()) {
-                let active = u.get_running() && !u.get_stopping();
-                let paused = active && u.get_paused();
-                if active
-                    && !u.get_gaming_wait()
-                    && !paused
-                    && tray.get_active()
-                    && !tray.get_paused()
-                    && last.get().is_some_and(|x| x.elapsed().as_secs() < 1)
-                {
-                    return;
-                }
-                last.set(Some(std::time::Instant::now()));
-                tray.set_active(active);
-                tray.set_paused(paused);
-                tray.set_label(if !u.get_running() {
-                    "Siap".into()
-                } else if u.get_stopping() {
-                    "Menghentikan…".into()
-                } else if u.get_gaming_wait() && !paused {
-                    "Gaming · Menunggu game ditutup".into()
-                } else if paused {
-                    "Dijeda".into()
-                } else {
-                    format!("Memproses {:.0}%", u.get_progress() * 100.).into()
-                });
-            }
-        });
+        *slot.borrow_mut() = Some(t);
+        ui.set_supported(true);
+        ui.invoke_status();
+        true
+    } else {
+        ui.set_supported(false);
+        ui.set_minimize(false);
+        false
     }
-    if !hidden(silent, supported) {
-        ui.invoke_reveal()
+}
+
+pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), PlatformError> {
+    use slint::winit_030::WinitWindowAccessor;
+    let tray: std::rc::Rc<std::cell::RefCell<Option<DesktopTray>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let tray_status = tray.clone();
+    let weak_st = ui.as_weak();
+    let last_status = std::cell::Cell::new(None::<std::time::Instant>);
+    ui.on_status(move || {
+        let Some(u) = weak_st.upgrade() else { return };
+        let guard = tray_status.borrow();
+        let Some(t) = guard.as_ref() else { return };
+        let active = u.get_running() && !u.get_stopping();
+        let paused = active && u.get_paused();
+        if active
+            && !u.get_gaming_wait()
+            && !paused
+            && t.get_active()
+            && !t.get_paused()
+            && last_status.get().is_some_and(|x| x.elapsed().as_secs() < 1)
+        {
+            return;
+        }
+        last_status.set(Some(std::time::Instant::now()));
+        let en = u.get_lang_code().eq_ignore_ascii_case("en");
+        t.set_active(active);
+        t.set_paused(paused);
+        t.set_label(if !u.get_running() {
+            if en { "Ready" } else { "Siap" }.into()
+        } else if u.get_stopping() {
+            if en { "Stopping…" } else { "Menghentikan…" }.into()
+        } else if u.get_gaming_wait() && !paused {
+            if en {
+                "Gaming · Waiting for game to close"
+            } else {
+                "Gaming · Menunggu game ditutup"
+            }
+            .into()
+        } else if paused {
+            if en { "Paused" } else { "Dijeda" }.into()
+        } else if en {
+            format!("Processing {:.0}%", u.get_progress() * 100.).into()
+        } else {
+            format!("Memproses {:.0}%", u.get_progress() * 100.).into()
+        });
+    });
+
+    let supported = attach_tray(ui, &tray);
+    sync(ui, None);
+    let weak = ui.as_weak();
+    let first = std::cell::Cell::new(true);
+    ui.on_reveal(move || {
+        if let Some(u) = weak.upgrade() {
+            u.set_system_reduce(system_reduce());
+            if first.get()
+                && let Ok(db) = store::connect()
+                && let Ok(Some((x, y, w, h))) = window_bounds(&db, None)
+            {
+                let (cx, cy, cw, ch) = clamp_bounds(x, y, w, h, work_area());
+                u.window()
+                    .set_size(slint::LogicalSize::new(cw as f32, ch as f32));
+                u.window()
+                    .set_position(slint::PhysicalPosition::new(cx, cy));
+            }
+            let _ = u.show();
+            u.set_in_tray(false);
+            u.set_win_minimized(false);
+            u.window().set_minimized(false);
+            let _ = u.window().with_winit_window(|w| {
+                w.set_minimized(false);
+                w.focus_window();
+            });
+            if first.replace(false) {
+                u.invoke_load_cache();
+                if u.get_scan_on_open() {
+                    u.invoke_scan(false);
+                }
+            }
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_preference(move |id| {
+        if let Some(u) = weak.upgrade() {
+            sync(&u, Some(id))
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_exit_app(move || {
+        if let Some(u) = weak.upgrade() {
+            exit(&u)
+        }
+    });
+    let weak = ui.as_weak();
+    ui.window().on_close_requested(move || {
+        if let Some(u) = weak.upgrade() {
+            save_window_bounds(&u);
+            if u.get_supported() && u.get_minimize() {
+                u.set_in_tray(true);
+                if let Ok(db) = store::connect()
+                    && !pref(&db, "first_tray_hint", false, None).unwrap_or(true)
+                {
+                    let _ = pref(&db, "first_tray_hint", false, Some(true));
+                    let en = u.get_lang_code().eq_ignore_ascii_case("en");
+                    notify_balloon(
+                        if en {
+                            "GameSqueeze is running in the system tray"
+                        } else {
+                            "GameSqueeze berjalan di system tray"
+                        },
+                        if en {
+                            "Click the tray icon to reopen, or right-click → Quit to exit."
+                        } else {
+                            "Klik ikon tray untuk membuka kembali, atau klik kanan → Keluar untuk menutup."
+                        },
+                    );
+                }
+                return CloseRequestResponse::HideWindow;
+            }
+            exit(&u)
+        }
+        CloseRequestResponse::KeepWindowShown
+    });
+
+    // Re-register tray icon cleanly when Windows Explorer restarts (f09_restart)
+    let weak_tb = ui.as_weak();
+    let tray_tb = tray.clone();
+    ui.on_recreate_tray(move || {
+        if let Some(u) = weak_tb.upgrade() {
+            if attach_tray(&u, &tray_tb) {
+                sync(&u, None);
+            } else {
+                let en = u.get_lang_code().eq_ignore_ascii_case("en");
+                u.set_problem(
+                    if en {
+                        "System tray unavailable after Explorer restart; window restored."
+                    } else {
+                        "Ikon tray gagal didaftar ulang setelah Explorer restart; jendela ditampilkan."
+                    }
+                    .into(),
+                );
+                u.invoke_reveal();
+            }
+        }
+    });
+    let weak_watcher = ui.as_weak();
+    let _taskbar_watcher = TaskbarWatcher::spawn(move || {
+        let _ = weak_watcher.upgrade_in_event_loop(|u| u.invoke_recreate_tray());
+    });
+
+    if hidden(silent, supported) {
+        ui.set_in_tray(true);
+    } else {
+        if silent && !supported {
+            ui.set_problem(
+                "Ikon system tray tidak tersedia; GameSqueeze dibuka dalam jendela biasa.".into(),
+            );
+        }
+        ui.invoke_reveal();
     }
     let wake = instance
         .try_clone()
@@ -715,6 +1034,7 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
         SetEvent(instance.as_raw_handle());
     }
     let _ = waiter.join();
-    drop(tray);
+    drop(_taskbar_watcher);
+    tray.borrow_mut().take();
     result
 }

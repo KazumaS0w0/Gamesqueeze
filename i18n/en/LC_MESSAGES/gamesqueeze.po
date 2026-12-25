@@ -43,11 +43,41 @@ msgstr "Settings"
 msgid "Tentang"
 msgstr "About"
 
+msgid "●  Memproses"
+msgstr "●  Processing"
+
+msgid "●  WOF lokal"
+msgstr "●  Local WOF"
+
+msgid "Dipindai"
+msgstr "Scanned"
+
+msgid "Analisis…"
+msgstr "Analyzing…"
+
+msgid "Menguji…"
+msgstr "Testing…"
+
+msgid "Memindai…"
+msgstr "Scanning…"
+
 msgid "Pindai ulang"
 msgstr "Rescan"
 
 msgid "+ Tambah folder"
 msgstr "+ Add folder"
+
+msgid "Dijeda"
+msgstr "Paused"
+
+msgid "Jeda Gaming"
+msgstr "Gaming Pause"
+
+msgid "Ctrl + K   Cari menu atau game     ·     Seret satu folder game untuk menambahkannya"
+msgstr "Ctrl + K   Search menus or games     ·     Drag a game folder here to add it"
+
+msgid "Coba lagi"
+msgstr "Retry"
 
 msgid "Ruang dihemat"
 msgstr "Space saved"
@@ -58,8 +88,74 @@ msgstr "Additional potential"
 msgid "Instalasi"
 msgstr "Installations"
 
+msgid "Dari"
+msgstr "From"
+
+msgid "semua drive aktif"
+msgstr "all active drives"
+
+msgid "Drive"
+msgstr "Drive"
+
+msgid "Belum dianalisis"
+msgstr "Not analyzed yet"
+
+msgid "drive"
+msgstr "drives"
+
+msgid "indikasi DS"
+msgstr "DS hints"
+
 msgid "Analisis potensi"
 msgstr "Analyze potential"
+
+msgid "game berubah  ·  Tinjau →"
+msgstr "games changed  ·  Review →"
+
+msgid "Kompres semua game"
+msgstr "Compress all games"
+
+msgid "Kompres game di"
+msgstr "Compress games on"
+
+msgid "Pilih metode untuk semua game yang memenuhi syarat. Daftar lengkap ditampilkan sebelum persetujuan."
+msgstr "Pick a method for all eligible games. Full summary is shown before approval."
+
+msgid "Pilih metode khusus game layak di drive"
+msgstr "Pick a method for eligible games on drive"
+
+msgid "Daftar lengkap ditampilkan sebelum persetujuan."
+msgstr "Full summary is shown before approval."
+
+msgid "Penyimpanan per drive (% dari ukuran game)"
+msgstr "Storage per drive (% of game size)"
+
+msgid "Penyimpanan per drive (ukuran game)"
+msgstr "Storage per drive (game size)"
+
+msgid "Semua drive ▼"
+msgstr "All drives ▼"
+
+msgid "Semua drive"
+msgstr "All drives"
+
+msgid "Ukuran setelah estimasi"
+msgstr "Estimated size"
+
+msgid "Potensi tambahan (bergaris)"
+msgstr "Additional potential (striped)"
+
+msgid "Sudah dihemat"
+msgstr "Already saved"
+
+msgid "Membaca folder game…"
+msgstr "Reading game folders…"
+
+msgid "Belum ada game. Tambahkan folder instalasi untuk memulai."
+msgstr "No games yet. Add an installation folder to start."
+
+msgid "Klik drive untuk menyaring KPI Dashboard & target kompresi."
+msgstr "Click a drive to filter Dashboard KPIs & compression scope."
 
 msgid "Lihat Library →"
 msgstr "View Library →"
@@ -79,20 +175,380 @@ msgstr "View table"
 msgid "Lihat grafik"
 msgstr "View chart"
 
+msgid "Belum ada riwayat kompresi atau dekompresi untuk ditampilkan."
+msgstr "No compression or decompression history yet."
+
+msgid "Arahkan / panah ← → lalu Enter untuk buka Riwayat hari · Mint: hemat · Kuning: terpakai"
+msgstr "Hover / ← → arrows then Enter to open day history · Mint: saved · Amber: used"
+
+msgid "Belum ada volume lokal terdeteksi"
+msgstr "No local volumes detected"
+
+msgid "terpakai"
+msgstr "used"
+
+msgid "Kapasitas tidak tersedia"
+msgstr "Capacity unavailable"
+
 msgid "Cari game"
 msgstr "Search games"
+
+msgid "Semua plat."
+msgstr "All plat."
+
+msgid "Manual"
+msgstr "Manual"
+
+msgid "Semua st."
+msgstr "All status"
+
+msgid "Siap"
+msgstr "Ready"
+
+msgid "Optimal"
+msgstr "Optimized"
+
+msgid "Perlu ulang"
+msgstr "Needs redo"
+
+msgid "Tak siap"
+msgstr "Unavailable"
+
+msgid "Urut: Besar"
+msgstr "Sort: Size"
+
+msgid "Urut: Hemat"
+msgstr "Sort: Saved"
+
+msgid "Urut: Potensi"
+msgstr "Sort: Potential"
+
+msgid "Urut: Nama"
+msgstr "Sort: Name"
+
+msgid "Drive: Semua"
+msgstr "Drive: All"
+
+msgid "Drive:"
+msgstr "Drive:"
+
+msgid "DS: Semua"
+msgstr "DS: All"
+
+msgid "DS: Terdok."
+msgstr "DS: Doc."
+
+msgid "DS: Indikasi"
+msgstr "DS: Hinted"
+
+msgid "DS: Belum tahu"
+msgstr "DS: Unknown"
+
+msgid "Batal pilih"
+msgstr "Clear"
+
+msgid "Kompres pilihan"
+msgstr "Compress selected"
+
+msgid "Menyiapkan daftar game terpilih untuk ditinjau."
+msgstr "Preparing selected games for review."
+
+msgid "game berubah setelah kompresi"
+msgstr "games changed after compression"
+
+msgid "Kompres ulang semua"
+msgstr "Recompress all"
+
+msgid "Kompres ulang pembaruan"
+msgstr "Recompress updates"
+
+msgid "Meninjau hanya file baru atau berubah pada game terkelola."
+msgstr "Reviewing only new or changed files in managed games."
+
+msgid "Pilih semua hasil filter"
+msgstr "Select all filtered results"
+
+msgid "Game"
+msgstr "Games"
+
+msgid "Ukuran asli"
+msgstr "Logical size"
+
+msgid "Hemat"
+msgstr "Saved"
+
+msgid "Potensi"
+msgstr "Potential"
+
+msgid "Tidak ada aset baru yang layak dikompres ulang"
+msgstr "No new eligible assets to recompress"
+
+msgid "Tidak ada file terkelola yang bisa dipulihkan"
+msgstr "No managed files available to restore"
+
+msgid "Tidak ada game yang cocok"
+msgstr "No matching games"
 
 msgid "Reset filter"
 msgstr "Reset filters"
 
+msgid "Pilih"
+msgstr "Select"
+
+msgid "Di luar"
+msgstr "External"
+
+msgid "Kompres"
+msgstr "Compress"
+
+msgid "Pulihkan"
+msgstr "Restore"
+
+msgid "Terbesar"
+msgstr "Largest"
+
+msgid "Peta game"
+msgstr "Treemap"
+
+msgid "Kapasitas"
+msgstr "Capacity"
+
+msgid "Tidak ada data lengkap"
+msgstr "No complete data"
+
+msgid "Luas berdasarkan alokasi terukur · 20 game terbesar dan lainnya"
+msgstr "Area by measured allocation · Top 20 games and others"
+
+msgid "Belum ada game dengan estimasi potensi"
+msgstr "No games with potential estimates yet"
+
+msgid "Belum ada instalasi terdeteksi"
+msgstr "No installations detected"
+
+msgid "Antrean kosong. Pilih game dari Library untuk memulai."
+msgstr "Queue is empty. Pick a game from Library to begin."
+
+msgid "Jeda manual · Tekan Lanjut untuk memeriksa game lagi."
+msgstr "Manual pause · Press Resume to check running games again."
+
+msgid "Gaming · Antrean lanjut setelah game ditutup dan file diperiksa."
+msgstr "Gaming · Queue resumes after the game closes and files are verified."
+
+msgid "Hemat terverifikasi:"
+msgstr "Verified saved:"
+
+msgid "Laju"
+msgstr "Rate"
+
+msgid "CPU"
+msgstr "CPU"
+
+msgid "Baca"
+msgstr "Read"
+
+msgid "Tulis"
+msgstr "Write"
+
+msgid "Laju logis · 10 dtk"
+msgstr "Logical rate · 10s"
+
+msgid "CPU GameSqueeze · 0–100%"
+msgstr "GameSqueeze CPU · 0–100%"
+
+msgid "I/O GameSqueeze · skala otomatis"
+msgstr "GameSqueeze I/O · auto-scale"
+
+msgid "Lanjut"
+msgstr "Resume"
+
+msgid "Jeda"
+msgstr "Pause"
+
+msgid "Lewati"
+msgstr "Skip"
+
+msgid "Menunggu…"
+msgstr "Stopping…"
+
+msgid "Batalkan"
+msgstr "Cancel"
+
+msgid "Selesai"
+msgstr "Done"
+
+msgid "Terhenti"
+msgstr "Stopped"
+
+msgid "Tidak diproses"
+msgstr "Not processed"
+
+msgid "Menunggu"
+msgstr "Waiting"
+
+msgid "Memproses"
+msgstr "Processing"
+
+msgid "Naikkan"
+msgstr "Move up"
+
+msgid "Turunkan"
+msgstr "Move down"
+
+msgid "Bandingkan empat metode"
+msgstr "Compare four methods"
+
+msgid "Hanya salinan 1 MiB dari tengah file yang dikompres. Hasil ini bukan estimasi seluruh game. Pilih aset game, bukan file pribadi."
+msgstr "Only a 1 MiB copy from the middle of the file is compressed. This is not a whole-game estimate. Pick a game asset, not personal files."
+
+msgid "Pilih file aset"
+msgstr "Pick asset file"
+
+msgid "Uji sampel game"
+msgstr "Test game sample"
+
+msgid "Batal uji"
+msgstr "Cancel test"
+
+msgid "Metode"
+msgstr "Method"
+
+msgid "Ukuran hasil"
+msgstr "Output size"
+
+msgid "Durasi"
+msgstr "Duration"
+
+msgid "50 pekerjaan terakhir"
+msgstr "Last 50 jobs"
+
+msgid "Riwayat tanggal"
+msgstr "History for"
+
+msgid "Hapus tgl ×"
+msgstr "Clear date ×"
+
 msgid "Ekspor CSV"
 msgstr "Export CSV"
+
+msgid "Semua"
+msgstr "All"
+
+msgid "Parsial"
+msgstr "Partial"
+
+msgid "Belum ada pekerjaan kompresi atau dekompresi yang cocok."
+msgstr "No matching compression or decompression jobs yet."
 
 msgid "Sistem dan tampilan"
 msgstr "System & display"
 
+msgid "Jalankan saat masuk Windows"
+msgstr "Start when signing in to Windows"
+
+msgid "Mulai di tray tanpa memindai game."
+msgstr "Start in system tray without scanning games."
+
+msgid "Tutup ke system tray"
+msgstr "Close to system tray"
+
+msgid "Tombol × menyembunyikan jendela. Gunakan Keluar untuk berhenti."
+msgstr "× hides the window. Use Quit from tray menu to exit."
+
+msgid "Tak tersedia"
+msgstr "Unavailable"
+
+msgid "Aktif"
+msgstr "On"
+
+msgid "Nonaktif"
+msgstr "Off"
+
+msgid "Gerakan antarmuka"
+msgstr "Interface motion"
+
+msgid "Sistem mengikuti pengaturan animasi Windows secara otomatis."
+msgstr "System follows Windows animation settings automatically."
+
+msgid "Sistem"
+msgstr "System"
+
+msgid "Penuh"
+msgstr "Full"
+
+msgid "Dikurangi"
+msgstr "Reduced"
+
+msgid "Antrean · Prioritas CPU terendah."
+msgstr "Queue · Lowest CPU priority."
+
+msgid "Antrean · Prioritas CPU di bawah normal."
+msgstr "Queue · Below-normal CPU priority."
+
+msgid "Antrean · Prioritas CPU normal, tetap satu file sekaligus."
+msgstr "Queue · Normal CPU priority, still one file at a time."
+
+msgid "Antrean · Jeda otomatis saat game Library terdeteksi. Jeda manual tetap berlaku."
+msgstr "Queue · Auto-pauses when a Library game is running. Manual pause still applies."
+
 msgid "Tema aplikasi"
 msgstr "App theme"
+
+msgid "Kompresi & pemindaian default"
+msgstr "Default compression & scanning"
+
+msgid "Pindai saat buka:"
+msgstr "Scan on open:"
+
+msgid "Estimasi otomatis:"
+msgstr "Auto-estimate:"
+
+msgid "Notif selesai:"
+msgstr "Done alert:"
+
+msgid "Bahasa:"
+msgstr "Language:"
+
+msgid "Kecualikan ekstensi (mis. .pak,.vpk)"
+msgstr "Exclude extensions (e.g. .pak,.vpk)"
+
+msgid "Simpan aturan"
+msgstr "Save rules"
+
+msgid "Jadwal otomatis (opsional)"
+msgstr "Automatic schedule (optional)"
+
+msgid "Jadwal:"
+msgstr "Schedule:"
+
+msgid "Jam:"
+msgstr "Hour:"
+
+msgid "Wajib charger:"
+msgstr "Require AC:"
+
+msgid "Wajib idle:"
+msgstr "Require idle:"
+
+msgid "Ya"
+msgstr "Yes"
+
+msgid "Tidak"
+msgstr "No"
+
+msgid "Game disetujui untuk jadwal (game DirectStorage selalu butuh review manual)"
+msgstr "Approved games for schedule (DirectStorage games always require manual review)"
+
+msgid "Belum ada game layak untuk dijadwalkan."
+msgstr "No eligible games available to schedule."
+
+msgid "Disetujui"
+msgstr "Approved"
+
+msgid "Folder manual"
+msgstr "Manual folders"
+
+msgid "Keluarkan"
+msgstr "Remove"
 
 msgid "Keluar GameSqueeze"
 msgstr "Quit GameSqueeze"
@@ -100,20 +556,122 @@ msgstr "Quit GameSqueeze"
 msgid "Reset preferensi"
 msgstr "Reset preferences"
 
+msgid ""
+"GameSqueeze   /   2.0.0\n"
+"\n"
+"Kompresi transparan Windows Overlay Filter (WOF) lokal tanpa akun, layanan latar, atau telemetri.\n"
+"\n"
+"Folder manual dan riwayat tersimpan di %LOCALAPPDATA%\\GameSqueeze\\library.db (atau folder aplikasi pada mode --portable).\n"
+"Lisensi: Slint (Royalty-free / GPLv3 sesuai distribusi), SQLite (Public Domain), dependensi Rust MIT/Apache-2.0.\n"
+"Referensi DirectStorage: https://github.com/microsoft/DirectStorage"
+msgstr ""
+"GameSqueeze   /   2.0.0\n"
+"\n"
+"Local Windows Overlay Filter (WOF) transparent compression with no accounts, background services, or telemetry.\n"
+"\n"
+"Manual folders and history are stored in %LOCALAPPDATA%\\GameSqueeze\\library.db (or the app folder in --portable mode).\n"
+"Licenses: Slint (Royalty-free / GPLv3 per distribution), SQLite (Public Domain), Rust crates MIT/Apache-2.0.\n"
+"DirectStorage reference: https://github.com/microsoft/DirectStorage"
+
+msgid "Cari menu atau game…"
+msgstr "Search menus or games…"
+
+msgid "Tidak ada hasil"
+msgstr "No results"
+
+msgid "↑ ↓  Pilih     Enter  Buka     Esc  Tutup"
+msgstr "↑ ↓  Select     Enter  Open     Esc  Close"
+
+msgid "Pekerjaan sedang berjalan"
+msgstr "Job in progress"
+
+msgid "GameSqueeze tidak boleh ditutup paksa saat berkas sedang diproses. Pilih untuk menunggu selesai atau membatalkan setelah berkas aktif rampung."
+msgstr "GameSqueeze must not be force-closed while processing files. Wait for completion or cancel after the active file finishes."
+
+msgid "Tunggu selesai"
+msgstr "Wait to finish"
+
+msgid "Batalkan setelah file aktif"
+msgstr "Cancel after active file"
+
 msgid "Mematikan PC otomatis"
 msgstr "Automatic PC shutdown"
 
 msgid "Seluruh pekerjaan selesai tanpa error. PC akan dimatikan setelah hitungan mundur habis kecuali dibatalkan."
 msgstr "All jobs completed cleanly. PC will shut down after the countdown unless cancelled."
 
+msgid "dtk"
+msgstr "s"
+
 msgid "Batalkan matikan PC"
 msgstr "Cancel shutdown"
+
+msgid "Game berindikasi DirectStorage (lewati secara default · khusus batch ini)"
+msgstr "DirectStorage-indicated games (skipped by default · this batch only)"
+
+msgid ""
+"Panduan DirectStorage\n"
+"DirectStorage adalah API pemuatan aset game, bukan metode kompresi disk WOF. Kehadiran dstorage.dll tidak membuktikan GPU decompression aktif.\n"
+"\n"
+"Cara ukur pribadi: muat save game yang sama 2× sebelum kompresi (catat waktu muat kedua), kompres game, lalu muat save yang sama 2× lagi. Jika lebih lambat, pulihkan lewat Dekompresi.\n"
+"Referensi: https://github.com/microsoft/DirectStorage"
+msgstr ""
+"DirectStorage Guide\n"
+"DirectStorage is a game asset-loading API, not a WOF disk compression method. Presence of dstorage.dll does not prove GPU decompression is active.\n"
+"\n"
+"How to measure: load the same save twice before compression (record the 2nd load), compress the game, then load the same save twice again. If slower, restore via Decompress.\n"
+"Reference: https://github.com/microsoft/DirectStorage"
+
+msgid "Tutup panduan DS"
+msgstr "Hide DS guide"
+
+msgid "Pelajari lebih lanjut"
+msgstr "Learn more"
+
+msgid "✓ Sertakan semua DS (batch ini)"
+msgstr "✓ Include all DS (this batch)"
+
+msgid "Lewati DS (default aman)"
+msgstr "Skip DS (safe default)"
+
+msgid "Tinjau kompresi"
+msgstr "Review compression"
+
+msgid "Kompres (batch ini)"
+msgstr "Compress (this batch)"
+
+msgid "Tinjau dekompresi"
+msgstr "Review decompression"
+
+msgid "Buka folder di Explorer"
+msgstr "Open folder in Explorer"
 
 msgid "Matikan PC setelah batch sukses (khusus batch ini)"
 msgstr "Shut down PC after batch succeeds (this batch only)"
 
-msgid "Jadwal otomatis (opsional)"
-msgstr "Automatic schedule (optional)"
+msgid "Setujui dan mulai"
+msgstr "Approve and start"
+
+msgid "Coba lagi berkas gagal"
+msgstr "Retry failed files"
+
+msgid "Pulihkan hasil kompresi ini"
+msgstr "Restore this compression job"
+
+msgid "Batal"
+msgstr "Cancel"
+
+msgid "Tutup"
+msgstr "Close"
+
+msgid "Buka GameSqueeze"
+msgstr "Open GameSqueeze"
+
+msgid "Lanjutkan"
+msgstr "Resume"
+
+msgid "Keluar"
+msgstr "Quit"
 
 msgid "{n} game"
 msgid_plural "{n} games"
