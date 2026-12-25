@@ -2005,7 +2005,7 @@ fn os_queue_view() {
                 window.unwrap().set_theme(i - 7);
             }
         });
-        click(90., 304.);
+        click(90., 656.);
         assert_eq!(app.get_page(), 5);
         click(710., 420.);
         assert_eq!(choice.get(), 6);
@@ -2026,9 +2026,9 @@ fn os_queue_view() {
                     [[13, 16, 21], [25, 26, 29], [0, 0, 0], [244, 246, 251]][i as usize]
                 );
             }
-            let background = pixel(19, 95);
+            let background = pixel(14, 108);
             assert!(
-                (87..105).any(|y| (24..42).any(|x| pixel(x, y) != background)),
+                (99..121).any(|y| (18..40).any(|x| pixel(x, y) != background)),
                 "Dashboard icon missing"
             );
         }
@@ -2043,7 +2043,7 @@ fn os_queue_view() {
         assert_eq!(jobs.next(), Some(0));
         telemetry_local::bind(&app);
         app.set_running(true);
-        click(90., 474.);
+        click(90., 360.);
         assert_eq!(app.get_page(), 9);
         click(1125., 450.);
         assert_eq!(app.get_queue().row_data(1).unwrap().name, "Gamma");
@@ -2071,11 +2071,11 @@ fn os_queue_view() {
             click(x, 245.);
             assert_eq!(app.get_metric(), id);
         }
-        click(954., 325.);
+        click(820., 326.);
         assert!(app.get_paused());
-        click(954., 325.);
+        click(820., 326.);
         assert!(!app.get_paused());
-        click(90., 138.);
+        click(90., 154.);
         assert_eq!(app.get_page(), 1);
         click(1100., 120.);
         let sample = Game {
@@ -2084,6 +2084,7 @@ fn os_queue_view() {
             path: PathBuf::from(r"D:\Fixture"),
             drive: "D:".into(),
             size: 1048576,
+            allocated: 1048576,
             ..Default::default()
         };
         let empty_sel = std::collections::HashSet::new();
@@ -2092,10 +2093,10 @@ fn os_queue_view() {
         assert_eq!(row.saved_label, "0 B");
         assert_eq!(row.estimate_label, "—");
         assert!(row.meta.contains("Steam"));
-        click(438., 334.);
+        click(420., 334.);
         assert_eq!(app.get_view(), 1);
         assert_eq!(app.get_tiles().row_count(), 1);
-        click(560., 334.);
+        click(540., 334.);
         assert_eq!(app.get_view(), 2);
         app.set_volumes(rows(vec![Row {
             name: "D:".into(),

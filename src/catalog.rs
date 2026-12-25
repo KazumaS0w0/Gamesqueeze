@@ -168,7 +168,8 @@ pub fn inspect_with_exclusions(path: &Path, excluded: &[String]) -> Game {
             .unwrap_or_default(),
         ..Default::default()
     };
-    if let Err(err) = crate::engine::check_root(path) {
+    let check_path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    if let Err(err) = crate::engine::check_root(&check_path) {
         g.block_reason = Some(err.to_string());
     }
     let mut seen_fids = std::collections::HashSet::new();
