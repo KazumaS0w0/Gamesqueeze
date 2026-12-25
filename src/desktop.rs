@@ -1,0 +1,328 @@
+use std::{io, path::Path};
+use winreg::{RegKey, enums::*};
+const NAME: &str = "GameSqueeze";
+#[test]
+fn launch_rules() {
+    assert!(hidden(true, true));
+    assert!(!hidden(true, false));
+    assert!(!hidden(false, true));
+}
+#[test]
+fn quoted_path() {
+    assert_eq!(
+        command(Path::new(r"C:\A B\遊戲.exe")).unwrap(),
+        r#""C:\A B\遊戲.exe" --tray"#
+    );
+}
+#[test]
+#[ignore = "temporary HKCU test key only"]
+fn os_runkey() {
+    let root = RegKey::predef(HKEY_CURRENT_USER);
+    let name = format!(r"Software\GameSqueeze-test-{}", std::process::id());
+    let (k, disp) = root.create_subkey(&name).unwrap();
+    assert_eq!(disp, REG_CREATED_NEW_KEY);
+    let result = (|| -> io::Result<bool> {
+        set(&k, "test", true)?;
+        let on = state(&k, "test")?;
+        set(&k, "test", false)?;
+        let off = !state(&k, "test")?;
+        k.set_value(NAME, &"other")?;
+        Ok(on
+            && off
+            && set(&k, "test", false).is_err()
+            && k.get_value::<String, _>(NAME)? == "other")
+    })();
+    drop(k);
+    root.delete_subkey(&name).unwrap();
+    assert!(result.unwrap());
+}
+
+fn hidden(request: bool, available: bool) -> bool {
+    request && available
+}
+fn command(path: &Path) -> io::Result<String> {
+    let exe = path.to_str().ok_or(io::Error::other("Path tidak valid"))?;
+    let value = format!(r#""{exe}" --tray"#);
+    if !path.is_absolute() || value.encode_utf16().count() >= 260 {
+        return Err(io::Error::other("Path startup tidak didukung"));
+    }
+    Ok(value)
+}
+fn state(k: &RegKey, expected: &str) -> io::Result<bool> {
+    match k.get_value::<String, _>(NAME) {
+        Ok(s) if s == expected => Ok(true),
+        Ok(_) => Err(io::Error::other(
+            "Entri GameSqueeze menunjuk ke instalasi lain",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+fn set(k: &RegKey, expected: &str, on: bool) -> io::Result<()> {
+    if state(k, expected)? != on {
+        if on {
+            k.set_value(NAME, &expected)?
+        } else {
+            k.delete_value(NAME)?
+        }
+    }
+    if state(k, expected)? != on {
+        return Err(io::Error::other("Startup tidak tersimpan"));
+    }
+    Ok(())
+}
+fn startup(update: Option<bool>) -> io::Result<bool> {
+    let hive = RegKey::predef(HKEY_CURRENT_USER);
+    let key = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    let expected = command(&std::env::current_exe()?)?;
+    if let Some(on) = update {
+        let (k, _) = hive.create_subkey(key)?;
+        set(&k, &expected, on)?;
+        return Ok(on);
+    }
+    match hive.open_subkey(key) {
+        Ok(k) => state(&k, &expected),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[test]
+fn instance_signal() {
+    let name = format!(r"Local\GameSqueeze-test-{}", std::process::id());
+    let first = claim(&name, false).unwrap().unwrap();
+    assert!(claim(&name, true).unwrap().is_none());
+    assert_eq!(
+        unsafe { WaitForSingleObject(first.as_raw_handle(), 0) },
+        258
+    );
+    assert!(claim(&name, false).unwrap().is_none());
+    assert_eq!(
+        unsafe { WaitForSingleObject(first.as_raw_handle(), 500) },
+        0
+    );
+}
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use windows_sys::Win32::{
+    Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+    System::Threading::*,
+};
+#[test]
+fn persist() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    assert!(pref(&db, "tray", true, None).unwrap());
+    pref(&db, "tray", true, Some(false)).unwrap();
+    assert!(!pref(&db, "tray", true, None).unwrap());
+}
+
+fn pref(
+    db: &rusqlite::Connection,
+    k: &str,
+    default: bool,
+    change: Option<bool>,
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    if let Some(v) = change {
+        db.execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+            (k, v),
+        )?;
+    }
+    Ok(db
+        .query_row("SELECT value='1' FROM settings WHERE key=?", [k], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .unwrap_or(default))
+}
+// The named auto-reset event is both a session-local guard and the restore signal.
+fn claim(name: &str, silent: bool) -> io::Result<Option<OwnedHandle>> {
+    let key = name.encode_utf16().chain([0]).collect::<Vec<_>>();
+    unsafe {
+        let event = CreateEventW(std::ptr::null(), 0, 0, key.as_ptr());
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        let owned = OwnedHandle::from_raw_handle(event);
+        if exists {
+            if !silent && SetEvent(event) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(None);
+        }
+        Ok(Some(owned))
+    }
+}
+
+use crate::{AppWindow, DesktopTray, store};
+use slint::{CloseRequestResponse, ComponentHandle, PlatformError};
+pub fn instance(silent: bool) -> io::Result<Option<OwnedHandle>> {
+    claim(r"Local\GameSqueeze.Show.v1", silent)
+}
+fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::error::Error>> {
+    if update.is_none() {
+        store::load(None)?;
+    }
+    let db = store::connect()?;
+    db.busy_timeout(std::time::Duration::from_millis(50))?;
+    ui.set_minimize(
+        pref(
+            &db,
+            "close_to_tray",
+            true,
+            (update == Some(1)).then(|| !ui.get_minimize()),
+        )? && ui.get_supported(),
+    );
+    ui.set_reduce(pref(
+        &db,
+        "reduce_motion",
+        false,
+        (update == Some(2)).then(|| !ui.get_reduce()),
+    )?);
+    ui.set_autostart(startup((update == Some(0)).then(|| !ui.get_autostart()))?);
+    Ok(())
+}
+fn sync(ui: &AppWindow, update: Option<i32>) {
+    match settings(ui, update) {
+        Ok(()) => ui.set_problem("".into()),
+        Err(e) => ui.set_problem(e.to_string().into()),
+    }
+}
+fn exit(u: &AppWindow) {
+    if u.get_running() || u.get_testing() || u.get_analyzing() {
+        u.invoke_reveal();
+        u.set_notice("Tunggu proses selesai atau batalkan pekerjaan sebelum keluar.".into())
+    } else {
+        let _ = slint::quit_event_loop();
+    }
+}
+pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), PlatformError> {
+    let tray = DesktopTray::new().ok().filter(|t| t.show().is_ok());
+    let supported = tray.is_some();
+    ui.set_supported(supported);
+    sync(ui, None);
+    let weak = ui.as_weak();
+    let first = std::cell::Cell::new(true);
+    ui.on_reveal(move || {
+        if let Some(u) = weak.upgrade() {
+            let _ = u.show();
+            u.window().set_minimized(false);
+            if first.replace(false) {
+                u.invoke_scan(false);
+            }
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_preference(move |id| {
+        if let Some(u) = weak.upgrade() {
+            sync(&u, Some(id))
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_exit_app(move || {
+        if let Some(u) = weak.upgrade() {
+            exit(&u)
+        }
+    });
+    let weak = ui.as_weak();
+    ui.window().on_close_requested(move || {
+        if let Some(u) = weak.upgrade() {
+            if supported && u.get_minimize() {
+                return CloseRequestResponse::HideWindow;
+            }
+            exit(&u)
+        }
+        CloseRequestResponse::KeepWindowShown
+    });
+    if let Some(t) = &tray {
+        let weak = ui.as_weak();
+        t.on_open_app(move || {
+            if let Some(u) = weak.upgrade() {
+                u.invoke_reveal()
+            }
+        });
+        let weak = ui.as_weak();
+        t.on_settings(move || {
+            if let Some(u) = weak.upgrade() {
+                u.invoke_reveal();
+                if !u.get_running() {
+                    u.set_page(5)
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        t.on_exit_app(move || {
+            if let Some(u) = weak.upgrade() {
+                exit(&u)
+            }
+        });
+        let weak = ui.as_weak();
+        t.on_toggle(move || {
+            if let Some(u) = weak.upgrade()
+                && u.get_running()
+                && !u.get_stopping()
+            {
+                u.set_paused(!u.get_paused());
+                u.invoke_control(i32::from(u.get_paused()));
+                u.invoke_status()
+            }
+        });
+        let tw = t.as_weak();
+        let weak = ui.as_weak();
+        let last = std::cell::Cell::new(None::<std::time::Instant>);
+        ui.on_status(move || {
+            if let (Some(u), Some(tray)) = (weak.upgrade(), tw.upgrade()) {
+                let active = u.get_running() && !u.get_stopping();
+                let paused = active && u.get_paused();
+                if active
+                    && !paused
+                    && tray.get_active()
+                    && !tray.get_paused()
+                    && last.get().is_some_and(|x| x.elapsed().as_secs() < 1)
+                {
+                    return;
+                }
+                last.set(Some(std::time::Instant::now()));
+                tray.set_active(active);
+                tray.set_paused(paused);
+                tray.set_label(if !u.get_running() {
+                    "Siap".into()
+                } else if u.get_stopping() {
+                    "Menghentikan…".into()
+                } else if paused {
+                    "Dijeda".into()
+                } else {
+                    format!("Memproses {:.0}%", u.get_progress() * 100.).into()
+                });
+            }
+        });
+    }
+    if !hidden(silent, supported) {
+        ui.invoke_reveal()
+    }
+    let wake = instance
+        .try_clone()
+        .map_err(|e| PlatformError::Other(e.to_string()))?;
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = done.clone();
+    let weak = ui.as_weak();
+    let waiter = std::thread::spawn(move || {
+        while unsafe { WaitForSingleObject(wake.as_raw_handle(), INFINITE) } == 0 {
+            if stop.load(std::sync::atomic::Ordering::Acquire)
+                || weak.upgrade_in_event_loop(|u| u.invoke_reveal()).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let result = slint::run_event_loop_until_quit();
+    done.store(true, std::sync::atomic::Ordering::Release);
+    unsafe {
+        SetEvent(instance.as_raw_handle());
+    }
+    let _ = waiter.join();
+    drop(tray);
+    result
+}

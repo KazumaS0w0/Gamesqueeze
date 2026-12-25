@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod catalog;
 mod compact;
+mod desktop;
 mod discovery;
 mod engine;
 mod metrics;
@@ -86,6 +87,12 @@ fn render(ui: &AppWindow, data: &[Game], q: &str, scope: &str, ds: bool) {
  }).collect()));
 }
 fn main() -> Result<(), slint::PlatformError> {
+    let silent = std::env::args_os().skip(1).any(|v| v == "--tray");
+    let Some(instance) =
+        desktop::instance(silent).map_err(|e| slint::PlatformError::Other(e.to_string()))?
+    else {
+        return Ok(());
+    };
     let ui = AppWindow::new()?;
     let data = Rc::new(RefCell::new(Vec::<Game>::new()));
     let weak = ui.as_weak();
@@ -335,16 +342,7 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         });
     });
-    let weak = ui.as_weak();
-    ui.window().on_close_requested(move || {
-        if weak.upgrade().is_some_and(|u| u.get_running()) {
-            slint::CloseRequestResponse::KeepWindowShown
-        } else {
-            slint::CloseRequestResponse::HideWindow
-        }
-    });
-    ui.invoke_scan(false);
-    ui.run()
+    desktop::run(&ui, instance, silent)
 }
 #[test]
 fn drive_totals() {
