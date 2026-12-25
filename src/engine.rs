@@ -331,7 +331,73 @@ fn checked(path: &Path) -> Result<(File, Item)> {
     };
     Ok((f, item))
 }
-fn available(root: &Path, need: u128) -> Result<()> {
+fn cluster_size(root: &Path) -> Option<u64> {
+    let drive = wide(root.ancestors().last()?);
+    let (mut spc, mut bps, mut fc, mut tc) = (0u32, 0u32, 0u32, 0u32);
+    let ok = unsafe { GetDiskFreeSpaceW(drive.as_ptr(), &mut spc, &mut bps, &mut fc, &mut tc) };
+    if ok == 0 || spc == 0 || bps == 0 {
+        return None;
+    }
+    u64::from(spc).checked_mul(u64::from(bps))
+}
+
+fn check_space(
+    free: u64,
+    sizes: &[u64],
+    cluster: u64,
+    drive: &str,
+) -> std::result::Result<(), String> {
+    if cluster == 0 {
+        return Err("Ukuran cluster tidak valid".into());
+    }
+    let mut need: u128 = 512 << 20;
+    let cl = u128::from(cluster);
+    for &len in sizes {
+        let aligned = u128::from(len)
+            .checked_add(cl - 1)
+            .map(|v| (v / cl) * cl)
+            .ok_or_else(|| "Perhitungan ruang meluap".to_owned())?;
+        need = need
+            .checked_add(aligned)
+            .ok_or_else(|| "Perhitungan ruang meluap".to_owned())?;
+    }
+    if u128::from(free) < need {
+        let short = need - u128::from(free);
+        return Err(format!(
+            "Kurang {} di {}",
+            crate::metrics::iec(short),
+            if drive.is_empty() {
+                "drive target"
+            } else {
+                drive
+            }
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn d14_space() {
+    let reserve = 512u64 << 20;
+    assert!(check_space(reserve + 8192, &[4097], 4096, "D:").is_ok());
+    let err = check_space(reserve + 8191, &[4097], 4096, "D:").unwrap_err();
+    assert!(err.contains("Kurang 1 B di D:"), "got: {err}");
+    assert!(check_space(u64::MAX, &[u64::MAX], 0, "D:").is_err());
+}
+
+fn drive_label(root: &Path) -> String {
+    root.components()
+        .next()
+        .map(|v| {
+            v.as_os_str()
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_owned()
+        })
+        .unwrap_or_default()
+}
+
+fn available(root: &Path, sizes: &[u64]) -> Result<()> {
     let mut free = 0;
     if unsafe {
         GetDiskFreeSpaceExW(
@@ -341,14 +407,11 @@ fn available(root: &Path, need: u128) -> Result<()> {
             std::ptr::null_mut(),
         )
     } == 0
-        || u128::from(free) < need + (512 << 20)
     {
-        return Err("Ruang kosong tidak cukup atau tidak terukur".into());
+        return Err("Ruang kosong tidak terukur".into());
     }
-    Ok(())
-}
-fn cost(n: u64) -> u128 {
-    u128::from(n).div_ceil(65536) * 65536
+    let cluster = cluster_size(root).unwrap_or(65536);
+    check_space(free, sizes, cluster, &drive_label(root)).map_err(Into::into)
 }
 pub fn prepare(db: &Connection, root: &Path, method: Option<&'static str>) -> Result<Plan> {
     let key = check_root(root)?;
@@ -396,7 +459,8 @@ pub fn prepare(db: &Connection, root: &Path, method: Option<&'static str>) -> Re
         return Err("Tidak ada aset yang memenuhi syarat".into());
     }
     if method.is_none() {
-        available(root, items.iter().map(|i| cost(i.len)).sum())?
+        let sizes: Vec<u64> = items.iter().map(|i| i.len).collect();
+        available(root, &sizes)?;
     }
     Ok(Plan {
         root: root.into(),
@@ -440,28 +504,44 @@ fn run_guarded(
             root.file_name().unwrap().to_string_lossy()
         ],
     )?;
-    db.execute("INSERT INTO jobs(game,batch,action,method,state,started) VALUES(?,'single',?,?,'started',unixepoch())",params![key,if method.is_some(){"Kompresi"}else{"Dekompresi"},method])?;
+    let drv = drive_label(&root);
+    db.execute(
+        "INSERT INTO jobs(game,batch,action,drive_label,method,state,started) VALUES(?,'single',?,?,?,'started',unixepoch())",
+        params![
+            key,
+            if method.is_some() {
+                "Kompresi"
+            } else {
+                "Dekompresi"
+            },
+            drv,
+            method
+        ],
+    )?;
     let job = db.last_insert_rowid();
+    let mut skipped = false;
     let result = (|| -> Result<usize> {
         let mut totals = Some((0i64, 0i64));
-        let mut remaining = if method.is_none() {
-            items.iter().map(|i| cost(i.len)).sum()
-        } else {
-            0
-        };
+        let mut done_count = 0usize;
         for (idx, item) in items.iter().enumerate() {
             gate()?;
             while control.load(Ordering::Acquire) == 1 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 gate()?;
             }
-            if control.load(Ordering::Acquire) == 2 {
-                return Err("Dibatalkan setelah file aktif".into());
+            match control.load(Ordering::Acquire) {
+                2 => return Err("Dibatalkan setelah file aktif".into()),
+                3 => {
+                    control.store(0, Ordering::Release);
+                    skipped = true;
+                    break;
+                }
+                _ => (),
             }
             idle(&root)?;
-            available(&root, remaining)?;
             if method.is_none() {
-                remaining -= cost(item.len)
+                let rem: Vec<u64> = items[idx..].iter().map(|i| i.len).collect();
+                available(&root, &rem)?;
             }
             let (f, now) = checked(&item.path)?;
             if &now != item || check_root(&root)? != key {
@@ -484,32 +564,54 @@ fn run_guarded(
                     b.checked_add(i64::try_from(crate::compact::allocation(&item.path)?).ok()?)?,
                 ))
             });
+            let baseline = method.map(|m| {
+                crate::updates::make_baseline(&item.id, item.len, after.last_write_time() as i64, m)
+            });
             let tx = db.transaction()?;
             tx.execute(
                 "UPDATE jobs SET before_bytes=?,after_bytes=? WHERE id=?",
                 params![totals.map(|v| v.0), totals.map(|v| v.1), job],
             )?;
-            tx.execute("INSERT OR REPLACE INTO files(game,fid,rel,logical,mtime,provider,method,owned,generation) VALUES(?,?,?,?,?,?,?,?,0)",params![key,item.id,bytes(rel),i64::try_from(item.len)?,after.last_write_time() as i64,if method.is_some(){"FILE"}else{"plain"},method,method.is_some()])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO files(game,fid,rel,logical,mtime,provider,method,owned,baseline,generation) VALUES(?,?,?,?,?,?,?,?,?,0)",
+                params![
+                    key,
+                    item.id,
+                    bytes(rel),
+                    i64::try_from(item.len)?,
+                    after.last_write_time() as i64,
+                    if method.is_some() { "FILE" } else { "plain" },
+                    method,
+                    method.is_some(),
+                    baseline
+                ],
+            )?;
             tx.execute(
                 "INSERT INTO events(job,at,fid,state,detail) VALUES(?,unixepoch(),?,'verified',?)",
                 params![job, item.id, rel.to_string_lossy()],
             )?;
             tx.commit()?;
+            done_count += 1;
             progress(idx + 1, items.len());
         }
-        Ok(items.len())
+        if !skipped && method.is_some() {
+            let _ = crate::updates::record_baseline_build(db, &key);
+        }
+        Ok(done_count)
     })();
+    let (state, reason) = if skipped {
+        (
+            "Parsial",
+            Some("Dilewati pengguna setelah file aktif".to_owned()),
+        )
+    } else if result.is_ok() {
+        ("Selesai", None)
+    } else {
+        ("Terhenti", result.as_ref().err().map(|e| e.to_string()))
+    };
     db.execute(
         "UPDATE jobs SET ended=unixepoch(),state=?,reason=? WHERE id=?",
-        params![
-            if result.is_ok() {
-                "Selesai"
-            } else {
-                "Terhenti"
-            },
-            result.as_ref().err().map(|e| e.to_string()),
-            job
-        ],
+        params![state, reason, job],
     )?;
     result
 }
@@ -718,16 +820,25 @@ pub fn batch(
 ) -> Result<usize> {
     let bytes = std::cell::Cell::new(0u128);
     let mut done = 0;
+    let mut failures = Vec::new();
     for (index, plan) in plans.into_iter().enumerate() {
         if ctrl.load(Ordering::Acquire) == 2 {
             return Err("Antrean dibatalkan".into());
         }
+        let title = plan.title();
         let lengths: Vec<_> = plan.items.iter().map(|item| u128::from(item.len)).collect();
         notify(done, bytes.get(), index);
-        done += run_guarded(db, plan, ctrl, &mut gate, |n, _| {
+        match run_guarded(db, plan, ctrl, &mut gate, |n, _| {
             bytes.set(bytes.get() + lengths[n - 1]);
             notify(done + n, bytes.get(), index)
-        })?;
+        }) {
+            Ok(n) => done += n,
+            Err(e) if ctrl.load(Ordering::Acquire) == 2 => return Err(e),
+            Err(e) => failures.push(format!("{title}: {e}")),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(format!("Parsial · {}", failures.join(" | ")).into());
     }
     Ok(done)
 }

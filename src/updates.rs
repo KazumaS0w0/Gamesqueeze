@@ -1,0 +1,124 @@
+use rusqlite::{Connection, OptionalExtension, params};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub changed_files: usize,
+    pub old_build: Option<String>,
+    pub new_build: Option<String>,
+    pub last_method: Option<String>,
+    pub build_only: bool,
+}
+
+impl UpdateInfo {
+    pub fn has_candidates(&self) -> bool {
+        self.changed_files > 0
+    }
+}
+
+pub fn make_baseline(fid: &str, logical: u64, mtime: i64, method: &str) -> String {
+    format!("{fid}|{logical}|{mtime}|FILE|{method}")
+}
+
+/// Inspect a managed game against its stored baseline without overwriting the baseline.
+pub fn detect(
+    db: &Connection,
+    game_id: &str,
+    current_build: Option<&str>,
+    plain_candidates: usize,
+) -> rusqlite::Result<UpdateInfo> {
+    let baseline_build: Option<String> = db
+        .query_row(
+            "SELECT baseline_build FROM games WHERE id=?",
+            [game_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let has_baseline: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM files WHERE game=? AND baseline IS NOT NULL)",
+        [game_id],
+        |r| r.get(0),
+    )?;
+    if !has_baseline {
+        return Ok(UpdateInfo::default());
+    }
+    let last_method: Option<String> = db
+        .query_row(
+            "SELECT method FROM files WHERE game=? AND baseline IS NOT NULL AND method IS NOT NULL LIMIT 1",
+            [game_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let build_changed = match (baseline_build.as_deref(), current_build) {
+        (Some(old), Some(new)) => old != new,
+        _ => false,
+    };
+    Ok(UpdateInfo {
+        changed_files: plain_candidates,
+        old_build: baseline_build,
+        new_build: current_build.map(str::to_owned),
+        last_method,
+        build_only: plain_candidates == 0 && build_changed,
+    })
+}
+
+pub fn record_baseline_build(db: &Connection, game_id: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE games SET baseline_build=build WHERE id=?",
+        params![game_id],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d10_baseline() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            "INSERT INTO games(id,root,title,aliases,build,baseline_build,status)
+             VALUES('g1',x'01','Alpha','[]','100','100','local');
+             INSERT INTO files(game,fid,rel,logical,mtime,provider,method,owned,baseline,generation)
+             VALUES('g1','f1',x'01',1048576,10,'FILE','XPRESS8K',1,'f1|1048576|10|FILE|XPRESS8K',1);",
+        )
+        .unwrap();
+        let info = detect(&db, "g1", Some("100"), 0).unwrap();
+        assert!(!info.has_candidates());
+        assert!(!info.build_only);
+        assert_eq!(info.last_method.as_deref(), Some("XPRESS8K"));
+    }
+
+    #[test]
+    fn d11_patch() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            "INSERT INTO games(id,root,title,aliases,build,baseline_build,status)
+             VALUES('g1',x'01','Alpha','[]','101','100','local');
+             INSERT INTO files(game,fid,rel,logical,mtime,provider,method,owned,baseline,generation)
+             VALUES('g1','f1',x'01',1048576,10,'FILE','LZX',1,'f1|1048576|10|FILE|LZX',1);",
+        )
+        .unwrap();
+        let patched = detect(&db, "g1", Some("101"), 2).unwrap();
+        assert!(patched.has_candidates());
+        assert_eq!(patched.changed_files, 2);
+        assert_eq!(patched.old_build.as_deref(), Some("100"));
+        assert_eq!(patched.new_build.as_deref(), Some("101"));
+        assert_eq!(patched.last_method.as_deref(), Some("LZX"));
+        let build_only = detect(&db, "g1", Some("101"), 0).unwrap();
+        assert!(!build_only.has_candidates());
+        assert!(build_only.build_only);
+        // Intentional decompression clears baseline -> no update candidate
+        db.execute(
+            "UPDATE files SET owned=0, baseline=NULL WHERE game='g1'",
+            [],
+        )
+        .unwrap();
+        let after_restore = detect(&db, "g1", Some("101"), 2).unwrap();
+        assert!(!after_restore.has_candidates());
+    }
+}

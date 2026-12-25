@@ -49,6 +49,7 @@ export component AppWindow inherits Window {
  in property<[Row]> drives; in property<[Row]> games; in property<string> total:"—"; in property<int> count; in property<int> ds; in-out property<bool> busy;
  in property<string> notice;in property<string> savings:"—";in property<string> potential:"—";in property<string> coverage;in property<int> available;in property<bool> analyzing;callback analyze();
  in property<string> scanned-at:"";
+ in property<int> updates-count:0;
  in-out property<int> platform-filter:0;
  in-out property<int> sort-mode:0;
  in property<int> selected-count:0;
@@ -129,7 +130,7 @@ export component AppWindow inherits Window {
     @image-url("icons/updates.svg"),
     @image-url("icons/restore.svg"),
     @image-url("icons/queue.svg")
- ][i];x:12px;y:76px + i*42px;width:parent.width - 24px;caption:item;selected:i==root.page;run=>{root.navigate(i,"");}}
+ ][i];x:12px;y:76px + i*42px;width:parent.width - 24px;caption:i==7 && root.updates-count>0 ? item + "  (" + root.updates-count + ")" : i==9 && root.running ? item + "  (" + max(1,root.queue.length - root.current) + ")" : item;selected:i==root.page;run=>{root.navigate(i,"");}}
  Rectangle{x:0px;y:82px + root.page*42px;width:4px;height:28px;background:Theme.accent;border-radius:2px;animate y{duration:root.still ? 0ms : 160ms;easing:ease-out;}}
  Label{x:20px;y:parent.height - 34px;height:22px;color:Theme.positive;text:root.running ? "●  Memproses" : "●  WOF lokal";}
  }
@@ -149,6 +150,7 @@ export component AppWindow inherits Window {
  }}
  if root.page==0:Rectangle{y:140px;height:42px;
  Action{x:0px;width:168px;caption:"Analisis potensi";busy:root.busy||root.available==0;run=>{root.analyze();}}
+ if root.updates-count>0:Action{x:180px;width:270px;selected:true;caption:root.updates-count + " game berubah  ·  Tinjau →";run=>{root.navigate(7,"");}}
  Action{x:parent.width - 236px;width:236px;primary:true;caption:"Kompres semua (\{root.available})";busy:root.busy||root.available==0;run=>{root.heading="Kompres semua game";root.detail="Pilih metode untuk semua game yang memenuhi syarat. Daftar lengkap ditampilkan sebelum persetujuan.";root.chosen={can:true,key:""};}}
  }
  Panel{y:root.page==0 ? 196px : 146px;height:parent.height - self.y;
@@ -175,7 +177,11 @@ export component AppWindow inherits Window {
     Action{x:parent.width - 292px;y:4px;width:104px;caption:"Batal pilih";run=>{root.clear-selection();}}
     Action{x:parent.width - 180px;y:4px;width:168px;primary:true;caption:"Kompres pilihan (" + root.selected-count + ")";busy:root.busy;run=>{root.heading="Kompres pilihan";root.detail="Menyiapkan daftar game terpilih untuk ditinjau.";root.review-selected(root.method);}}
  }
- Panel{y:root.page==2 && root.selected-count>0 ? 104px : 56px;height:parent.height - self.y;
+ if root.page==7 && root.updates-count>0:Panel{y:48px;height:48px;
+    Label{x:16px;width:parent.width - 260px;font-weight:600;text:root.updates-count + " game berubah setelah kompresi";}
+    Action{x:parent.width - 236px;y:4px;width:224px;primary:true;caption:"Kompres ulang semua (" + root.updates-count + ")";busy:root.busy;run=>{root.heading="Kompres ulang pembaruan";root.detail="Meninjau hanya file baru atau berubah pada game terkelola.";root.chosen={can:true,key:"__updates__"};root.review("__updates__",root.method);}}
+ }
+ Panel{y:(root.page==2 && root.selected-count>0) || (root.page==7 && root.updates-count>0) ? 104px : 56px;height:parent.height - self.y;
     if root.page==2:Action{x:10px;y:4px;width:32px;height:32px;caption:"✓";accessible-label:"Pilih semua hasil filter";selected:root.selected-count>0;run=>{if root.selected-count>0 {root.clear-selection();}else{root.select-all-visible();}}}
     Hint{x:root.page==2 ? 50px : 20px;y:0px;height:40px;width:parent.width - 3*root.metric-width - 100px;text:"Game  ·  " + root.games.length;}
     for header[i] in ["Ukuran asli","Hemat","Potensi"]:Hint{
@@ -261,7 +267,8 @@ export component AppWindow inherits Window {
  }
  Hint{x:18px;y:208px;height:48px;width:parent.width - 296px;wrap:word-wrap;
     text:(root.metric==0 ? "Laju logis · 10 dtk" : root.metric==1 ? "CPU GameSqueeze · 0–100%" : "I/O GameSqueeze · skala otomatis") + "   " + root.point;}
- if root.running:Action{x:parent.width - 268px;y:214px;width:112px;caption:root.paused ? "Lanjut" : "Jeda";busy:root.stopping;run=>{root.paused=!root.paused;root.control(root.paused ? 1 : 0);}}
+ if root.running:Action{x:parent.width - 390px;y:214px;width:112px;caption:root.paused ? "Lanjut" : "Jeda";busy:root.stopping;run=>{root.paused=!root.paused;root.control(root.paused ? 1 : 0);}}
+ if root.running && root.current < root.queue.length - 1:Action{x:parent.width - 268px;y:214px;width:112px;caption:"Lewati";busy:root.stopping;run=>{root.control(3);}}
  if root.running:Action{x:parent.width - 146px;y:214px;width:128px;caption:root.stopping ? "Menunggu…" : "Batalkan";busy:root.stopping;run=>{root.stopping=true;root.control(2);}}
  }
  if root.queue.length>0:ListView{y:282px;height:parent.height - 282px;

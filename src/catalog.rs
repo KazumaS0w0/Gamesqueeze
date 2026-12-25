@@ -54,6 +54,7 @@ pub struct Game {
     pub saved: u128,
     pub managed: bool,
     pub restore: bool,
+    pub update_info: crate::updates::UpdateInfo,
     pub offline: bool,
     pub block_reason: Option<String>,
     pub samples: Vec<(u64, PathBuf)>,

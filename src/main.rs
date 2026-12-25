@@ -13,6 +13,7 @@ mod recommend;
 mod storage;
 mod store;
 mod telemetry_local;
+mod updates;
 use catalog::Game;
 use metrics::iec;
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -120,6 +121,12 @@ fn render(
     ui.set_total(metrics::iec_opt(Some(map.values().sum())).into());
     ui.set_count(summary.active_count as i32);
     ui.set_ds(active_data.iter().filter(|g| !g.hints.is_empty()).count() as i32);
+    ui.set_updates_count(
+        active_data
+            .iter()
+            .filter(|g| g.ready() && (g.update_info.has_candidates() || g.managed))
+            .count() as i32,
+    );
     ui.set_drives(rows(
         map.into_iter()
             .map(|(name, n)| Row {
@@ -160,7 +167,9 @@ fn render(
                 _ => true,
             };
             plat_ok
-                && (page != 7 || g.managed && g.ready())
+                && (page != 7
+                    || (g.ready() && (g.update_info.has_candidates() || g.managed))
+                    || g.update_info.build_only)
                 && (page != 8 || g.restore || g.wof > 0)
                 && (scope.is_empty() || g.drive == scope)
                 && (!ds || !g.hints.is_empty())
@@ -201,16 +210,27 @@ fn render(
                 "Offline"
             } else if let Some(reason) = &g.block_reason {
                 reason.as_str()
+            } else if page == 8 && !g.restore && g.wof > 0 {
+                "Dikelola di luar aplikasi"
+            } else if page == 7 && g.update_info.build_only {
+                "Build berubah · tidak ada kandidat"
+            } else if page == 7 && g.update_info.has_candidates() {
+                "File berubah"
             } else if g.hints.is_empty() {
                 "DS belum diketahui"
             } else {
                 "DS · Indikasi"
             };
+            let build_note = match (&g.update_info.old_build, &g.update_info.new_build) {
+                (Some(old), Some(new)) if old != new => format!("   /   Build {old} → {new}"),
+                _ => String::new(),
+            };
             let meta = format!(
-                "{}   /   {}   /   {}{}",
+                "{}   /   {}   /   {}{}{}",
                 g.platform,
                 g.drive,
                 status,
+                build_note,
                 if g.incomplete { "   /   Parsial" } else { "" }
             );
             let estimate = g
@@ -330,6 +350,9 @@ fn render(
 }
 fn main() -> Result<(), slint::PlatformError> {
     compact::cleanup_stale_scratch();
+    if let Ok(db) = store::connect() {
+        let _ = store::recover_interrupted(&db);
+    }
     let silent = std::env::args_os().skip(1).any(|v| v == "--tray");
     let Some(instance) =
         desktop::instance(silent).map_err(|e| slint::PlatformError::Other(e.to_string()))?
@@ -514,11 +537,16 @@ fn main() -> Result<(), slint::PlatformError> {
                     continue;
                 };
                 let mut g = catalog::inspect(&path);
-                if let Some(db) = &db
-                    && let Ok((managed, restore)) = engine::managed(db, &path)
-                {
-                    g.managed = managed;
-                    g.restore = restore;
+                if let Some(db) = &db {
+                    if let Ok((managed, restore)) = engine::managed(db, &path) {
+                        g.managed = managed;
+                        g.restore = restore;
+                    }
+                    if let Ok(info) =
+                        updates::detect(db, &g.id, entry.build.as_deref(), g.candidates)
+                    {
+                        g.update_info = info;
+                    }
                 }
                 g.title = entry.title;
                 g.platform = entry.platform;
@@ -840,13 +868,15 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_review(move|key,index|{
      let Some(u)=weak.upgrade() else{return};if u.get_busy(){return}
      let method=if index==-1{None}else{let Some(m)=compact::MODES.get(index as usize)else{return};Some(*m)};
-     let data=library.borrow();let all=key.is_empty();
-     let targets=data.iter().filter(|g|if all{g.ready()}else{g.path.to_str()==Some(key.as_str())}).map(|g|(g.title.clone(),g.path.clone())).collect::<Vec<_>>();
+     let data=library.borrow();let all=key.is_empty();let updates_only=key.as_str()=="__updates__";
+     let targets=data.iter().filter(|g|if updates_only{g.ready() && (g.update_info.has_candidates() || g.managed)}else if all{g.ready()}else{g.path.to_str()==Some(key.as_str())}).map(|g|(g.title.clone(),g.path.clone(),g.update_info.last_method.clone())).collect::<Vec<_>>();
      let excluded=data.len().saturating_sub(targets.len());
      let slot=slot.clone();let weak=u.as_weak();u.set_busy(true);u.set_message("Memeriksa aset dan ruang kosong…".into());
      std::thread::spawn(move||{
        let mut plans=vec![];let mut lines=vec![];
-       match store::connect(){Ok(db)=>for (name,path) in targets{match engine::prepare(&db,&path,method){Ok(plan)=>{lines.push(format!("{name} · {} file · {}\n{}",plan.count(),iec(plan.total()),path.display()));plans.push(plan)},Err(e)=>lines.push(format!("Lewati {name}: {e}"))}},Err(err)=>lines.push(err.to_string())}
+       match store::connect(){Ok(db)=>for (name,path,last_m) in targets{
+         let chosen_method = if updates_only { last_m.as_deref().and_then(|lm| compact::MODES.iter().copied().find(|m| *m == lm)).or(method) } else { method };
+         match engine::prepare(&db,&path,chosen_method){Ok(plan)=>{lines.push(format!("{name} · {} file · {}\n{}",plan.count(),iec(plan.total()),path.display()));plans.push(plan)},Err(e)=>lines.push(format!("Lewati {name}: {e}"))}},Err(err)=>lines.push(err.to_string())}
        if all{lines.push(format!("{excluded} instalasi tanpa kandidat aman tidak dipilih."));}
        let summary=format!("{} · {} game · {} file · {}\n\nTutup game dan launcher sebelum mulai. Pembatalan tidak membatalkan file yang selesai.\n\n{}",method.unwrap_or("Dekompresi"),plans.len(),plans.iter().map(engine::Plan::count).sum::<usize>(),iec(plans.iter().map(engine::Plan::total).sum()),lines.join("\n\n"));
        let _=weak.upgrade_in_event_loop(move|u|{u.set_busy(false);u.set_message(summary.into());if !plans.is_empty(){*slot.lock().unwrap()=Some(plans);u.set_reviewing(true)}else{u.set_finished(true)}});

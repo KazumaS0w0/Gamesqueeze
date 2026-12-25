@@ -148,6 +148,30 @@ pub fn cached_offline_games(
     out
 }
 
+pub fn recover_interrupted(db: &Connection) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE jobs SET state='Terputus', ended=unixepoch(), reason=coalesce(reason,'Aplikasi berhenti sebelum pekerjaan selesai; pindai ulang untuk verifikasi.') WHERE state='started'",
+        [],
+    )
+}
+
+#[test]
+fn d09_recover() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    db.execute_batch(
+        "INSERT INTO games(id,root,title,aliases,status) VALUES('x',x'01','Ex','[]','local');
+         INSERT INTO jobs(game,batch,action,state,started) VALUES('x','b1','Kompresi','started',10);",
+    )
+    .unwrap();
+    assert_eq!(recover_interrupted(&db).unwrap(), 1);
+    let state: String = db
+        .query_row("SELECT state FROM jobs WHERE game='x'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state, "Terputus");
+    assert_eq!(recover_interrupted(&db).unwrap(), 0);
+}
+
 pub fn load(add: Option<&Path>) -> Result<Vec<PathBuf>> {
     folders(&location()?, add)
 }
