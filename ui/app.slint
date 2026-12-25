@@ -1,7 +1,7 @@
 import { Theme } from "theme.slint";
 import { ListView, LineEdit, ScrollView } from "std-widgets.slint";
 export struct CommandRow { title:string, subtitle:string, page:int }
-export struct Row { saved-label:string, estimate-label:string, name:string, meta:string, size:string, ratio:float,saving:float, detail:string,key:string,can:bool,restore:bool,selected:bool }
+export struct Row { saved-label:string, estimate-label:string, name:string, meta:string, size:string, ratio:float,saving:float, detail:string,key:string,can:bool,can-override:bool,restore:bool,selected:bool }
 export struct Tile { game:Row, left:float,top:float,span:float,depth:float }
 component Label inherits Text { color:Theme.text; font-size:14px; vertical-alignment:center; overflow:elide; }
 component Hint inherits Label { color:Theme.muted; font-size:13px; }
@@ -51,6 +51,7 @@ export component AppWindow inherits Window {
  in property<string> scanned-at:"";
  in property<int> updates-count:0;
  in-out property<int> platform-filter:0;
+ in-out property<int> ds-filter:0;
  in-out property<int> sort-mode:0;
  in property<int> selected-count:0;
  in property<string> selected-summary:"";
@@ -58,7 +59,9 @@ export component AppWindow inherits Window {
  callback select-all-visible();
  callback clear-selection();
  callback review-selected(int);
- in property<[Tile]> tiles;in property<[Row]> volumes;in-out property<int> view;property<string> highlight;
+ callback review-override(string,int);
+ callback open-folder(string);
+ in property<[Tile]> tiles;in property<[Row]> volumes;in property<[Row]> top-potential;in-out property<int> view;property<string> highlight;
  in property<[Row]> history; in property<[Row]> results; in property<string> sample;in property<string> advice; in property<bool> testing; callback benchmark();
  in property<[Row]> week;in property<[Row]> month;in property<[Row]> queue;in property<[Row]> chart;
  in-out property<int> metric:0;
@@ -171,7 +174,7 @@ export component AppWindow inherits Window {
  Action{y:0px;x:parent.width - 538px;width:116px;caption:["Semua plat.","Steam","Epic","Manual"][root.platform-filter];selected:root.platform-filter!=0;run=>{root.platform-filter=mod(root.platform-filter + 1,4);root.clear-selection();root.refresh();}}
  Action{y:0px;x:parent.width - 414px;width:116px;caption:["Urut: Besar","Urut: Hemat","Urut: Potensi","Urut: Nama"][root.sort-mode];selected:root.sort-mode!=0;run=>{root.sort-mode=mod(root.sort-mode + 1,4);root.refresh();}}
  Action{y:0px;x:parent.width - 290px;width:130px;caption:root.scope=="" ? "Semua drive" : root.scope + "   ×";selected:root.scope!="";run=>{root.scope="";root.clear-selection();root.refresh();}}
- Action{y:0px;x:parent.width - 152px;width:152px;caption:"DirectStorage";selected:root.onlyds;run=>{root.onlyds=!root.onlyds;root.clear-selection();root.refresh();}}
+ Action{y:0px;x:parent.width - 152px;width:152px;caption:["DS: Semua","DS: Terdok.","DS: Indikasi","DS: Belum tahu"][root.ds-filter];selected:root.ds-filter!=0;run=>{root.ds-filter=mod(root.ds-filter + 1,4);root.onlyds=root.ds-filter==2;root.clear-selection();root.refresh();}}
  if root.page==2 && root.selected-count>0:Panel{y:48px;height:48px;
     Label{x:16px;width:parent.width - 320px;font-weight:600;text:root.selected-summary;}
     Action{x:parent.width - 292px;y:4px;width:104px;caption:"Batal pilih";run=>{root.clear-selection();}}
@@ -191,7 +194,7 @@ export component AppWindow inherits Window {
     Rectangle{y:40px;height:1px;background:Theme.line;}
     if root.games.length==0:Rectangle{y:48px;height:parent.height - 56px;
         Hint{y:parent.height/2 - 36px;height:28px;text:root.page==7 ? "Tidak ada aset baru yang layak dikompres ulang" : root.page==8 ? "Tidak ada file terkelola yang bisa dipulihkan" : "Tidak ada game yang cocok";horizontal-alignment:center;}
-        if root.query!="" || root.scope!="" || root.onlyds || root.platform-filter!=0:Action{x:parent.width/2 - 74px;y:parent.height/2 + 4px;width:148px;caption:"Reset filter";run=>{root.query="";root.scope="";root.onlyds=false;root.platform-filter=0;root.clear-selection();root.refresh();}}
+        if root.query!="" || root.scope!="" || root.onlyds || root.ds-filter!=0 || root.platform-filter!=0:Action{x:parent.width/2 - 74px;y:parent.height/2 + 4px;width:148px;caption:"Reset filter";run=>{root.query="";root.scope="";root.onlyds=false;root.ds-filter=0;root.platform-filter=0;root.clear-selection();root.refresh();}}
     }
     ListView{x:8px;y:44px;width:parent.width - 16px;height:parent.height - 52px;
     for row in root.games:Rectangle{height:70px;border-radius:8px;background:row.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
@@ -219,7 +222,7 @@ export component AppWindow inherits Window {
  Hint{x:18px;y:166px;height:28px;text:root.day-info=="" ? "Pilih hari  ·  Mint: hemat   /   Kuning: terpakai   /   Abu: nol atau data tidak lengkap" : root.day-info;}
  }
  Panel{y:214px;height:parent.height - 214px;
- for tab[i] in ["Terbesar","Peta game","Kapasitas"]:Action{x:14px + i*128px;y:10px;width:120px;caption:tab;selected:root.view==i;run=>{root.highlight="";root.view=i;}}
+ for tab[i] in ["Terbesar","Peta game","Kapasitas","Potensi"]:Action{x:14px + i*120px;y:10px;width:112px;caption:tab;selected:root.view==i;run=>{root.highlight="";root.view=i;}}
  if root.view==0:ListView{x:16px;y:58px;width:parent.width - 32px;height:parent.height - 68px;
  for game in root.games:Rectangle{height:54px;
  Label{x:2px;y:0px;height:28px;width:parent.width - 144px;text:game.name;}
@@ -242,7 +245,14 @@ export component AppWindow inherits Window {
  Rectangle{y:40px;height:12px;background:Theme.line;border-radius:6px;Rectangle{x:0px;width:parent.width*vol.ratio;border-radius:6px;background:vol.ratio>0.9 ? Theme.warning : Theme.accent;}}
  TouchArea{mouse-cursor:pointer;clicked=>{root.scope=vol.name;root.page=2;root.refresh();}}
  }}
- if (root.view==2 && root.volumes.length==0)||(root.view==0 && root.games.length==0):Hint{y:64px;height:40px;horizontal-alignment:center;text:"Belum ada instalasi terdeteksi";}
+ if root.view==3:ListView{x:16px;y:58px;width:parent.width - 32px;height:parent.height - 68px;
+ for game in root.top-potential:Rectangle{height:54px;
+ Label{x:2px;y:0px;height:28px;width:parent.width - 144px;text:game.name;}
+ Hint{y:0px;height:28px;horizontal-alignment:right;text:game.estimate-label;}
+ Rectangle{x:0px;y:33px;width:parent.width*game.ratio;height:8px;border-radius:4px;background:potbar.has-hover ? Theme.positive : Theme.accent;}
+ potbar:=TouchArea{mouse-cursor:pointer;clicked=>{root.chosen=game;root.heading=game.name;root.detail=game.detail;}}
+ }}
+ if (root.view==2 && root.volumes.length==0)||(root.view==0 && root.games.length==0)||(root.view==3 && root.top-potential.length==0):Hint{y:64px;height:40px;horizontal-alignment:center;text:root.view==3 ? "Belum ada game dengan estimasi potensi" : "Belum ada instalasi terdeteksi";}
  } }
  if root.page==9:Rectangle{y:90px;height:area.height - 108px;
  if root.queue.length==0:Panel{Label{horizontal-alignment:center;text:"Antrean kosong. Pilih game dari Library untuk memulai.";}}
@@ -321,7 +331,7 @@ export component AppWindow inherits Window {
  Hint{x:240px;y:parent.height - 54px;width:parent.width - 262px;height:46px;wrap:word-wrap;color:Theme.warning;text:root.problem;}
  Action{x:22px;y:parent.height - 60px;width:200px;caption:"Keluar GameSqueeze";run=>{root.exit-app();}}
  }
- if root.page==6:Label{y:96px;height:150px;wrap:word-wrap;text:"GameSqueeze   /   0.1.0\n\nFolder manual tersimpan di SQLite lokal. File yang tidak dapat dibaca atau berupa reparse point tidak dihitung.\n\nUji kompresi hanya menggunakan salinan. Kompresi instalasi terbatas pada arsip aset game.";}
+ if root.page==6:Label{y:96px;height:210px;wrap:word-wrap;text:"GameSqueeze   /   0.1.0\n\nKompresi transparan Windows Overlay Filter (WOF) lokal tanpa akun, layanan latar, atau telemetri.\n\nFolder manual dan riwayat tersimpan di %LOCALAPPDATA%\\GameSqueeze\\library.db.\nLisensi: Slint (Royalty-free / GPLv3 sesuai distribusi), SQLite (Public Domain), dependensi Rust MIT/Apache-2.0.\nReferensi DirectStorage: https://github.com/microsoft/DirectStorage";}
  }
  Rectangle {visible:root.palette-open;
     background:#99000000;
@@ -348,10 +358,11 @@ export component AppWindow inherits Window {
  Label{x:24px;y:24px;height:38px;width:380px;font-size:20px;font-weight:600;text:root.heading;}
  ScrollView{x:24px;y:68px;width:380px;height:parent.height - 270px;content-width:360px;content-height:desc.preferred-height;
  desc:=Label{width:360px;height:self.preferred-height;vertical-alignment:top;wrap:char-wrap;text:root.message!="" ? root.message : root.detail;}}
- if !root.running && !root.reviewing && !root.finished:Rectangle{y:parent.height - 188px;height:118px;
+ if !root.running && !root.reviewing && !root.finished:Rectangle{y:parent.height - 236px;height:166px;
  for m[i] in ["XPRESS4K","LZX","XPRESS8K","XPRESS16K"]:Action{y:0px;x:24px + i*97px;width:94px;caption:m;selected:root.method==i;busy:root.busy;run=>{root.method=i;}}
- Action{x:24px;y:54px;width:185px;caption:"Tinjau kompresi";primary:true;busy:root.busy || !root.chosen.can;run=>{root.review(root.chosen.key,root.method);}}
- Action{x:218px;y:54px;width:188px;caption:"Tinjau dekompresi";busy:root.busy || !root.chosen.restore;run=>{root.review(root.chosen.key,-1);}}
+ Action{x:24px;y:52px;width:185px;caption:root.chosen.can ? "Tinjau kompresi" : "Kompres (tetap lanjut)";primary:true;busy:root.busy || (!root.chosen.can && !root.chosen.can-override);run=>{if root.chosen.can {root.review(root.chosen.key,root.method);}else{root.review-override(root.chosen.key,root.method);}}}
+ Action{x:218px;y:52px;width:188px;caption:"Tinjau dekompresi";busy:root.busy || !root.chosen.restore;run=>{root.review(root.chosen.key,-1);}}
+ if root.chosen.key!="":Action{x:24px;y:104px;width:382px;caption:"Buka folder di Explorer";run=>{root.open-folder(root.chosen.key);}}
  }
  if root.reviewing:Action{x:24px;y:parent.height - 124px;width:382px;caption:"Setujui dan mulai";primary:true;run=>{root.paused=false;root.stopping=false;root.start();root.detail="";}}
  Action{x:24px;y:parent.height - 66px;width:382px;caption:root.reviewing ? "Batal" : "Tutup";busy:root.busy && !root.running && !root.finished;run=>{root.message="";root.finished=false;root.reviewing=false;root.detail="";}}

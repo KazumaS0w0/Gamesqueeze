@@ -197,6 +197,7 @@ pub struct Plan {
     root: PathBuf,
     key: String,
     method: Option<&'static str>,
+    allow_ds: bool,
     items: Vec<Item>,
 }
 impl Plan {
@@ -414,6 +415,15 @@ fn available(root: &Path, sizes: &[u64]) -> Result<()> {
     check_space(free, sizes, cluster, &drive_label(root)).map_err(Into::into)
 }
 pub fn prepare(db: &Connection, root: &Path, method: Option<&'static str>) -> Result<Plan> {
+    prepare_with_ds(db, root, method, false)
+}
+
+pub fn prepare_with_ds(
+    db: &Connection,
+    root: &Path,
+    method: Option<&'static str>,
+    allow_ds: bool,
+) -> Result<Plan> {
     let key = check_root(root)?;
     idle(root)?;
     let mut dirs = vec![root.to_owned()];
@@ -432,6 +442,7 @@ pub fn prepare(db: &Connection, root: &Path, method: Option<&'static str>) -> Re
                 continue;
             }
             if method.is_some()
+                && !allow_ds
                 && path.file_name().is_some_and(|n| {
                     n.eq_ignore_ascii_case("dstorage.dll")
                         || n.eq_ignore_ascii_case("dstoragecore.dll")
@@ -466,6 +477,7 @@ pub fn prepare(db: &Connection, root: &Path, method: Option<&'static str>) -> Re
         root: root.into(),
         key,
         method,
+        allow_ds,
         items,
     })
 }
@@ -489,10 +501,11 @@ fn run_guarded(
         root,
         key,
         method,
+        allow_ds,
         items,
     } = plan;
     gate()?;
-    let current = prepare(db, &root, method)?;
+    let current = prepare_with_ds(db, &root, method, allow_ds)?;
     if current.key != key || current.items != items {
         return Err("Game berubah. Pindai ulang.".into());
     }

@@ -238,7 +238,90 @@ fn sync(ui: &AppWindow, update: Option<i32>) {
         Err(e) => ui.set_problem(e.to_string().into()),
     }
 }
+#[test]
+fn i09_resume() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    assert_eq!(window_bounds(&db, None).unwrap(), None);
+    window_bounds(&db, Some((3000, 2000, 1240, 800))).unwrap();
+    let (x, y, w, h) = window_bounds(&db, None).unwrap().unwrap();
+    let clamped = clamp_bounds(x, y, w, h, (0, 0, 1920, 1040));
+    assert!(clamped.0 >= 0 && clamped.0 + clamped.2 <= 1920);
+    assert!(clamped.1 >= 0 && clamped.1 + clamped.3 <= 1040);
+}
+
+fn clamp_bounds(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    work: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let max_w = (work.2 - work.0).max(800);
+    let max_h = (work.3 - work.1).max(540);
+    let cw = w.clamp(800, max_w);
+    let ch = h.clamp(540, max_h);
+    let cx = x.clamp(work.0, (work.2 - cw).max(work.0));
+    let cy = y.clamp(work.1, (work.3 - ch).max(work.1));
+    (cx, cy, cw, ch)
+}
+
+fn work_area() -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        UI::WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW},
+    };
+    let mut r = RECT::default();
+    if unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut r).cast(), 0) } != 0
+        && r.right > r.left
+        && r.bottom > r.top
+    {
+        (r.left, r.top, r.right, r.bottom)
+    } else {
+        (0, 0, 1920, 1080)
+    }
+}
+
+fn window_bounds(
+    db: &rusqlite::Connection,
+    update: Option<(i32, i32, i32, i32)>,
+) -> rusqlite::Result<Option<(i32, i32, i32, i32)>> {
+    use rusqlite::OptionalExtension;
+    if let Some((x, y, w, h)) = update {
+        db.execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('window_bounds',?)",
+            [format!("{x},{y},{w},{h}")],
+        )?;
+    }
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value FROM settings WHERE key='window_bounds'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|s| {
+        let p: Vec<i32> = s.split(',').filter_map(|v| v.parse().ok()).collect();
+        (p.len() == 4).then(|| (p[0], p[1], p[2], p[3]))
+    }))
+}
+
+fn save_window_bounds(u: &AppWindow) {
+    let pos = u.window().position();
+    let size = u.window().size();
+    let scale = u.window().scale_factor().max(0.5);
+    let w = (size.width as f32 / scale).round() as i32;
+    let h = (size.height as f32 / scale).round() as i32;
+    if w >= 800
+        && h >= 540
+        && let Ok(db) = store::connect()
+    {
+        let _ = window_bounds(&db, Some((pos.x, pos.y, w, h)));
+    }
+}
+
 fn exit(u: &AppWindow) {
+    save_window_bounds(u);
     if u.get_running() || u.get_testing() || u.get_analyzing() {
         u.invoke_reveal();
         u.set_notice("Tunggu proses selesai atau batalkan pekerjaan sebelum keluar.".into())
@@ -256,6 +339,16 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
     ui.on_reveal(move || {
         if let Some(u) = weak.upgrade() {
             u.set_system_reduce(system_reduce());
+            if first.get()
+                && let Ok(db) = store::connect()
+                && let Ok(Some((x, y, w, h))) = window_bounds(&db, None)
+            {
+                let (cx, cy, cw, ch) = clamp_bounds(x, y, w, h, work_area());
+                u.window()
+                    .set_size(slint::LogicalSize::new(cw as f32, ch as f32));
+                u.window()
+                    .set_position(slint::PhysicalPosition::new(cx, cy));
+            }
             let _ = u.show();
             u.set_in_tray(false);
             u.window().set_minimized(false);
@@ -279,6 +372,7 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
     let weak = ui.as_weak();
     ui.window().on_close_requested(move || {
         if let Some(u) = weak.upgrade() {
+            save_window_bounds(&u);
             if supported && u.get_minimize() {
                 u.set_in_tray(true);
                 return CloseRequestResponse::HideWindow;

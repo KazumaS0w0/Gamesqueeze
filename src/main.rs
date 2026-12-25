@@ -2,9 +2,11 @@
 mod catalog;
 mod compact;
 mod desktop;
+mod direct_storage;
 mod discovery;
 mod engine;
 mod estimate;
+mod health;
 mod metrics;
 mod monitor;
 mod performance;
@@ -156,6 +158,7 @@ fn render(
     let query = q.to_lowercase();
     let page = ui.get_page();
     let plat_filter = ui.get_platform_filter();
+    let ds_filter = ui.get_ds_filter();
     let sort_mode = ui.get_sort_mode();
     let mut filtered: Vec<&Game> = data
         .iter()
@@ -166,13 +169,21 @@ fn render(
                 3 => g.platform.contains("Manual"),
                 _ => true,
             };
+            let ds_ok = match ds_filter {
+                1 => g.ds.confidence == direct_storage::Confidence::Documented,
+                2 => {
+                    g.ds.confidence == direct_storage::Confidence::Indicated || !g.hints.is_empty()
+                }
+                3 => g.ds.confidence == direct_storage::Confidence::Unknown && g.hints.is_empty(),
+                _ => !ds || !g.hints.is_empty(),
+            };
             plat_ok
+                && ds_ok
                 && (page != 7
                     || (g.ready() && (g.update_info.has_candidates() || g.managed))
                     || g.update_info.build_only)
                 && (page != 8 || g.restore || g.wof > 0)
                 && (scope.is_empty() || g.drive == scope)
-                && (!ds || !g.hints.is_empty())
                 && g.title.to_lowercase().contains(&query)
         })
         .collect();
@@ -206,6 +217,8 @@ fn render(
         .iter()
         .map(|g| {
             let key_str = g.path.to_string_lossy().into_owned();
+            let health_lbl = g.health().label();
+            let cov_lbl = health::coverage_label(g.wof_logical, g.wof_logical + g.eligible);
             let status = if g.offline {
                 "Offline"
             } else if let Some(reason) = &g.block_reason {
@@ -216,19 +229,18 @@ fn render(
                 "Build berubah · tidak ada kandidat"
             } else if page == 7 && g.update_info.has_candidates() {
                 "File berubah"
-            } else if g.hints.is_empty() {
-                "DS belum diketahui"
             } else {
-                "DS · Indikasi"
+                g.ds.confidence.badge()
             };
             let build_note = match (&g.update_info.old_build, &g.update_info.new_build) {
                 (Some(old), Some(new)) if old != new => format!("   /   Build {old} → {new}"),
                 _ => String::new(),
             };
             let meta = format!(
-                "{}   /   {}   /   {}{}{}",
+                "{}   /   {}   /   {}   /   {}{}{}",
                 g.platform,
                 g.drive,
+                health_lbl,
                 status,
                 build_note,
                 if g.incomplete { "   /   Parsial" } else { "" }
@@ -241,8 +253,13 @@ fn render(
                 "{meta}   ·   Hemat {}   ·   Potensi {estimate}",
                 iec(g.saved)
             );
-            let evidence = if g.hints.is_empty() {
-                "Tidak ada petunjuk lokal. Dukungan belum diketahui.".into()
+            let evidence = if let Some(doc) = &g.ds.doc {
+                format!(
+                    "Terdokumentasi: {} ({})\nDiperiksa: {}",
+                    doc.publisher, doc.https_url, doc.checked_at
+                )
+            } else if g.hints.is_empty() {
+                "Tidak ditemukan petunjuk lokal. Dukungan belum diketahui.".into()
             } else {
                 g.hints
                     .iter()
@@ -251,23 +268,30 @@ fn render(
                     .collect::<Vec<_>>()
                     .join("\n")
             };
+            let recent = if g.recent_jobs.is_empty() {
+                "Belum ada aktivitas.".into()
+            } else {
+                g.recent_jobs.join("\n")
+            };
             Row {
                 key: key_str.as_str().into(),
                 saving: g.saved as f32 / largest,
                 can: g.ready(),
+                can_override: g.ready_ignoring_ds() && !g.ready(),
                 restore: g.restore,
                 selected: selected.contains(&key_str),
                 name: g.title.as_str().into(),
                 size: if g.offline { "—".into() } else { iec(g.size).into() },
                 ratio: g.size as f32 / largest,
                 detail: format!(
-                    "{full_meta}\n\n{}\n\nUkuran logis: {} · Alokasi: {} · {} file WOF\nKandidat: {} file / {}\n\nDirectStorage\n{evidence}\n\nKeberadaan DLL tidak membuktikan penggunaan DirectStorage saat bermain atau dekompresi GPU aktif.",
+                    "{full_meta}\n\n{}\n\nKesehatan: {health_lbl} · Cakupan kompresi: {cov_lbl}\nUkuran logis: {} · Alokasi: {} · {} file WOF\nKandidat: {} file / {}\n\nDirectStorage ({})\n{evidence}\nPenggunaan saat bermain: Belum diverifikasi\nKeberadaan DLL tidak membuktikan penggunaan DirectStorage saat bermain atau dekompresi GPU aktif.\nReferensi: https://github.com/microsoft/DirectStorage\n\nAktivitas terakhir\n{recent}",
                     g.path.display(),
                     iec(g.size),
                     iec(g.allocated),
                     g.wof,
                     g.candidates,
-                    iec(g.eligible)
+                    iec(g.eligible),
+                    g.ds.confidence.badge()
                 )
                 .into(),
                 meta: meta.into(),
@@ -301,6 +325,35 @@ fn render(
         );
     }
     if page == 1 {
+        let mut ranked_pot: Vec<(&Game, u128)> = active_data
+            .iter()
+            .filter_map(|g| {
+                if !scope.is_empty() && !g.drive.eq_ignore_ascii_case(scope) {
+                    return None;
+                }
+                g.estimate.map(|e| (*g, e))
+            })
+            .collect();
+        ranked_pot.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.title.to_lowercase().cmp(&b.0.title.to_lowercase()))
+                .then_with(|| a.0.id.cmp(&b.0.id))
+        });
+        ranked_pot.truncate(10);
+        let max_pot = ranked_pot.first().map_or(1, |(_, e)| (*e).max(1)) as f32;
+        ui.set_top_potential(rows(
+            ranked_pot
+                .into_iter()
+                .filter_map(|(g, e)| {
+                    let mut row = list
+                        .iter()
+                        .find(|r| r.key.as_str() == g.path.to_string_lossy().as_ref())?
+                        .clone();
+                    row.ratio = e as f32 / max_pot;
+                    Some(row)
+                })
+                .collect(),
+        ));
         let games = active_data
             .iter()
             .copied()
@@ -528,6 +581,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 });
             }
             let db = store::connect().ok();
+            let ds_sources = direct_storage::bundled_sources();
             let mut games = vec![];
             for entry in entries {
                 if entry.path.file_name().is_none() || !entry.path.is_absolute() {
@@ -537,6 +591,13 @@ fn main() -> Result<(), slint::PlatformError> {
                     continue;
                 };
                 let mut g = catalog::inspect(&path);
+                let doc = direct_storage::match_source(
+                    &ds_sources,
+                    &entry.platform,
+                    (!entry.app_id.is_empty()).then_some(entry.app_id.as_str()),
+                    entry.build.as_deref(),
+                );
+                g.ds = direct_storage::classify(g.hints.clone(), doc, !g.incomplete, None);
                 if let Some(db) = &db {
                     if let Ok((managed, restore)) = engine::managed(db, &path) {
                         g.managed = managed;
@@ -547,6 +608,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     {
                         g.update_info = info;
                     }
+                    g.recent_jobs = store::recent_game_jobs(db, &g.id, 3);
                 }
                 g.title = entry.title;
                 g.platform = entry.platform;
@@ -559,8 +621,23 @@ fn main() -> Result<(), slint::PlatformError> {
                 for g in &games {
                     active_ids.insert(g.id.clone());
                     let _ = store::save_game(db, g, gen_id as i64);
+                    let _ = direct_storage::save_evidence(
+                        db,
+                        &g.id,
+                        gen_id as i64,
+                        !g.incomplete,
+                        &g.hints,
+                    );
                 }
-                let offline = store::cached_offline_games(db, &active_ids);
+                let mut offline = store::cached_offline_games(db, &active_ids);
+                for g in &mut offline {
+                    if let Ok(Some((complete, checked_at, files))) =
+                        direct_storage::load_evidence(db, &g.id)
+                    {
+                        g.hints = files.clone();
+                        g.ds = direct_storage::classify(files, None, complete, Some(checked_at));
+                    }
+                }
                 if !offline.is_empty() && notice.is_empty() {
                     notice = format!(
                         "{} instalasi berada di drive offline dan dikeluarkan dari total aktif.",
@@ -574,7 +651,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 if g.drive.len() == 2 {
                     volumes
                         .entry(g.drive.clone())
-                        .or_insert_with(|| storage::capacity(&format!("{}\\", g.drive)));
+                        .or_insert_with(|| storage::capacity_with_quota(&format!("{}\\", g.drive)));
                 }
             }
             let _ = weak.upgrade_in_event_loop(move |u| {
@@ -587,13 +664,22 @@ fn main() -> Result<(), slint::PlatformError> {
                                 meta: "Kapasitas tidak tersedia".into(),
                                 ..Default::default()
                             };
-                            if let Some((total, free)) = values {
-                                row.ratio = (total - free) as f32 / total as f32;
-                                row.meta = format!(
-                                    "{} tersedia dari {}",
-                                    iec(free.into()),
-                                    iec(total.into())
-                                )
+                            if let Some((total, avail, total_free)) = values {
+                                row.ratio = (total - total_free) as f32 / total as f32;
+                                row.meta = if avail < total_free {
+                                    format!(
+                                        "{} bebas · Tersedia untuk Anda {} dari {}",
+                                        iec(total_free.into()),
+                                        iec(avail.into()),
+                                        iec(total.into())
+                                    )
+                                } else {
+                                    format!(
+                                        "{} tersedia dari {}",
+                                        iec(avail.into()),
+                                        iec(total.into())
+                                    )
+                                }
                                 .into();
                                 row.can = true;
                             }
@@ -848,6 +934,74 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             let summary = format!(
                 "{method} · {} game · {} file · {}\n\nTutup game dan launcher sebelum mulai. Pembatalan tidak membatalkan file yang selesai.\n\n{}",
+                plans.len(),
+                plans.iter().map(engine::Plan::count).sum::<usize>(),
+                iec(plans.iter().map(engine::Plan::total).sum()),
+                lines.join("\n\n")
+            );
+            let _ = weak.upgrade_in_event_loop(move |u| {
+                u.set_busy(false);
+                u.set_message(summary.into());
+                if !plans.is_empty() {
+                    *slot.lock().unwrap() = Some(plans);
+                    u.set_reviewing(true);
+                } else {
+                    u.set_finished(true);
+                }
+            });
+        });
+    });
+    ui.on_open_folder(move |path| {
+        let p = PathBuf::from(path.as_str());
+        if p.is_dir() {
+            let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+        }
+    });
+    let slot_ovr = pending.clone();
+    let weak_ovr = ui.as_weak();
+    let lib_ovr = library.clone();
+    ui.on_review_override(move |key, index| {
+        let Some(u) = weak_ovr.upgrade() else { return };
+        if u.get_busy() {
+            return;
+        }
+        let Some(&method) = compact::MODES.get(index as usize) else {
+            return;
+        };
+        let targets: Vec<_> = lib_ovr
+            .borrow()
+            .iter()
+            .filter(|g| g.path.to_str() == Some(key.as_str()))
+            .map(|g| (g.title.clone(), g.path.clone()))
+            .collect();
+        let slot = slot_ovr.clone();
+        let weak = u.as_weak();
+        u.set_busy(true);
+        u.set_message("Memeriksa aset (persetujuan manual DirectStorage)…".into());
+        std::thread::spawn(move || {
+            let mut plans = vec![];
+            let mut lines = vec![];
+            match store::connect() {
+                Ok(db) => {
+                    for (name, path) in targets {
+                        match engine::prepare_with_ds(&db, &path, Some(method), true) {
+                            Ok(plan) => {
+                                lines.push(format!(
+                                    "{name} (persetujuan manual DS untuk batch ini) · {} file · {}\n{}",
+                                    plan.count(),
+                                    iec(plan.total()),
+                                    path.display()
+                                ));
+                                plans.push(plan);
+                            }
+                            Err(e) => lines.push(format!("Lewati {name}: {e}")),
+                        }
+                    }
+                }
+                Err(err) => lines.push(err.to_string()),
+            }
+            let summary = format!(
+                "{method} · {} game · {} file · {}\n\nPersetujuan khusus batch ini untuk game berindikasi DirectStorage. Tutup game dan launcher sebelum mulai.\n\n{}",
                 plans.len(),
                 plans.iter().map(engine::Plan::count).sum::<usize>(),
                 iec(plans.iter().map(engine::Plan::total).sum()),

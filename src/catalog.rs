@@ -52,9 +52,12 @@ pub struct Game {
     pub size: u128,
     pub allocated: u128,
     pub saved: u128,
+    pub wof_logical: u128,
     pub managed: bool,
     pub restore: bool,
     pub update_info: crate::updates::UpdateInfo,
+    pub ds: crate::direct_storage::Evidence,
+    pub recent_jobs: Vec<String>,
     pub offline: bool,
     pub block_reason: Option<String>,
     pub samples: Vec<(u64, PathBuf)>,
@@ -243,6 +246,7 @@ pub fn inspect(path: &Path) -> Game {
 impl Game {
     fn record_wof(&mut self, p: &Path, logical: u64) {
         self.wof += 1;
+        self.wof_logical += u128::from(logical);
         let alloc = crate::compact::allocation(p);
         if let Some(a) = alloc {
             self.allocated += u128::from(a);
@@ -299,13 +303,27 @@ fn os_estimate() {
     assert_eq!(fs::read(&p).unwrap(), bytes);
 }
 impl Game {
-    pub fn ready(&self) -> bool {
+    pub fn health(&self) -> crate::health::Health {
+        crate::health::classify(
+            self.offline || self.block_reason.is_some(),
+            false,
+            self.update_info.has_candidates(),
+            self.wof,
+            self.candidates,
+            self.incomplete,
+        )
+    }
+
+    pub fn ready_ignoring_ds(&self) -> bool {
         !self.offline
             && self.block_reason.is_none()
             && self.candidates > 0
             && !self.incomplete
-            && self.hints.is_empty()
             && self.path.to_str().is_some()
+    }
+
+    pub fn ready(&self) -> bool {
+        self.ready_ignoring_ds() && self.hints.is_empty() && self.ds.doc.is_none()
     }
     #[cfg(test)]
     pub fn analyze(&mut self) {

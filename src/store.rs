@@ -23,24 +23,74 @@ fn newer_schema() {
     assert!(folders(&file, None).is_err());
 }
 
+pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
+    db.execute_batch("PRAGMA foreign_keys=ON")?;
+    let tx = db.transaction()?;
+    let ver = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+    match ver {
+        0 => {
+            tx.execute_batch(include_str!("schema.sql"))?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS ds_evidence(
+                    game TEXT PRIMARY KEY REFERENCES games(id),
+                    generation INTEGER NOT NULL,
+                    complete INTEGER NOT NULL,
+                    checked_at INTEGER NOT NULL,
+                    files_json TEXT NOT NULL
+                 );
+                 PRAGMA user_version=2;",
+            )?;
+        }
+        1 => {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS ds_evidence(
+                    game TEXT PRIMARY KEY REFERENCES games(id),
+                    generation INTEGER NOT NULL,
+                    complete INTEGER NOT NULL,
+                    checked_at INTEGER NOT NULL,
+                    files_json TEXT NOT NULL
+                 );
+                 PRAGMA user_version=2;",
+            )?;
+        }
+        2 => (),
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    }
+    tx.commit()
+}
+
+pub fn recent_game_jobs(db: &Connection, game_id: &str, limit: usize) -> Vec<String> {
+    let Ok(mut stmt) = db.prepare(
+        "SELECT datetime(started,'unixepoch','localtime') || ' · ' || action || ' ' || coalesce(method,'') || ' · ' || state
+         FROM jobs WHERE game=? ORDER BY id DESC LIMIT ?",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map(rusqlite::params![game_id, limit as i64], |r| r.get(0))
+        .ok()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+}
+
 #[test]
 fn b01_store() {
     let mut db = Connection::open_in_memory().unwrap();
     for _ in 0..2 {
-        let tx = db.transaction().unwrap();
-        let ver: i64 = tx
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        if ver == 0 {
-            tx.execute_batch(include_str!("schema.sql")).unwrap();
-        }
-        tx.commit().unwrap();
+        migrate(&mut db).unwrap();
     }
     let ver: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 1);
-    for tbl in ["games", "files", "jobs", "events", "settings", "samples"] {
+    assert_eq!(ver, 2);
+    for tbl in [
+        "games",
+        "files",
+        "jobs",
+        "events",
+        "settings",
+        "samples",
+        "ds_evidence",
+    ] {
         let ok: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
@@ -176,9 +226,13 @@ pub fn load(add: Option<&Path>) -> Result<Vec<PathBuf>> {
     folders(&location()?, add)
 }
 pub fn connect() -> Result<Connection> {
-    let db = Connection::open_with_flags(location()?, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut db =
+        Connection::open_with_flags(location()?, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.execute_batch("PRAGMA foreign_keys=ON")?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 1 {
+    let ver = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+    if ver == 1 {
+        migrate(&mut db)?;
+    } else if ver != 2 {
         return Err("Versi database tidak cocok".into());
     }
     Ok(db)
@@ -193,13 +247,8 @@ fn location() -> Result<PathBuf> {
 fn folders(file: &Path, add: Option<&Path>) -> Result<Vec<PathBuf>> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     let mut db = Connection::open(file)?;
-    db.execute_batch("PRAGMA foreign_keys=ON")?;
+    migrate(&mut db).map_err(|_| "Versi basis data tidak didukung")?;
     let tx = db.transaction()?;
-    match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
-        0 => tx.execute_batch(include_str!("schema.sql"))?,
-        1 => (),
-        _ => return Err("Versi basis data tidak didukung".into()),
-    }
     if let Some(p) = add {
         let bytes = p
             .as_os_str()

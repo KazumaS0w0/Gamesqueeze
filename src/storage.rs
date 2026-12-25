@@ -85,13 +85,17 @@ fn local_capacity() {
 }
 
 pub fn capacity(path: &str) -> Option<(u64, u64)> {
+    capacity_with_quota(path).map(|(total, avail, _)| (total, avail))
+}
+
+/// Returns (total_bytes, caller_available_bytes, total_free_bytes) to surface quota limits.
+pub fn capacity_with_quota(path: &str) -> Option<(u64, u64, u64)> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     if path.is_empty() || path.contains('\0') {
         return None;
     }
     let path = path.encode_utf16().chain([0]).collect::<Vec<_>>();
-    let (mut total, mut free) = (0, 0);
-    let ok =
-        unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
-    (ok != 0 && total > 0 && free <= total).then_some((total, free))
+    let (mut total, mut avail, mut total_free) = (0, 0, 0);
+    let ok = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut avail, &mut total, &mut total_free) };
+    (ok != 0 && total > 0 && avail <= total).then_some((total, avail, total_free))
 }
