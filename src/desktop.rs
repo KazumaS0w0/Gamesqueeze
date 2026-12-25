@@ -189,6 +189,17 @@ fn theme(db: &rusqlite::Connection, update: Option<i32>) -> rusqlite::Result<i32
         },
     )
 }
+fn system_reduce() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut enabled = 0i32;
+    // SPI_GETCLIENTAREAANIMATION writes one Windows BOOL, not a Rust bool.
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0)
+    };
+    ok != 0 && enabled == 0
+}
 fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::error::Error>> {
     if update.is_none() {
         store::load(None)?;
@@ -211,6 +222,7 @@ fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::erro
             (update == Some(1)).then(|| !ui.get_minimize()),
         )? && ui.get_supported(),
     );
+    ui.set_system_reduce(system_reduce());
     ui.set_reduce(pref(
         &db,
         "reduce_motion",
@@ -243,6 +255,7 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
     let first = std::cell::Cell::new(true);
     ui.on_reveal(move || {
         if let Some(u) = weak.upgrade() {
+            u.set_system_reduce(system_reduce());
             let _ = u.show();
             u.set_in_tray(false);
             u.window().set_minimized(false);

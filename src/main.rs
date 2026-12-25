@@ -138,9 +138,9 @@ fn render(ui: &AppWindow, data: &[Game], q: &str, scope: &str, ds: bool) {
  let status=if g.hints.is_empty(){"DS belum diketahui"}else{"DS · Indikasi"};
  let meta=format!("{}   /   {}   /   {}{}",g.platform,g.drive,status,if g.incomplete{"   /   Parsial"}else{""});
  let estimate=g.estimate.map(|n|format!("≈ {}",iec(n))).unwrap_or_else(||"—".into());
- let meta=format!("{meta}   ·   Hemat {}   ·   Potensi {estimate}",iec(g.saved));
+ let full_meta=format!("{meta}   ·   Hemat {}   ·   Potensi {estimate}",iec(g.saved));
  let evidence=if g.hints.is_empty(){"Tidak ada petunjuk lokal. Dukungan belum diketahui.".into()}else{g.hints.iter().take(3).cloned().collect::<Vec<_>>().join("\n")};
- Row{key:g.path.to_string_lossy().as_ref().into(),saving:g.saved as f32/largest,can:g.ready(),restore:g.restore,name:g.title.as_str().into(),size:iec(g.size).into(),ratio:g.size as f32/largest,detail:format!("{meta}\n\n{}\n\nUkuran logis: {} · {} file WOF\nKandidat: {} file / {}\n\nDirectStorage\n{evidence}\n\nKeberadaan DLL tidak membuktikan penggunaan DirectStorage saat bermain atau dekompresi GPU aktif.",g.path.display(),iec(g.size),g.wof,g.candidates,iec(g.eligible)).into(),meta:meta.into()}
+ Row{key:g.path.to_string_lossy().as_ref().into(),saving:g.saved as f32/largest,can:g.ready(),restore:g.restore,name:g.title.as_str().into(),size:iec(g.size).into(),ratio:g.size as f32/largest,detail:format!("{full_meta}\n\n{}\n\nUkuran logis: {} · {} file WOF\nKandidat: {} file / {}\n\nDirectStorage\n{evidence}\n\nKeberadaan DLL tidak membuktikan penggunaan DirectStorage saat bermain atau dekompresi GPU aktif.",g.path.display(),iec(g.size),g.wof,g.candidates,iec(g.eligible)).into(),meta:meta.into(),saved_label:iec(g.saved).into(),estimate_label:estimate.into()}
  }).collect();
     if page == 1 {
         let games = data
@@ -790,12 +790,17 @@ fn os_queue_view() {
         click(1100., 120.);
         let sample = Game {
             title: "Fixture".into(),
+            platform: "Steam".into(),
             path: PathBuf::from(r"D:\Fixture"),
             drive: "D:".into(),
             size: 1048576,
             ..Default::default()
         };
         render(&app, &[sample], "", "", false);
+        let row = app.get_games().row_data(0).unwrap();
+        assert_eq!(row.saved_label, "0 B");
+        assert_eq!(row.estimate_label, "—");
+        assert!(row.meta.contains("Steam"));
         click(438., 334.);
         assert_eq!(app.get_view(), 1);
         assert_eq!(app.get_tiles().row_count(), 1);
@@ -817,14 +822,45 @@ fn os_queue_view() {
             assert!(app.get_cpu_chart().row_count() > 0);
             assert!(app.get_cpu_value().ends_with('%'));
             assert!(app.get_read_value().ends_with("MiB/s"));
-            app.set_in_tray(true);
+            app.set_running(false);
+            app.set_page(0);
+            render(
+                &app,
+                &[Game {
+                    size: 4194304,
+                    saved: 1048576,
+                    drive: "D:".into(),
+                    ..Default::default()
+                }],
+                "",
+                "",
+                false,
+            );
+            assert_eq!(app.get_savings(), "1,0 MiB");
+            assert_eq!(app.get_games().row_data(0).unwrap().saved_label, "1,0 MiB");
             let weak = app.as_weak();
-            slint::Timer::single_shot(std::time::Duration::from_millis(150), move || {
+            slint::Timer::single_shot(std::time::Duration::from_millis(55), move || {
                 let app = weak.unwrap();
-                assert_eq!(app.get_cpu_chart().row_count(), 0);
-                assert_eq!(app.get_read_value(), "—");
-                app.hide().unwrap();
-                slint::quit_event_loop().unwrap();
+                assert!(
+                    (0.0..1.0).contains(&app.get_entrance()),
+                    "page should be entering"
+                );
+                assert!(app.get_reveal_stats() < 1.);
+                app.set_system_reduce(true);
+                assert_eq!(app.get_entrance(), 1.);
+                app.set_system_reduce(false);
+                app.set_reduce(true);
+                assert_eq!(app.get_reveal_stats(), 1.);
+                app.set_page(9);
+                app.set_in_tray(true);
+                let weak = app.as_weak();
+                slint::Timer::single_shot(std::time::Duration::from_millis(150), move || {
+                    let app = weak.unwrap();
+                    assert_eq!(app.get_cpu_chart().row_count(), 0);
+                    assert_eq!(app.get_read_value(), "—");
+                    app.hide().unwrap();
+                    slint::quit_event_loop().unwrap();
+                });
             });
         });
     });
