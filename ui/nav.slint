@@ -1,90 +1,250 @@
 import { Theme } from "theme.slint";
-import { Action, Hint, Label } from "types.slint";
+import { Hint, Label, MonoLabel, Row } from "types.slint";
+
+component NavItem inherits Rectangle {
+    in property <image> icon;
+    in property <string> caption;
+    in property <string> badge: "";
+    in property <int> badge-tone: 0; // 0 = subtle count, 1 = amber warning, 2 = red error, 3 = lime active
+    in property <bool> selected: false;
+    in property <bool> compact: false;
+    out property <bool> hovered: t.has-hover || f.has-focus;
+    callback run();
+
+    height: 36px;
+    border-radius: 8px;
+    background: root.selected ? Theme.lime-nav
+        : t.has-hover ? Theme.panel
+        : transparent;
+    border-width: f.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent;
+    animate background {
+        duration: Theme.reduce || Theme.system-reduce ? 0ms : 150ms;
+        easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
+    }
+
+    Image {
+        x: root.compact ? (parent.width - 16px) / 2 : 11px;
+        y: (parent.height - 16px) / 2;
+        width: 16px;
+        height: 16px;
+        source: root.icon;
+        colorize: root.selected ? Theme.accent : t.has-hover ? Theme.text : Theme.muted;
+        animate colorize { duration: Theme.reduce || Theme.system-reduce ? 0ms : 140ms; }
+    }
+
+    if !root.compact: Label {
+        x: 35px;
+        width: parent.width - (root.badge != "" ? 76px : 44px);
+        height: parent.height;
+        font-size: 13px;
+        font-weight: root.selected ? 600 : 500;
+        color: root.selected ? Theme.accent : t.has-hover ? Theme.text : Theme.muted;
+        text: root.caption;
+        animate color { duration: Theme.reduce || Theme.system-reduce ? 0ms : 140ms; }
+    }
+
+    if !root.compact && root.badge != "": Rectangle {
+        x: parent.width - self.width - 8px;
+        y: (parent.height - 19px) / 2;
+        width: root.badge-tone == 0 ? 28px : max(24px, 14px + root.badge.character-count * 6.5px);
+        height: 19px;
+        border-radius: 10px;
+        background: root.badge-tone == 1 ? Theme.warning-bg
+            : root.badge-tone == 2 ? Theme.failed-bg
+            : root.badge-tone == 3 ? Theme.lime-badge
+            : transparent;
+        border-width: root.badge-tone == 0 ? 0px : 1px;
+        border-color: root.badge-tone == 1 ? Theme.warning-border
+            : root.badge-tone == 2 ? Theme.failed
+            : Theme.accent-border;
+
+        Text {
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: root.badge-tone == 0 ? right : center;
+            vertical-alignment: center;
+            font-family: "Cascadia Mono";
+            font-size: 10.5px;
+            font-weight: 700;
+            color: root.badge-tone == 1 ? Theme.warning
+                : root.badge-tone == 2 ? Theme.failed
+                : root.badge-tone == 3 ? Theme.accent
+                : root.selected ? Theme.accent : Theme.subtle;
+            text: root.badge;
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.caption;
+    accessible-action-default => { root.run(); }
+
+    f := FocusScope {
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.run();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    t := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.run(); }
+    }
+}
 
 export component NavRail inherits Rectangle {
     in property <int> current-page: 0;
     in property <bool> compact: false;
     in property <bool> still: false;
     in property <bool> running: false;
+    in property <int> game-count: 0;
     in property <int> updates-count: 0;
     in property <int> queue-remaining: 0;
+    in property <int> deferred-count: 0;
     in property <int> log-errors: 0;
+    in property <string> drive-scope: "";
+    in property <string> app-version: "1.0.0";
+    in property <[Row]> drives;
+    in property <int> tutorial-step: -1;
     callback navigate(int);
+    callback select-drive(string);
+    callback open-tutorial();
+    callback drag-window(float);
+    callback toggle-maximize();
 
-    property <bool> short: root.height < 690px;
-    property <length> btn-h: root.short ? 32px : 40px;
-    property <length> y-dash: root.short ? 50px : 90px;
-    property <length> y-ana: root.short ? 86px : 134px;
-    property <length> y-lib: root.short ? 128px : 208px;
-    property <length> y-upd: root.short ? 164px : 252px;
-    property <length> y-res: root.short ? 200px : 296px;
-    property <length> y-que: root.short ? 236px : 340px;
-    property <length> y-tst: root.short ? 272px : 384px;
-    property <length> y-his: root.short ? 314px : 458px;
-    property <length> y-log: root.short ? 350px : 502px;
-    property <length> y-sep: root.short ? root.height - 108px : root.height - 134px;
-    property <length> y-set: root.short ? root.height - 100px : root.height - 124px;
-    property <length> y-abt: root.short ? root.height - 64px : root.height - 80px;
-    property <length> y-dot: root.short ? root.height - 26px : root.height - 32px;
+    property <bool> short: root.height < 640px;
+    property <length> btn-h: root.short ? 30px : 34px;
+    property <length> y-dash: root.short ? 60px : 86px;
+    property <length> y-lib: root.y-dash + root.btn-h + 3px;
+    property <length> y-upd: root.y-lib + root.btn-h + 3px;
+    property <length> y-res: root.y-upd + root.btn-h + 3px;
+    property <length> y-que: root.y-res + root.btn-h + 3px;
+    property <length> y-his: root.y-que + root.btn-h + 3px;
+    out property <length> nav-list-y: root.y-dash;
+    out property <length> nav-list-h: (root.y-his + root.btn-h) - root.y-dash;
+
+    property <bool> history-group: root.current-page == 4 || root.current-page == 3 || root.current-page == 10 || root.current-page == 1;
+    property <bool> settings-group: root.current-page == 5 || root.current-page == 6;
+
+    property <length> footer-h: 48px;
+    property <length> drives-card-h: root.drives.length > 3 ? 132px : 84px;
+    property <length> y-drives: root.height - root.footer-h - root.drives-card-h - 10px;
+    property <length> y-help: root.compact ? root.y-his + root.btn-h + 14px : root.y-drives - 46px;
 
     out property <string> hover-tip:
         btn-dash.hovered ? @tr("" => "Dashboard")
-        : btn-ana.hovered ? @tr("" => "Analitik")
-        : btn-lib.hovered ? @tr("" => "Library")
+        : btn-lib.hovered ? @tr("" => "Library game")
         : btn-upd.hovered ? (root.updates-count > 0 ? @tr("" => "Pembaruan") + " (" + root.updates-count + ")" : @tr("" => "Pembaruan"))
         : btn-res.hovered ? @tr("" => "Dekompresi")
-        : btn-que.hovered ? (root.running ? @tr("" => "Antrean") + " (" + max(1, root.queue-remaining) + ")" : @tr("" => "Antrean"))
-        : btn-tst.hovered ? @tr("" => "Uji kompresi")
+        : btn-que.hovered ? (root.queue-remaining > 0 ? @tr("" => "Antrean") + " (" + root.queue-remaining + ")" : @tr("" => "Antrean"))
         : btn-his.hovered ? @tr("" => "Riwayat")
-        : btn-log.hovered ? (root.log-errors > 0 ? @tr("" => "Log") + " (" + root.log-errors + " " + @tr("" => "error") + ")" : @tr("" => "Log"))
+        : help-touch.has-hover ? @tr("" => "Tutorial & Bantuan")
         : btn-set.hovered ? @tr("" => "Pengaturan")
-        : btn-abt.hovered ? @tr("" => "Tentang")
         : "";
 
     out property <length> hover-y:
         btn-dash.hovered ? root.y-dash
-        : btn-ana.hovered ? root.y-ana
         : btn-lib.hovered ? root.y-lib
         : btn-upd.hovered ? root.y-upd
         : btn-res.hovered ? root.y-res
         : btn-que.hovered ? root.y-que
-        : btn-tst.hovered ? root.y-tst
         : btn-his.hovered ? root.y-his
-        : btn-log.hovered ? root.y-log
-        : btn-set.hovered ? root.y-set
-        : root.y-abt;
+        : help-touch.has-hover ? root.y-help
+        : root.height - root.footer-h + 6px;
 
-    width: root.compact ? 68px : 208px;
+    width: root.compact ? 68px : 220px;
     background: Theme.rail;
+    animate background { duration: root.still ? 0ms : 180ms; easing: ease-out; }
 
-    Image {
-        x: root.compact ? 18px : 16px;
-        y: root.short ? 12px : 22px;
-        width: root.short ? 28px : 32px;
-        height: root.short ? 28px : 32px;
-        source: @image-url("mark.svg");
+    // Right 1px divider
+    Rectangle {
+        x: parent.width - 1px;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: Theme.border;
     }
 
-    if !root.compact: Label {
-        x: 56px;
-        y: root.short ? 10px : 21px;
-        height: 32px;
-        width: parent.width - 62px;
-        font-size: 18px;
-        font-weight: 600;
-        text: "GameSqueeze";
+    // Brand Header (52px aligned with frameless Top Bar — draggable & double-click maximize!)
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width - 1px;
+        height: 52px;
+
+        brand-drag := TouchArea {
+            property <length> press-x: 0px;
+            property <length> press-y: 0px;
+            property <bool> dragged: false;
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down {
+                    press-x = self.mouse-x;
+                    press-y = self.mouse-y;
+                    dragged = false;
+                } else if e.kind == PointerEventKind.up {
+                    dragged = false;
+                }
+            }
+            moved => {
+                if self.pressed && !dragged && (abs(self.mouse-x - press-x) > 4px || abs(self.mouse-y - press-y) > 4px) {
+                    dragged = true;
+                    root.drag-window(0.12);
+                }
+            }
+            double-clicked => { root.toggle-maximize(); }
+        }
+
+        Image {
+            x: root.compact ? 18px : 14px;
+            y: 10px;
+            width: 32px;
+            height: 32px;
+            source: Theme.is-light ? @image-url("mark-light.svg") : @image-url("mark.svg");
+        }
+        if !root.compact: Label {
+            x: 54px;
+            y: 9px;
+            height: 18px;
+            width: parent.width - 62px;
+            font-size: 14.5px;
+            font-weight: 700;
+            text: "GameSqueeze";
+        }
+        if !root.compact: Hint {
+            x: 54px;
+            y: 28px;
+            height: 14px;
+            width: parent.width - 62px;
+            font-size: 9.5px;
+            font-weight: 700;
+            letter-spacing: 1px;
+            color: Theme.subtle;
+            text: "STORAGE ENGINE";
+        }
+        Rectangle {
+            x: 0px;
+            y: parent.height - 1px;
+            width: parent.width;
+            height: 1px;
+            background: Theme.border;
+        }
     }
 
-    // Ringkasan
+    // WORKSPACE section label
     if !root.compact && !root.short: Hint {
         x: 16px;
-        y: 68px;
-        height: 18px;
-        font-size: 11px;
-        font-weight: 600;
-        text: @tr("" => "RINGKASAN");
+        y: 66px;
+        height: 16px;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 1.1px;
+        color: Theme.subtle;
+        text: "WORKSPACE";
     }
-    btn-dash := Action {
+
+    btn-dash := NavItem {
         icon: @image-url("icons/dashboard.svg");
         x: 10px;
         y: root.y-dash;
@@ -95,50 +255,36 @@ export component NavRail inherits Rectangle {
         selected: root.current-page == 0;
         run => { root.navigate(0); }
     }
-    btn-ana := Action {
-        icon: @image-url("icons/analytics.svg");
-        x: 10px;
-        y: root.y-ana;
-        width: parent.width - 20px;
-        height: root.btn-h;
-        compact: root.compact;
-        caption: @tr("" => "Analitik");
-        selected: root.current-page == 1;
-        run => { root.navigate(1); }
-    }
 
-    // Kelola
-    if !root.compact && !root.short: Hint {
-        x: 16px;
-        y: 186px;
-        height: 18px;
-        font-size: 11px;
-        font-weight: 600;
-        text: @tr("" => "KELOLA");
-    }
-    btn-lib := Action {
+    btn-lib := NavItem {
         icon: @image-url("icons/library.svg");
         x: 10px;
         y: root.y-lib;
         width: parent.width - 20px;
         height: root.btn-h;
         compact: root.compact;
-        caption: @tr("" => "Library");
+        caption: @tr("" => "Library game");
+        badge: root.game-count > 0 ? "" + root.game-count : "";
+        badge-tone: 0;
         selected: root.current-page == 2;
         run => { root.navigate(2); }
     }
-    btn-upd := Action {
+
+    btn-upd := NavItem {
         icon: @image-url("icons/updates.svg");
         x: 10px;
         y: root.y-upd;
         width: parent.width - 20px;
         height: root.btn-h;
         compact: root.compact;
-        caption: root.updates-count > 0 ? @tr("" => "Pembaruan") + " (" + root.updates-count + ")" : @tr("" => "Pembaruan");
+        caption: @tr("" => "Pembaruan");
+        badge: root.updates-count > 0 ? "" + root.updates-count : "";
+        badge-tone: 1;
         selected: root.current-page == 7;
         run => { root.navigate(7); }
     }
-    btn-res := Action {
+
+    btn-res := NavItem {
         icon: @image-url("icons/restore.svg");
         x: 10px;
         y: root.y-res;
@@ -149,39 +295,22 @@ export component NavRail inherits Rectangle {
         selected: root.current-page == 8;
         run => { root.navigate(8); }
     }
-    btn-que := Action {
+
+    btn-que := NavItem {
         icon: @image-url("icons/queue.svg");
         x: 10px;
         y: root.y-que;
         width: parent.width - 20px;
         height: root.btn-h;
         compact: root.compact;
-        caption: root.running ? @tr("" => "Antrean") + " (" + max(1, root.queue-remaining) + ")" : @tr("" => "Antrean");
+        caption: @tr("" => "Antrean");
+        badge: root.queue-remaining > 0 ? "" + root.queue-remaining : "";
+        badge-tone: root.deferred-count > 0 && !root.running ? 1 : root.running ? 3 : 0;
         selected: root.current-page == 9;
         run => { root.navigate(9); }
     }
-    btn-tst := Action {
-        icon: @image-url("icons/test.svg");
-        x: 10px;
-        y: root.y-tst;
-        width: parent.width - 20px;
-        height: root.btn-h;
-        compact: root.compact;
-        caption: @tr("" => "Uji kompresi");
-        selected: root.current-page == 3;
-        run => { root.navigate(3); }
-    }
 
-    // Aktivitas
-    if !root.compact && !root.short: Hint {
-        x: 16px;
-        y: 436px;
-        height: 18px;
-        font-size: 11px;
-        font-weight: 600;
-        text: @tr("" => "AKTIVITAS");
-    }
-    btn-his := Action {
+    btn-his := NavItem {
         icon: @image-url("icons/history.svg");
         x: 10px;
         y: root.y-his;
@@ -189,89 +318,239 @@ export component NavRail inherits Rectangle {
         height: root.btn-h;
         compact: root.compact;
         caption: @tr("" => "Riwayat");
-        selected: root.current-page == 4;
+        badge: root.log-errors > 0 ? "!" + root.log-errors : "";
+        badge-tone: 2;
+        selected: root.history-group;
         run => { root.navigate(4); }
     }
-    btn-log := Action {
-        icon: @image-url("icons/logs.svg");
-        x: 10px;
-        y: root.y-log;
-        width: parent.width - 20px;
-        height: root.btn-h;
-        compact: root.compact;
-        caption: root.log-errors > 0 ? @tr("" => "Log") + " (" + root.log-errors + ")" : @tr("" => "Log");
-        selected: root.current-page == 10;
-        run => { root.navigate(10); }
-    }
-    if root.log-errors > 0: Rectangle {
-        x: root.compact ? 44px : parent.width - 26px;
-        y: root.y-log + (root.btn-h - 8px) / 2;
-        width: 8px;
-        height: 8px;
-        border-radius: 4px;
-        background: Theme.failed;
-    }
 
-    // Footer separator + Pengaturan + Tentang + Worker status
+    // ? Tutorial & Bantuan card right above Drive terhubung (exact prototype match)
     Rectangle {
-        x: 12px;
-        y: root.y-sep;
-        width: parent.width - 24px;
-        height: 1px;
-        background: Theme.line;
-    }
-    btn-set := Action {
-        icon: @image-url("icons/settings.svg");
         x: 10px;
-        y: root.y-set;
+        y: root.y-help;
         width: parent.width - 20px;
-        height: root.btn-h;
-        compact: root.compact;
-        caption: @tr("" => "Pengaturan");
-        selected: root.current-page == 5;
-        run => { root.navigate(5); }
-    }
-    btn-abt := Action {
-        icon: @image-url("icons/about.svg");
-        x: 10px;
-        y: root.y-abt;
-        width: parent.width - 20px;
-        height: root.btn-h;
-        compact: root.compact;
-        caption: @tr("" => "Tentang");
-        selected: root.current-page == 6;
-        run => { root.navigate(6); }
-    }
-    Label {
-        x: root.compact ? 26px : 18px;
-        y: root.y-dot;
-        height: 22px;
-        font-size: 12px;
-        color: Theme.positive;
-        text: root.compact ? "●" : (root.running ? @tr("" => "●  Memproses") : @tr("" => "●  WOF lokal"));
+        height: 38px;
+        visible: root.compact || root.y-help >= root.y-his + root.btn-h + 8px;
+        border-radius: 9px;
+        background: help-touch.has-hover ? Theme.card-hi : Theme.panel;
+        border-width: 1px;
+        border-color: help-touch.has-hover ? Theme.accent : Theme.border;
+        animate background, border-color {
+            duration: root.still ? 0ms : 150ms;
+            easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
+        }
+
+        Rectangle {
+            x: root.compact ? (parent.width - 22px) / 2 : 8px;
+            y: 8px;
+            width: 22px;
+            height: 22px;
+            border-radius: 6px;
+            background: Theme.lime-badge;
+            border-width: 1px;
+            border-color: Theme.accent-border;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                font-family: "Cascadia Mono";
+                font-size: 12px;
+                font-weight: 700;
+                color: Theme.accent;
+                text: "?";
+            }
+        }
+        if !root.compact: Label {
+            x: 37px;
+            width: parent.width - 54px;
+            height: parent.height;
+            font-size: 12px;
+            font-weight: 600;
+            color: help-touch.has-hover ? Theme.text : Theme.muted;
+            text: @tr("" => "Tutorial & Bantuan");
+        }
+        if !root.compact: Rectangle {
+            x: parent.width - 14px;
+            y: 16px;
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: Theme.accent;
+        }
+        help-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.open-tutorial(); }
+        }
     }
 
-    // Active indicator pill
+    // Drive terhubung card with 3-column horizontal tile grid (exact prototype match)
+    if !root.compact && root.y-drives >= root.y-his + root.btn-h + 52px: Rectangle {
+        x: 10px;
+        y: root.y-drives;
+        width: parent.width - 20px;
+        height: root.drives-card-h;
+        border-radius: 10px;
+        background: Theme.panel;
+        border-width: 1px;
+        border-color: Theme.border;
+        animate background, border-color { duration: root.still ? 0ms : 160ms; }
+
+        Hint {
+            x: 10px;
+            y: 8px;
+            height: 15px;
+            width: parent.width - 68px;
+            font-size: 9.5px;
+            font-weight: 700;
+            letter-spacing: 0.9px;
+            color: Theme.subtle;
+            text: @tr("" => "DRIVE TERHUBUNG");
+        }
+        if root.drive-scope != "": Rectangle {
+            x: parent.width - 54px;
+            y: 6px;
+            width: 46px;
+            height: 18px;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                font-size: 10.5px;
+                font-weight: 600;
+                color: Theme.accent;
+                text: @tr("" => "Semua");
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.select-drive(""); }
+            }
+        }
+
+        if root.drives.length == 0: Hint {
+            x: 10px;
+            y: 34px;
+            width: parent.width - 20px;
+            height: 36px;
+            horizontal-alignment: center;
+            font-size: 11px;
+            text: "—";
+        }
+
+        for drv[i] in root.drives: Rectangle {
+            property <int> gcol: mod(i, 3);
+            property <int> grow: floor(i / 3);
+            property <length> tile-w: (parent.width - 20px - 10px) / 3;
+            x: 10px + gcol * (tile-w + 5px);
+            y: 29px + grow * 47px;
+            width: tile-w;
+            height: 43px;
+            visible: i < 6;
+            border-radius: 7px;
+            background: root.drive-scope == drv.name ? Theme.lime-nav
+                : dt.has-hover ? Theme.card-hi : Theme.canvas;
+            border-width: 1px;
+            border-color: root.drive-scope == drv.name ? Theme.accent
+                : dt.has-hover ? Theme.line : Theme.border;
+            animate background, border-color {
+                duration: root.still ? 0ms : 150ms;
+                easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
+            }
+
+            Label {
+                x: 2px;
+                y: 5px;
+                width: parent.width - 4px;
+                height: 16px;
+                horizontal-alignment: center;
+                font-size: 12px;
+                font-weight: 700;
+                color: root.drive-scope == drv.name ? Theme.accent : Theme.text;
+                text: drv.name;
+            }
+            MonoLabel {
+                x: 2px;
+                y: 22px;
+                width: parent.width - 4px;
+                height: 15px;
+                horizontal-alignment: center;
+                font-size: 10px;
+                font-weight: 600;
+                color: drv.saving > 0.001 || root.drive-scope == drv.name ? Theme.accent : Theme.subtle;
+                text: drv.drive-short-saved != "" ? drv.drive-short-saved : drv.size;
+            }
+            dt := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if root.drive-scope == drv.name {
+                        root.select-drive("");
+                    } else {
+                        root.select-drive(drv.name);
+                    }
+                }
+            }
+        }
+    }
+
+    // Minimalist Footer: Pengaturan left + v2.1 right
+    Rectangle {
+        x: 0px;
+        y: root.height - root.footer-h;
+        width: parent.width - 1px;
+        height: root.footer-h;
+
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: 1px;
+            background: Theme.border;
+        }
+
+        btn-set := NavItem {
+            icon: @image-url("icons/settings.svg");
+            x: 10px;
+            y: 6px;
+            width: root.compact ? parent.width - 20px : parent.width - 62px;
+            height: 36px;
+            compact: root.compact;
+            caption: @tr("" => "Pengaturan");
+            selected: root.settings-group;
+            run => { root.navigate(5); }
+        }
+
+        if !root.compact: MonoLabel {
+            x: parent.width - 50px;
+            y: 6px;
+            width: 38px;
+            height: 36px;
+            horizontal-alignment: right;
+            font-size: 10.5px;
+            color: Theme.subtle;
+            text: "v" + root.app-version;
+        }
+    }
+
+    // Glowing Electric Lime active left rail indicator bar
     Rectangle {
         x: 0px;
         y: (root.current-page == 0 ? root.y-dash
-            : root.current-page == 1 ? root.y-ana
             : root.current-page == 2 ? root.y-lib
             : root.current-page == 7 ? root.y-upd
             : root.current-page == 8 ? root.y-res
             : root.current-page == 9 ? root.y-que
-            : root.current-page == 3 ? root.y-tst
-            : root.current-page == 4 ? root.y-his
-            : root.current-page == 10 ? root.y-log
-            : root.current-page == 5 ? root.y-set
-            : root.y-abt) + (root.short ? 4px : 6px);
-        width: 4px;
-        height: root.short ? 24px : 28px;
+            : root.history-group ? root.y-his
+            : root.height - root.footer-h + 6px) + 6px;
+        width: 3px;
+        height: (root.settings-group ? 36px : root.btn-h) - 12px;
         background: Theme.accent;
         border-radius: 2px;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: Theme.accent-border;
         animate y {
-            duration: root.still ? 0ms : 150ms;
-            easing: ease-out;
+            duration: root.still ? 0ms : 220ms;
+            easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
         }
     }
 }

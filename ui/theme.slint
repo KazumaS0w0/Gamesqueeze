@@ -5,28 +5,61 @@ export global Theme {
     in-out property<bool> system-reduce: false;
     in-out property<bool> reduce: false;
     private property<bool> light: mode == 3 || (mode == 4 && Palette.color-scheme == ColorScheme.light);
-    out property<color> canvas: light ? #f4f6fb : mode == 1 ? #191a1d : mode == 2 ? #000000 : #0d1015;
-    out property<color> rail: light ? #e9edf6 : mode == 1 ? #202125 : mode == 2 ? #050505 : #12161d;
-    out property<color> panel: light ? #ffffff : mode == 1 ? #292a2e : mode == 2 ? #0c0c0d : #191f28;
-    out property<color> line: light ? #c7cfdd : mode == 1 ? #44454b : mode == 2 ? #29292d : #303a48;
-    out property<color> text: light ? #161e32 : mode == 1 ? #fafafa : mode == 2 ? #ffffff : #f3f6fa;
-    out property<color> muted: light ? #49566e : mode == 1 ? #c1c2ca : mode == 2 ? #b8b9c1 : #abb7c8;
-    out property<color> accent: light ? #404fb5 : mode == 1 ? #d2c5ff : mode == 2 ? #b5c1ff : #a7b4ff;
-    out property<color> accent-hover: light ? #34429e : mode == 1 ? #e2dbff : mode == 2 ? #d3dbff : #c4cdff;
-    out property<color> on-accent: light ? #ffffff : mode == 1 ? #241c34 : mode == 2 ? #101529 : #101529;
-    out property<color> selected: light ? #dbe2ff : mode == 1 ? #494154 : mode == 2 ? #1c2541 : #303957;
-    out property<color> selected-text: light ? #24388c : mode == 1 ? #eddfff : mode == 2 ? #ccd6ff : #bdc7ff;
-    out property<color> control: light ? #eef1f8 : mode == 1 ? #303136 : mode == 2 ? #141416 : #202734;
-    out property<color> hover: light ? #dee5f2 : mode == 1 ? #404047 : mode == 2 ? #242428 : #313b4c;
-    out property<color> pressed: light ? #4e59a6 : mode == 1 ? #75649f : mode == 2 ? #49557e : #7284cb;
-    out property<color> positive: light ? #007258 : mode == 1 ? #68e2b4 : mode == 2 ? #57ebc0 : #55dfb2;
-    out property<color> warning: light ? #905000 : mode == 1 ? #ffce84 : mode == 2 ? #ffd17a : #ffd17a;
-    out property<color> failed: light ? #b91c1c : #ff919b;
-    out property<color> track: light ? #d8deea : mode == 1 ? #45454a : mode == 2 ? #27272b : #313949;
-    out property<color> axis: light ? #758096 : mode == 1 ? #727279 : mode == 2 ? #555560 : #465266;
-    out property<color> bar: light ? #505fc0 : mode == 1 ? #bca6fc : mode == 2 ? #93a5ff : #8d9ce8;
-    out property<color> tile-a: light ? #d3dfff : mode == 1 ? #484363 : mode == 2 ? #202f54 : #344578;
-    out property<color> tile-b: light ? #c4edde : mode == 1 ? #354d47 : mode == 2 ? #133c36 : #24534c;
-    out property<color> tile-c: light ? #e9d9fa : mode == 1 ? #563f54 : mode == 2 ? #352549 : #453863;
-    out property<color> tile-hover: light ? #b5c7f5 : mode == 1 ? #695674 : mode == 2 ? #404a74 : #536299;
+    out property<bool> is-light: light;
+
+    // 0: Obsidian ★ (default), 1: Midnight, 2: OLED, 3: Light, 4: Sistem
+    out property<color> canvas: light ? #f3f6fa : mode == 1 ? #0b0f17 : mode == 2 ? #000000 : #0a0d12;
+    out property<color> rail: light ? #eaeff6 : mode == 1 ? #101520 : mode == 2 ? #050608 : #0f1319;
+    out property<color> panel: light ? #ffffff : mode == 1 ? #161d29 : mode == 2 ? #0b0d10 : #141920;
+    out property<color> card-hi: light ? #f4f7fb : mode == 1 ? #1c2534 : mode == 2 ? #12161c : #1a212b;
+    out property<color> surface-2: light ? #eef2f8 : mode == 1 ? #192130 : mode == 2 ? #11151b : #171d26;
+    out property<color> thead: light ? #eef2f7 : mode == 1 ? #1a2230 : mode == 2 ? #101318 : #181e26;
+    out property<color> zebra: light ? #f7f9fc : mode == 1 ? #18202c : mode == 2 ? #0e1116 : #161c24;
+
+    out property<color> border: light ? #d7e0ec : mode == 1 ? #253042 : mode == 2 ? #1c2129 : #232b35;
+    out property<color> line: light ? #c7d2e2 : mode == 1 ? #2d3a4f : mode == 2 ? #262d38 : #28313d;
+    out property<color> text: light ? #131b2e : mode == 1 ? #f1f5f9 : mode == 2 ? #ffffff : #f1f5f9;
+    out property<color> muted: light ? #516078 : mode == 1 ? #96a3ba : mode == 2 ? #a2acb9 : #9aa4b4;
+    out property<color> subtle: light ? #7b8aa2 : mode == 1 ? #64748b : mode == 2 ? #6b7688 : #667285;
+
+    // Primary Accent: Electric Lime (Obsidian/OLED), Mint (Midnight), Forest Lime (Light)
+    out property<color> accent: light ? #3f6d00 : mode == 1 ? #55dfb2 : mode == 2 ? #d5fc65 : #d5fc65;
+    out property<color> accent-hover: light ? #325700 : mode == 1 ? #7beed0 : mode == 2 ? #e4ff91 : #e4ff91;
+    out property<color> on-accent: light ? #ffffff : mode == 1 ? #051912 : mode == 2 ? #0c1205 : #0c1205;
+    out property<color> accent-bg: light ? #e6f2d4 : mode == 1 ? #132622 : mode == 2 ? #171f11 : #1b2416;
+    out property<color> lime-nav: light ? #e1f0ca : mode == 1 ? #172f29 : mode == 2 ? #1c2615 : #202b19;
+    out property<color> lime-badge: light ? #dcf0be : mode == 1 ? #1a362f : mode == 2 ? #202c18 : #232f1c;
+    out property<color> accent-border: light ? #88b83a : mode == 1 ? #276b56 : mode == 2 ? #486220 : #4a6423;
+
+    out property<color> selected: lime-nav;
+    out property<color> selected-text: light ? #2d5000 : mode == 1 ? #55dfb2 : mode == 2 ? #d5fc65 : #d5fc65;
+    out property<color> control: light ? #edf1f7 : mode == 1 ? #1d2635 : mode == 2 ? #13171d : #1e2530;
+    out property<color> hover: light ? #e2e8f2 : mode == 1 ? #242f42 : mode == 2 ? #1b2029 : #232c39;
+    out property<color> pressed: light ? #2f5400 : mode == 1 ? #1c5c49 : mode == 2 ? #496119 : #496119;
+
+    // Semantic accents matching gamesqueeze-ui-prototype.html
+    out property<color> positive: light ? #047857 : mode == 1 ? #55dfb2 : mode == 2 ? #57ebc0 : #6be3ad;
+    out property<color> purple: light ? #6838d9 : mode == 1 ? #a7b4ff : mode == 2 ? #bca9ff : #bca9ff;
+    out property<color> purple-bg: light ? #efeaff : mode == 1 ? #1d2138 : mode == 2 ? #1c182b : #231e34;
+    out property<color> purple-badge: light ? #e7dfff : mode == 1 ? #242947 : mode == 2 ? #231e38 : #2a2442;
+    out property<color> purple-border: light ? #b79ff2 : mode == 1 ? #44518c : mode == 2 ? #4d3e7d : #534385;
+
+    out property<color> cyan: light ? #0277a8 : mode == 1 ? #7be0f4 : mode == 2 ? #7be0f4 : #7be0f4;
+    out property<color> cyan-bg: light ? #e0f4fc : mode == 1 ? #152933 : mode == 2 ? #112028 : #17272f;
+    out property<color> cyan-border: light ? #74c4e3 : mode == 1 ? #2b5c6e : mode == 2 ? #255061 : #2b5c6e;
+
+    out property<color> warning: light ? #9a4f00 : mode == 1 ? #f6cc83 : mode == 2 ? #f6cc83 : #f6cc83;
+    out property<color> warning-bg: light ? #fef3c7 : mode == 1 ? #2b2418 : mode == 2 ? #241b0c : #2b2418;
+    out property<color> warning-border: light ? #d97706 : mode == 1 ? #6e5627 : mode == 2 ? #6b4f1b : #6e5627;
+
+    out property<color> failed: light ? #b91c1c : #ff8a96;
+    out property<color> failed-bg: light ? #fee2e2 : mode == 1 ? #311a20 : mode == 2 ? #291114 : #2c1518;
+
+    out property<color> track: light ? #dbe2ee : mode == 1 ? #253042 : mode == 2 ? #1d222b : #1e2632;
+    out property<color> axis: light ? #758096 : mode == 1 ? #5e6d85 : mode == 2 ? #525c6b : #465266;
+    out property<color> bar: light ? #64748b : mode == 1 ? #5a6c87 : mode == 2 ? #4e596b : #57657a;
+    out property<color> tile-a: light ? #d3dfff : mode == 1 ? #263859 : mode == 2 ? #1e2d4d : #243656;
+    out property<color> tile-b: light ? #c4edde : mode == 1 ? #1b423c : mode == 2 ? #133c36 : #1e423d;
+    out property<color> tile-c: light ? #e9d9fa : mode == 1 ? #322a4d : mode == 2 ? #2f2344 : #352c4e;
+    out property<color> tile-hover: light ? #b5c7f5 : mode == 1 ? #38507d : mode == 2 ? #374568 : #3a5178;
 }

@@ -1,0 +1,618 @@
+import { Theme } from "theme.slint";
+import { Action, Hint, Label, MonoLabel, Panel } from "types.slint";
+import { ScrollView } from "std-widgets.slint";
+
+export component TutorialCoachmark inherits Rectangle {
+    in-out property <int> step: 0;
+    in-out property <bool> show-all: false;
+    in property <bool> still: false;
+    in property <bool> has-spot: true;
+    in property <length> spot-x: 0px;
+    in property <length> spot-y: 0px;
+    in property <length> spot-w: 0px;
+    in property <length> spot-h: 0px;
+    in property <length> spot-radius: 12px;
+    // 0 = bottom, 1 = top, 2 = right, 3 = left (matches prototype TUTORIAL_STEPS[i].pref)
+    in property <int> spot-pref: 0;
+    in property <string> spot-tag: "";
+    in property <string> try-label: "";
+    in property <string> try-feedback: "";
+
+    callback jump-to-step(int);
+    callback try-action(int);
+    callback finish();
+
+    width: 100%;
+    height: 100%;
+
+    // Gentle spotlight halo breathing (runs ONLY while spotlight is actively visible & motion enabled -> 0% idle CPU)
+    property <bool> pulse: false;
+    Timer {
+        interval: 950ms;
+        running: !root.show-all && root.has-spot && !root.still;
+        triggered => { root.pulse = !root.pulse; }
+    }
+
+    // One-shot smooth content reveal when switching step (auto-stops at 220ms -> 0% idle CPU)
+    property <duration> step-t: -1s;
+    changed step => {
+        if !root.still {
+            root.step-t = animation-tick();
+        }
+    }
+    changed still => {
+        if root.still {
+            root.step-t = -1s;
+        }
+    }
+    Timer {
+        running: root.step-t >= 0ms;
+        interval: 220ms;
+        triggered => {
+            if animation-tick() - root.step-t >= 190ms {
+                root.step-t = -1s;
+            }
+        }
+    }
+    pure function ease-step(start: duration, length: duration) -> float {
+        if root.still || start < 0ms { return 1; }
+        let rem = 1 - clamp((animation-tick() - start) / length, 0, 1);
+        let r2 = rem * rem;
+        return 1 - r2 * r2;
+    }
+    property <float> step-reveal: root.ease-step(root.step-t, 185ms);
+
+    property <[string]> titles: [
+        @tr("" => "Ringkasan Penghematan & Cincin Efisiensi"),
+        @tr("" => "Kompres 1-Klik Langsung dari Dashboard"),
+        @tr("" => "Ranking Game Terkompresi Terbesar"),
+        @tr("" => "Filter Instan Per Drive & Partisi"),
+        @tr("" => "Pemilih Metode LZX ★ & Filter Non-Launcher"),
+        @tr("" => "Kompres Beruntun, Ikon Lokal & DirectStorage"),
+        @tr("" => "Folder Scan Kustom, Scan Ringan & Antrean"),
+        @tr("" => "Menu Workspace: Pembaruan, Dekompresi & Antrean"),
+        @tr("" => "Proteksi Disk, Notifikasi Windows & Auto-Update")
+    ];
+
+    property <[string]> bodies: [
+        @tr("" => "Menampilkan total ruang yang sudah dibebaskan (lime), potensi tambahan LZX ★ (ungu), serta status live saat kompresi berjalan. Klik 'Kompres aman' untuk mengompres semua game non-DS sekaligus."),
+        @tr("" => "Menampilkan 3 game dengan potensi penghematan terbesar. Klik 'Kompres' langsung jalan di latar; klik 'Kompres ⚠' pada game DirectStorage untuk konfirmasi 2-ketuk yang aman."),
+        @tr("" => "Melihat game mana yang paling banyak menghemat penyimpanan beserta ukuran sebelum → sesudah. Tukar skala GB / % atau klik baris mana saja untuk membuka Detail & Pulihkan."),
+        @tr("" => "Menampilkan rasio ruang terpakai, potensi bergaris, dan hemat solid per drive. Klik salah satu baris drive untuk menyaring seluruh angka Dashboard & Library khusus drive tersebut."),
+        @tr("" => "LZX ★ adalah default & rekomendasi (hemat maksimal). Pilih 16K, 8K, 4K, atau Smart langsung di toolbar, lalu gunakan tab Non-Launcher untuk menyaring game luar launcher."),
+        @tr("" => "Klik 'Kompres' pada beberapa game sekaligus untuk masuk ke antrean dinamis tanpa pindah halaman. Game DirectStorage memakai konfirmasi 2-tap warna kuning yang aman dan bisa dipulihkan 1-klik."),
+        @tr("" => "Tombol 'Folder' memindai koleksi game Non-Launcher (otomatis memisahkan game vs aplikasi/media/installer). 'Scan' berjalan ringan di latar, dan pil status membuka Antrean & Grafik Live."),
+        @tr("" => "Gunakan 'Pembaruan' untuk 1-klik kompres ulang file pasca-update, 'Dekompresi' untuk memulihkan ukuran penuh, 'Antrean' untuk grafik CPU/Baca/Tulis live, dan 'Riwayat' untuk log & Uji 4 Metode."),
+        @tr("" => "Atur bahasa (ID/EN), proteksi HDD/partisi saat main game (+ opsi SSD), verifikasi anti-korup SHA-256, notifikasi Windows, tema, dan Auto-Update GitHub. Buka panduan kapan saja lewat '?' di Sidebar.")
+    ];
+
+    property <[string]> try-hints: [
+        @tr("" => "Coba klik tombol di dalam panel yang disorot ini — panel tetap aktif!"),
+        @tr("" => "Klik 'Kompres' atau klik baris game di panel ini untuk membuka detailnya."),
+        @tr("" => "Tukar tampilan GB ↔ % atau klik game terkompresi di panel yang disorot."),
+        @tr("" => "Klik salah satu drive di panel ini untuk menyaring KPI secara instan."),
+        @tr("" => "Coba ganti metode kompresi atau filter Non-Launcher langsung di toolbar."),
+        @tr("" => "Klik baris game untuk membuka Detail, atau klik Kompres untuk mulai 1-klik."),
+        @tr("" => "Klik 'Folder', 'Scan', atau pil status di bar atas yang disorot!"),
+        @tr("" => "Semua menu utama selalu mudah dijangkau dari sidebar kiri ini."),
+        @tr("" => "Coba pindah antar tab Pengaturan, atau klik '? Tutorial & Bantuan' kapan saja.")
+    ];
+
+    FocusScope {
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.finish();
+                return accept;
+            }
+            if (e.text == Key.RightArrow || e.text == Key.Return || e.text == " ") {
+                if root.step < 8 {
+                    root.jump-to-step(root.step + 1);
+                } else {
+                    root.finish();
+                }
+                return accept;
+            }
+            if e.text == Key.LeftArrow && root.step > 0 {
+                root.jump-to-step(root.step - 1);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    // ============================================================
+    // SMOOTHLY MORPHING PADDED SPOTLIGHT APERTURE (pad = 6px, 280ms cubic-bezier)
+    // ============================================================
+    property <bool> spot-active: !root.show-all && root.has-spot && root.spot-w > 0px && root.spot-h > 0px;
+    property <length> sx: clamp(root.spot-x - 6px, 4px, max(4px, root.width - 12px));
+    property <length> sy: clamp(root.spot-y - 6px, 4px, max(4px, root.height - 12px));
+    property <length> sw: clamp(root.spot-w + 12px, 0px, max(0px, root.width - sx - 4px));
+    property <length> sh: clamp(root.spot-h + 12px, 0px, max(0px, root.height - sy - 4px));
+    property <length> sr: root.spot-radius + 3px;
+
+    animate sx, sy, sw, sh, sr {
+        duration: root.still ? 0ms : 280ms;
+        easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
+    }
+
+    // Full backdrop when viewing 9-step index (no cutout)
+    if !root.spot-active: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #9405080c;
+        TouchArea { clicked => { root.show-all = false; } }
+    }
+
+    // 4 click-blocking dark curtains surrounding the spotlight cutout (target inside stays 100% clickable!)
+    if root.spot-active: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: sy;
+        background: #9405080c;
+        TouchArea {}
+    }
+    if root.spot-active: Rectangle {
+        x: 0px;
+        y: sy + sh;
+        width: parent.width;
+        height: max(0px, parent.height - (sy + sh));
+        background: #9405080c;
+        TouchArea {}
+    }
+    if root.spot-active: Rectangle {
+        x: 0px;
+        y: sy;
+        width: sx;
+        height: sh;
+        background: #9405080c;
+        TouchArea {}
+    }
+    if root.spot-active: Rectangle {
+        x: sx + sw;
+        y: sy;
+        width: max(0px, parent.width - (sx + sw));
+        height: sh;
+        background: #9405080c;
+        TouchArea {}
+    }
+
+    // ============================================================
+    // CLICK-THROUGH ROUNDED GLOWING SPOTLIGHT RING (.tut-spot 1:1)
+    // (No TouchArea on either ring -> 100% pointer-events passthrough!)
+    // ============================================================
+    if root.spot-active: Rectangle {
+        x: max(0px, sx - 4px);
+        y: max(0px, sy - 4px);
+        width: sw + 8px;
+        height: sh + 8px;
+        border-radius: sr + 4px;
+        background: transparent;
+        border-width: 4px;
+        border-color: Theme.accent;
+        opacity: root.pulse ? 0.14 : 0.30;
+        animate opacity { duration: root.still ? 0ms : 900ms; easing: ease-in-out; }
+    }
+    if root.spot-active: Rectangle {
+        x: sx;
+        y: sy;
+        width: sw;
+        height: sh;
+        border-radius: sr;
+        background: transparent;
+        border-width: 2px;
+        border-color: Theme.accent;
+        drop-shadow-blur: 20px;
+        drop-shadow-color: Theme.accent-border;
+    }
+
+    // Floating rounded-full pill badge riding the spotlight edge (#tut-spot-tag 1:1)
+    if root.spot-active && root.spot-tag != "" && sw > 60px: Rectangle {
+        property <length> tag-w: min(230px, max(96px, 22px + root.spot-tag.character-count * 6.3px));
+        x: clamp(sx + 12px, 8px, parent.width - tag-w - 8px);
+        y: sy >= 18px ? sy - 11px : sy + sh - 10px;
+        width: tag-w;
+        height: 20px;
+        border-radius: 10px;
+        background: Theme.accent;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: #66000000;
+        Text {
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-family: "Cascadia Mono";
+            font-size: 9.5px;
+            font-weight: 700;
+            color: Theme.on-accent;
+            text: root.spot-tag;
+        }
+    }
+
+    // ============================================================
+    // FLOATING COACHMARK POPOVER + DIRECTIONAL ARROW (.tut-pop & .tut-arrow)
+    // ============================================================
+    property <length> card-w: root.show-all ? min(410px, root.width - 32px) : min(368px, root.width - 32px);
+    property <length> card-h: root.show-all ? min(444px, root.height - 64px)
+        : (root.try-label != "" ? 268px : 244px);
+    property <length> gap: 16px;
+
+    property <bool> fits-bottom: root.spot-active && (sy + sh + gap + card-h <= root.height - 10px);
+    property <bool> fits-top: root.spot-active && (sy - gap - card-h >= 10px);
+    property <bool> fits-right: root.spot-active && (sx + sw + gap + card-w <= root.width - 10px);
+    property <bool> fits-left: root.spot-active && (sx - gap - card-w >= 10px);
+
+    // 0 = bottom, 1 = top, 2 = right, 3 = left, 4 = dock (follows prototype positionTour order)
+    property <int> side: !root.spot-active ? 4
+        : root.spot-pref == 1 ? (fits-top ? 1 : fits-bottom ? 0 : fits-right ? 2 : fits-left ? 3 : 4)
+        : root.spot-pref == 2 ? (fits-right ? 2 : fits-bottom ? 0 : fits-top ? 1 : fits-left ? 3 : 4)
+        : (fits-bottom ? 0 : fits-top ? 1 : fits-right ? 2 : fits-left ? 3 : 4);
+
+    property <length> card-x: !root.spot-active ? (root.width - card-w) / 2
+        : side == 0 || side == 1 ? clamp(sx + sw / 2 - card-w / 2, 14px, root.width - card-w - 14px)
+        : side == 2 ? sx + sw + gap
+        : side == 3 ? sx - card-w - gap
+        : clamp(root.width - card-w - 16px, 14px, root.width - card-w - 14px);
+    property <length> card-y: !root.spot-active ? (root.height - card-h) / 2
+        : side == 0 ? sy + sh + gap
+        : side == 1 ? sy - card-h - gap
+        : side == 2 || side == 3 ? clamp(sy + sh / 2 - card-h / 2, 14px, root.height - card-h - 14px)
+        : clamp(root.height - card-h - 16px, 14px, root.height - card-h - 14px);
+
+    animate card-x, card-y, card-w, card-h {
+        duration: root.still ? 0ms : 280ms;
+        easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
+    }
+
+    Panel {
+        x: card-x;
+        y: card-y;
+        width: card-w;
+        height: card-h;
+        border-radius: 13px;
+        background: Theme.panel;
+        border-width: 1.5px;
+        border-color: Theme.accent;
+        drop-shadow-blur: 28px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: #aa000000;
+
+        TouchArea {}
+
+        // Directional Arrow Beak pointing straight at spotlight midpoint (.tut-arrow 1:1)
+        // Side 0: Card BELOW target -> Arrow at TOP edge pointing UP
+        if root.spot-active && side == 0: Rectangle {
+            x: clamp(sx + sw / 2 - card-x - 8px, 22px, card-w - 38px);
+            y: -8px;
+            width: 16px;
+            height: 10px;
+            Path {
+                width: 16px; height: 10px; viewbox-width: 16; viewbox-height: 10;
+                fill: Theme.panel;
+                stroke: transparent;
+                commands: "M 0 10 L 8 1 L 16 10 Z";
+            }
+            Path {
+                width: 16px; height: 10px; viewbox-width: 16; viewbox-height: 10;
+                fill: transparent;
+                stroke: Theme.accent;
+                stroke-width: 1.5px;
+                commands: "M 0 9 L 8 1 L 16 9";
+            }
+        }
+        // Side 1: Card ABOVE target -> Arrow at BOTTOM edge pointing DOWN
+        if root.spot-active && side == 1: Rectangle {
+            x: clamp(sx + sw / 2 - card-x - 8px, 22px, card-w - 38px);
+            y: card-h - 2px;
+            width: 16px;
+            height: 10px;
+            Path {
+                width: 16px; height: 10px; viewbox-width: 16; viewbox-height: 10;
+                fill: Theme.panel;
+                stroke: transparent;
+                commands: "M 0 0 L 8 9 L 16 0 Z";
+            }
+            Path {
+                width: 16px; height: 10px; viewbox-width: 16; viewbox-height: 10;
+                fill: transparent;
+                stroke: Theme.accent;
+                stroke-width: 1.5px;
+                commands: "M 0 1 L 8 9 L 16 1";
+            }
+        }
+        // Side 2: Card RIGHT of target -> Arrow at LEFT edge pointing LEFT
+        if root.spot-active && side == 2: Rectangle {
+            x: -8px;
+            y: clamp(sy + sh / 2 - card-y - 8px, 22px, card-h - 38px);
+            width: 10px;
+            height: 16px;
+            Path {
+                width: 10px; height: 16px; viewbox-width: 10; viewbox-height: 16;
+                fill: Theme.panel;
+                stroke: transparent;
+                commands: "M 10 0 L 1 8 L 10 16 Z";
+            }
+            Path {
+                width: 10px; height: 16px; viewbox-width: 10; viewbox-height: 16;
+                fill: transparent;
+                stroke: Theme.accent;
+                stroke-width: 1.5px;
+                commands: "M 9 0 L 1 8 L 9 16";
+            }
+        }
+        // Side 3: Card LEFT of target -> Arrow at RIGHT edge pointing RIGHT
+        if root.spot-active && side == 3: Rectangle {
+            x: card-w - 2px;
+            y: clamp(sy + sh / 2 - card-y - 8px, 22px, card-h - 38px);
+            width: 10px;
+            height: 16px;
+            Path {
+                width: 10px; height: 16px; viewbox-width: 10; viewbox-height: 16;
+                fill: Theme.panel;
+                stroke: transparent;
+                commands: "M 0 0 L 9 8 L 0 16 Z";
+            }
+            Path {
+                width: 10px; height: 16px; viewbox-width: 10; viewbox-height: 16;
+                fill: transparent;
+                stroke: Theme.accent;
+                stroke-width: 1.5px;
+                commands: "M 1 0 L 9 8 L 1 16";
+            }
+        }
+
+        // Header Row: [LANGKAH N/9] + Lihat semua (9) link + Lewati button
+        Rectangle {
+            x: 16px;
+            y: 14px;
+            width: root.show-all ? 114px : 96px;
+            height: 20px;
+            border-radius: 5px;
+            background: Theme.lime-badge;
+            MonoLabel {
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: center;
+                font-size: 9.5px;
+                font-weight: 700;
+                color: Theme.accent;
+                text: root.show-all ? @tr("" => "PANDUAN RINGKAS") : @tr("" => "LANGKAH") + " " + (root.step + 1) + "/9";
+            }
+        }
+
+        Rectangle {
+            x: root.show-all ? 138px : 120px;
+            y: 14px;
+            width: 118px;
+            height: 20px;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                vertical-alignment: center;
+                font-family: "Cascadia Mono";
+                font-size: 10px;
+                color: mode-t.has-hover ? Theme.accent : Theme.muted;
+                text: root.show-all ? @tr("" => "Mode sorot panel") : @tr("" => "Lihat semua (9)");
+                animate color { duration: root.still ? 0ms : 140ms; }
+            }
+            mode-t := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.show-all = !root.show-all; }
+            }
+        }
+
+        Action {
+            x: parent.width - 72px;
+            y: 11px;
+            width: 56px;
+            height: 24px;
+            caption: @tr("" => "Lewati");
+            run => { root.finish(); }
+        }
+
+        // Active Step Body (with subtle smooth content transition on step change)
+        if !root.show-all: Rectangle {
+            x: 16px;
+            y: 40px + 5px * (1 - root.step-reveal);
+            width: parent.width - 32px;
+            height: parent.height - 96px;
+            opacity: 0.45 + 0.55 * root.step-reveal;
+
+            Label {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 22px;
+                font-size: 14px;
+                font-weight: 700;
+                text: root.titles[clamp(root.step, 0, 8)];
+            }
+            Hint {
+                x: 0px;
+                y: 26px;
+                width: parent.width;
+                height: 76px;
+                vertical-alignment: top;
+                wrap: word-wrap;
+                font-size: 11.5px;
+                color: Theme.muted;
+                text: root.bodies[clamp(root.step, 0, 8)];
+            }
+
+            // Prototype green/lime interactive hint strip (+ optional 1-click Try action)
+            Rectangle {
+                x: 0px;
+                y: 106px;
+                width: parent.width;
+                height: root.try-label != "" ? 42px : 34px;
+                border-radius: 8px;
+                background: Theme.accent-bg;
+                border-width: 1px;
+                border-color: Theme.accent-border;
+
+                Path {
+                    x: 11px;
+                    y: (parent.height - 8px) / 2;
+                    width: 6px;
+                    height: 8px;
+                    viewbox-width: 6;
+                    viewbox-height: 8;
+                    fill: root.try-feedback != "" ? Theme.positive : Theme.accent;
+                    stroke: transparent;
+                    commands: "M 0 0 L 6 4 L 0 8 Z";
+                }
+                Hint {
+                    x: 24px;
+                    y: 0px;
+                    width: root.try-label != "" ? parent.width - 156px : parent.width - 34px;
+                    height: parent.height;
+                    font-size: 10.5px;
+                    wrap: word-wrap;
+                    color: root.try-feedback != "" ? Theme.positive : Theme.accent;
+                    text: root.try-feedback != "" ? root.try-feedback : root.try-hints[clamp(root.step, 0, 8)];
+                }
+                if root.try-label != "": Action {
+                    x: parent.width - 128px;
+                    y: 7px;
+                    width: 122px;
+                    height: 28px;
+                    selected: true;
+                    caption: root.try-label;
+                    run => { root.try-action(root.step); }
+                }
+            }
+        }
+
+        // All-9-Steps Scrollable Index (matches prototype "Pilih Panel untuk Disorot Langsung")
+        if root.show-all: Rectangle {
+            x: 16px;
+            y: 40px;
+            width: parent.width - 32px;
+            height: parent.height - 96px;
+
+            Label {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 22px;
+                font-size: 14px;
+                font-weight: 700;
+                text: @tr("" => "Pilih Panel untuk Disorot Langsung");
+            }
+            ScrollView {
+                x: 0px;
+                y: 28px;
+                width: parent.width;
+                height: parent.height - 32px;
+                content-width: self.width - 12px;
+                content-height: 9 * 36px;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    for t[i] in root.titles: Rectangle {
+                        height: 34px;
+                        border-radius: 7px;
+                        background: i == root.step ? Theme.lime-nav : st.has-hover ? Theme.card-hi : transparent;
+                        animate background { duration: root.still ? 0ms : 140ms; easing: ease-out; }
+                        MonoLabel {
+                            x: 8px;
+                            width: 22px;
+                            font-size: 10.5px;
+                            font-weight: 700;
+                            color: i == root.step ? Theme.accent : Theme.subtle;
+                            text: (i + 1) + ".";
+                        }
+                        Label {
+                            x: 30px;
+                            width: parent.width - 96px;
+                            font-size: 11.5px;
+                            font-weight: i == root.step ? 700 : 500;
+                            color: i == root.step ? Theme.accent : Theme.text;
+                            text: t;
+                        }
+                        MonoLabel {
+                            x: parent.width - 62px;
+                            width: 54px;
+                            horizontal-alignment: right;
+                            font-size: 10px;
+                            font-weight: 700;
+                            color: Theme.accent;
+                            text: @tr("" => "Sorot →");
+                        }
+                        st := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.show-all = false;
+                                root.jump-to-step(i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom hairline + Animated Progress Pills + ← / Lanjut → (no manual checkbox!)
+        Rectangle {
+            x: 16px;
+            y: parent.height - 48px;
+            width: parent.width - 32px;
+            height: 1px;
+            background: Theme.border;
+        }
+
+        if !root.show-all: HorizontalLayout {
+            x: 16px;
+            y: parent.height - 27px;
+            width: 148px;
+            height: 8px;
+            spacing: 4px;
+            for i in 9: Rectangle {
+                width: i == root.step ? 24px : 8px;
+                height: 6px;
+                border-radius: 3px;
+                background: i == root.step ? Theme.accent
+                    : i < root.step ? Theme.positive
+                    : ph.has-hover ? Theme.subtle
+                    : Theme.track;
+                animate width, background {
+                    duration: root.still ? 0ms : 220ms;
+                    easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
+                }
+                ph := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.jump-to-step(i); }
+                }
+            }
+        }
+
+        if !root.show-all && root.step > 0: Action {
+            x: parent.width - 146px;
+            y: parent.height - 38px;
+            width: 34px;
+            height: 28px;
+            caption: "←";
+            accessible-label: @tr("" => "Langkah sebelumnya");
+            run => { root.jump-to-step(root.step - 1); }
+        }
+        Action {
+            x: parent.width - 106px;
+            y: parent.height - 38px;
+            width: 90px;
+            height: 28px;
+            primary: true;
+            caption: root.show-all ? @tr("" => "Tutup")
+                : root.step >= 8 ? @tr("" => "Selesai ✓")
+                : @tr("" => "Lanjut →");
+            run => {
+                if root.show-all {
+                    root.show-all = false;
+                } else if root.step >= 8 {
+                    root.finish();
+                } else {
+                    root.jump-to-step(root.step + 1);
+                }
+            }
+        }
+    }
+}

@@ -1,7 +1,8 @@
 use crate::compact::{MODES, probe};
 use std::{
+    collections::HashSet,
     fs::{self, File},
-    io,
+    io::{self, Read, Seek, SeekFrom},
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
 };
@@ -9,6 +10,62 @@ use windows_sys::Win32::{
     Storage::FileSystem::*,
     System::{IO::DeviceIoControl, Ioctl::FSCTL_DELETE_EXTERNAL_BACKING},
 };
+
+/// HRESULT returned by WofSetFileDataLocation when a file is incompressible and
+/// cannot be made smaller (ERROR_COMPRESSION_NOT_BENEFICIAL = 344 / 0x80070158).
+const HRESULT_NOT_BENEFICIAL: i32 = 0x8007_0158u32 as i32;
+
+/// Already-compressed media/video/audio containers skipped by default for faster LZX.
+pub const PRECOMPRESSED_MEDIA_EXTS: [&str; 6] = ["bk2", "bik", "mp4", "webm", "wem", "ogg"];
+
+pub fn effective_exclusions(db: &Connection) -> Vec<String> {
+    let mut list = load_exclusions(db);
+    if crate::store::bool_setting(db, "skip_precompressed_media", true) {
+        for ext in PRECOMPRESSED_MEDIA_EXTS {
+            if !list.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+                list.push(ext.to_owned());
+            }
+        }
+    }
+    list
+}
+
+/// Read-back byte integrity fingerprint on an open read-only file handle (zero writes).
+/// - Fast mode (`full == false`, default): hashes head 64 KiB + middle 64 KiB + tail 64 KiB
+///   (or entire file if `<= 192 KiB`), taking < 0.2 ms per file.
+/// - Full mode (`full == true`): streams 100% of file bytes through SHA-256.
+fn fingerprint_handle(file: &File, len: u64, full: bool) -> io::Result<[u8; 32]> {
+    let mut reader = file;
+    let mut hasher = crate::self_update::Sha256::new();
+    let chunk: u64 = 64 * 1024;
+    if full || len <= chunk * 3 {
+        reader.seek(SeekFrom::Start(0))?;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut remaining = len;
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = reader.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF sebelum panjang logis file selesai dibaca",
+                ));
+            }
+            hasher.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+        return Ok(hasher.finalize());
+    }
+    let mut buf = vec![0u8; chunk as usize];
+    let mid = (len / 2).saturating_sub(chunk / 2);
+    let tail = len.saturating_sub(chunk);
+    for off in [0u64, mid, tail] {
+        reader.seek(SeekFrom::Start(off))?;
+        reader.read_exact(&mut buf)?;
+        hasher.update(&buf);
+    }
+    Ok(hasher.finalize())
+}
 #[test]
 #[ignore = "NTFS local only"]
 fn os_handle() {
@@ -46,6 +103,12 @@ fn change(file: &File, method: Option<&str>) -> io::Result<()> {
             .ok_or(io::Error::other("Metode tidak valid"))? as u32;
         let hr =
             unsafe { WofSetFileDataLocation(h, WOF_PROVIDER_FILE, (&alg as *const u32).cast(), 4) };
+        if hr == HRESULT_NOT_BENEFICIAL {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "WOF_NOT_BENEFICIAL",
+            ));
+        }
         if hr < 0 {
             return Err(io::Error::other(format!("WOF {hr:x}")));
         }
@@ -187,14 +250,8 @@ pub fn prepare_retry_failed_job(db: &Connection, job_id: i64) -> Result<Plan> {
     }
     idle(&root)?;
     let method = if action == "Kompresi" {
-        let m = method_opt.as_deref().unwrap_or("XPRESS8K");
-        Some(
-            MODES
-                .iter()
-                .copied()
-                .find(|v| *v == m)
-                .unwrap_or("XPRESS8K"),
-        )
+        let m = method_opt.as_deref().unwrap_or("LZX");
+        Some(MODES.iter().copied().find(|v| *v == m).unwrap_or("LZX"))
     } else {
         None
     };
@@ -237,6 +294,7 @@ pub fn prepare_retry_failed_job(db: &Connection, job_id: i64) -> Result<Plan> {
         key,
         method,
         allow_ds: true,
+        full_restore: false,
         items,
     })
 }
@@ -317,6 +375,7 @@ pub fn prepare_undo_job(db: &Connection, job_id: i64) -> Result<Plan> {
         key,
         method: None,
         allow_ds: true,
+        full_restore: false,
         items,
     })
 }
@@ -564,6 +623,7 @@ pub struct Plan {
     key: String,
     method: Option<&'static str>,
     allow_ds: bool,
+    full_restore: bool,
     items: Vec<Item>,
 }
 impl Plan {
@@ -579,6 +639,9 @@ impl Plan {
     }
     pub fn total(&self) -> u128 {
         self.items.iter().map(|x| x.len as u128).sum()
+    }
+    pub fn drive(&self) -> String {
+        drive_label(&self.root)
     }
 }
 fn bytes(p: &Path) -> Vec<u8> {
@@ -886,7 +949,13 @@ pub fn prepare_with_ds(
 ) -> Result<Plan> {
     let key = check_root(root)?;
     idle(root)?;
-    let excluded = load_exclusions(db);
+    let excluded = effective_exclusions(db);
+    let skipped_map = if method.is_some() {
+        crate::store::load_game_wof_skipped_map(db, &key)
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mut skipped_known = 0usize;
     let mut dirs = vec![root.to_owned()];
     let mut items = vec![];
     while let Some(dir) = dirs.pop() {
@@ -897,19 +966,36 @@ pub fn prepare_with_ds(
             let attr = m.file_attributes();
             if m.is_dir() {
                 if attr & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    return Err("Junction tidak didukung".into());
+                    crate::applog::warn(
+                        crate::applog::Category::Engine,
+                        Some("JUNCTION_SKIP"),
+                        root.file_name().and_then(|n| n.to_str()),
+                        format!(
+                            "Subfolder junction/reparse dilewati aman: {}",
+                            rel.display()
+                        ),
+                        None,
+                    );
+                    continue;
                 }
                 dirs.push(path);
                 continue;
             }
             if method.is_some()
                 && !allow_ds
-                && path.file_name().is_some_and(|n| {
-                    n.eq_ignore_ascii_case("dstorage.dll")
-                        || n.eq_ignore_ascii_case("dstoragecore.dll")
+                && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    crate::direct_storage::is_runtime_ds_path(
+                        rel.parent().unwrap_or_else(|| Path::new("")),
+                        n,
+                    )
                 })
             {
-                return Err("Indikasi DirectStorage: kompresi ditunda".into());
+                return Err(if crate::metrics::is_english() {
+                    "DirectStorage indicated: compression deferred"
+                } else {
+                    "Indikasi DirectStorage: kompresi ditunda"
+                }
+                .into());
             }
             if method.is_some() {
                 if !eligible_with_exclusions(rel, m.len(), &excluded) || !ordinary(attr) {
@@ -923,12 +1009,49 @@ pub fn prepare_with_ds(
                 continue;
             }
             let (_, item) = checked(&path)?;
-            if method.is_some()&&item.before.is_none()||method.is_none()&&item.before.is_some()&&db.query_row("SELECT EXISTS(SELECT 1 FROM files WHERE game=? AND fid=? AND rel=? AND owned=1 AND logical=? AND mtime=? AND method=?)",params![key,item.id,bytes(rel),i64::try_from(item.len)?,item.time,item.before],|r|r.get::<_,bool>(0))?{items.push(item)}
+            if let Some(target_m) = method {
+                if item.before.is_none() {
+                    if skipped_map
+                        .get(&item.id)
+                        .is_some_and(|s| s.matches_file(item.len, item.time, target_m))
+                    {
+                        skipped_known += 1;
+                        continue;
+                    }
+                    items.push(item);
+                }
+            } else if item.before.is_some()
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM files WHERE game=? AND fid=? AND rel=? AND owned=1 AND logical=? AND mtime=? AND method=?)",
+                    params![
+                        key,
+                        item.id,
+                        bytes(rel),
+                        i64::try_from(item.len)?,
+                        item.time,
+                        item.before
+                    ],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                items.push(item);
+            }
         }
     }
     items.sort_by(|a, b| a.path.cmp(&b.path));
     if items.is_empty() {
-        return Err("Tidak ada aset yang memenuhi syarat".into());
+        return Err(if skipped_known > 0 {
+            if crate::metrics::is_english() {
+                "All assets are already compressed or already dense (nothing to recompress)"
+            } else {
+                "Semua aset sudah terkompresi atau sudah padat (tidak ada yang perlu dikompres ulang)"
+            }
+        } else if crate::metrics::is_english() {
+            "No eligible asset files found"
+        } else {
+            "Tidak ada aset yang memenuhi syarat"
+        }
+        .into());
     }
     if method.is_none() {
         let sizes: Vec<u64> = items.iter().map(|i| i.len).collect();
@@ -939,9 +1062,22 @@ pub fn prepare_with_ds(
         key,
         method,
         allow_ds,
+        full_restore: method.is_none(),
         items,
     })
 }
+#[derive(Clone, Debug, Default)]
+pub struct JobSummary {
+    pub verified: usize,
+    pub skipped: usize,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    #[allow(dead_code)]
+    pub method: Option<&'static str>,
+    #[allow(dead_code)]
+    pub integrity_verified: bool,
+}
+
 #[cfg(test)]
 fn run(
     db: &mut Connection,
@@ -949,26 +1085,59 @@ fn run(
     control: &AtomicU8,
     progress: impl Fn(usize, usize),
 ) -> Result<usize> {
-    run_guarded(db, plan, control, &mut || Ok(()), |n, t, _| progress(n, t))
+    run_guarded(db, plan, control, &mut || Ok(()), |n, t, _, _| {
+        progress(n, t)
+    })
 }
+
+/// Execute an already-prepared plan directly (used by 1-click live queue to avoid double walk),
+/// retaining every per-file handle, WOF, rollback, integrity, and sleep-guard safety check.
+pub fn run_prepared(
+    db: &mut Connection,
+    plan: Plan,
+    control: &AtomicU8,
+    verify_full: bool,
+    gate: &mut dyn FnMut() -> Result<()>,
+    progress: impl Fn(usize, usize, u128, i64),
+) -> Result<JobSummary> {
+    run_inner(db, plan, control, false, verify_full, gate, progress)
+}
+
 fn run_guarded(
     db: &mut Connection,
     plan: Plan,
     control: &AtomicU8,
     gate: &mut dyn FnMut() -> Result<()>,
-    progress: impl Fn(usize, usize, i64),
+    progress: impl Fn(usize, usize, u128, i64),
 ) -> Result<usize> {
+    let verify_full = crate::store::bool_setting(db, "verify_full", false);
+    run_inner(db, plan, control, true, verify_full, gate, progress).map(|s| s.verified)
+}
+
+fn run_inner(
+    db: &mut Connection,
+    plan: Plan,
+    control: &AtomicU8,
+    recheck_plan: bool,
+    verify_full: bool,
+    gate: &mut dyn FnMut() -> Result<()>,
+    progress: impl Fn(usize, usize, u128, i64),
+) -> Result<JobSummary> {
+    let _sleep_guard = crate::power::SleepGuard::acquire();
     let Plan {
         root,
         key,
         method,
         allow_ds,
+        full_restore,
         items,
     } = plan;
     gate()?;
-    let current = prepare_with_ds(db, &root, method, allow_ds)?;
-    if current.key != key || current.items != items {
-        return Err("Game berubah. Pindai ulang.".into());
+    if recheck_plan {
+        let current = prepare_with_ds(db, &root, method, allow_ds)?;
+        if current.key != key || current.items != items {
+            return Err("Game berubah. Pindai ulang.".into());
+        }
     }
     db.execute(
         "INSERT OR IGNORE INTO games(id,root,title,aliases,status) VALUES(?,?,?,'[]','local')",
@@ -1008,16 +1177,23 @@ fn run_guarded(
         crate::applog::Category::Engine,
         Some(&game_title),
         format!(
-            "Job #{job} dimulai: {action_lbl} {} ({} file)",
+            "Job #{job} dimulai: {action_lbl} {} ({} file · verifikasi {})",
             method.unwrap_or("WOF"),
-            items.len()
+            items.len(),
+            if verify_full {
+                "Penuh 100%"
+            } else {
+                "3-Titik Cepat"
+            }
         ),
     );
-    let mut skipped = false;
+    let mut skipped_user = false;
     let mut failed_rel: Option<String> = None;
-    let result = (|| -> Result<usize> {
+    let result = (|| -> Result<JobSummary> {
         let mut totals = Some((0i64, 0i64));
         let mut done_count = 0usize;
+        let mut bytes_done = 0u128;
+        let mut not_beneficial_count = 0usize;
         for (idx, item) in items.iter().enumerate() {
             gate()?;
             while control.load(Ordering::Acquire) == 1 {
@@ -1025,10 +1201,17 @@ fn run_guarded(
                 gate()?;
             }
             match control.load(Ordering::Acquire) {
-                2 => return Err("Dibatalkan setelah file aktif".into()),
+                2 => {
+                    return Err(if crate::metrics::is_english() {
+                        "Cancelled after current file"
+                    } else {
+                        "Dibatalkan setelah file aktif"
+                    }
+                    .into());
+                }
                 3 => {
                     control.store(0, Ordering::Release);
-                    skipped = true;
+                    skipped_user = true;
                     break;
                 }
                 _ => (),
@@ -1045,15 +1228,58 @@ fn run_guarded(
             if &now != item || check_root(&root)? != key {
                 return Err("Identitas berubah".into());
             }
+            let before_hash = fingerprint_handle(&f, item.len, verify_full)?;
             db.execute(
                 "INSERT INTO events(job,at,fid,state,detail) VALUES(?,unixepoch(),?,'started',?)",
                 params![job, item.id, rel_str],
             )?;
             let before = crate::compact::allocation(&item.path);
-            change(&f, method)?;
+            match change(&f, method) {
+                Ok(()) => {}
+                Err(e)
+                    if method.is_some()
+                        && e.kind() == io::ErrorKind::Unsupported
+                        && probe(&item.path)?.is_none() =>
+                {
+                    // File is already incompressible; Windows safely left it intact without WOF.
+                    failed_rel = None;
+                    not_beneficial_count += 1;
+                    if let Some(m) = method {
+                        let _ = crate::store::record_wof_skipped(
+                            db, &key, &item.id, item.len, item.time, m,
+                        );
+                    }
+                    db.execute(
+                        "INSERT INTO events(job,at,fid,state,detail) VALUES(?,unixepoch(),?,'skipped',?)",
+                        params![
+                            job,
+                            item.id,
+                            format!("{rel_str} (sudah padat / tidak efisien dikompres)")
+                        ],
+                    )?;
+                    bytes_done = bytes_done.saturating_add(u128::from(item.len));
+                    progress(idx + 1, items.len(), bytes_done, 0);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
             let after = f.metadata()?;
             if after.len() != item.len || identity(&f)? != item.id || probe(&item.path)? != method {
-                return Err("Verifikasi WOF gagal".into());
+                let _ = change(&f, item.before);
+                return Err("Verifikasi WOF gagal — dikembalikan ke kondisi semula".into());
+            }
+            let after_hash = fingerprint_handle(&f, item.len, verify_full)?;
+            if after_hash != before_hash {
+                // Automatic rollback on any read-back byte mismatch!
+                let _ = change(&f, item.before);
+                crate::applog::error(
+                    crate::applog::Category::Engine,
+                    Some("INTEGRITY_ERR"),
+                    Some(&game_title),
+                    format!("Ketidakcocokan integritas byte pada {rel_str} — otomatis di-rollback"),
+                    None,
+                );
+                return Err("Verifikasi integritas byte gagal — otomatis dikembalikan".into());
             }
             failed_rel = None;
             let after_alloc = crate::compact::allocation(&item.path);
@@ -1098,14 +1324,28 @@ fn run_guarded(
             )?;
             tx.commit()?;
             done_count += 1;
-            progress(idx + 1, items.len(), file_delta);
+            bytes_done = bytes_done.saturating_add(u128::from(item.len));
+            progress(idx + 1, items.len(), bytes_done, file_delta);
         }
-        if !skipped && method.is_some() {
+        if !skipped_user && method.is_some() {
             let _ = crate::updates::record_baseline_build(db, &key);
+        } else if !skipped_user && full_restore && method.is_none() {
+            let _ = db.execute(
+                "UPDATE files SET owned=0, baseline=NULL WHERE game=? AND owned=1",
+                params![key],
+            );
         }
-        Ok(done_count)
+        let (before_b, after_b) = totals.unwrap_or((0, 0));
+        Ok(JobSummary {
+            verified: done_count,
+            skipped: not_beneficial_count,
+            before_bytes: before_b.max(0) as u64,
+            after_bytes: after_b.max(0) as u64,
+            method,
+            integrity_verified: true,
+        })
     })();
-    let (state, reason) = if skipped {
+    let (state, reason) = if skipped_user {
         (
             "Parsial",
             Some("Dilewati pengguna setelah file aktif".to_owned()),
@@ -1119,7 +1359,7 @@ fn run_guarded(
         "UPDATE jobs SET ended=unixepoch(),state=?,reason=? WHERE id=?",
         params![state, reason, job],
     )?;
-    if skipped {
+    if skipped_user {
         crate::applog::warn(
             crate::applog::Category::Engine,
             Some("JOB_SKIP"),
@@ -1127,11 +1367,14 @@ fn run_guarded(
             format!("Job #{job} dilewati pengguna (parsial)"),
             reason,
         );
-    } else if let Ok(done) = &result {
+    } else if let Ok(sum) = &result {
         crate::applog::ok(
             crate::applog::Category::Engine,
             Some(&game_title),
-            format!("Job #{job} selesai: {action_lbl} {done} file terverifikasi"),
+            format!(
+                "Job #{job} selesai: {action_lbl} {} file terverifikasi ({} dilewati aman)",
+                sum.verified, sum.skipped
+            ),
             None,
         );
     } else if let Err(e) = &result {
@@ -1238,7 +1481,7 @@ pub fn wait_for_games(
             }
             _ => (),
         }
-        if !playing(roots.iter().map(PathBuf::as_path))? {
+        if !playing_filtered(roots.iter().map(PathBuf::as_path), true)? {
             if waiting {
                 report(false);
             }
@@ -1277,7 +1520,7 @@ pub fn any_game_running(roots: &[PathBuf]) -> Option<bool> {
     if roots.is_empty() {
         return Some(false);
     }
-    playing(roots.iter().map(PathBuf::as_path)).ok()
+    playing_filtered(roots.iter().map(PathBuf::as_path), true).ok()
 }
 
 #[test]
@@ -1286,6 +1529,139 @@ fn k02_any_game_running() {
     let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
     let parent = exe.parent().unwrap().to_path_buf();
     assert_eq!(any_game_running(&[parent]), Some(true));
+}
+
+fn has_active_download_lock(root: &Path) -> bool {
+    let check_dir = |dir: &Path| -> bool {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".part")
+                || name.ends_with(".download")
+                || name.ends_with(".!qb")
+                || name.ends_with(".crdownload")
+                || (name.starts_with("goggame-") && name.ends_with(".tmp"))
+            {
+                return true;
+            }
+        }
+        false
+    };
+    if check_dir(root) {
+        return true;
+    }
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.flatten().take(32) {
+            if entry
+                .file_type()
+                .is_ok_and(|t| t.is_dir() && !t.is_symlink())
+                && check_dir(&entry.path())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns the set of physical `disk_key`s (`disk:<type>:<num>`) that currently have
+/// a running game process inside any of `game_roots` (excluding background utilities/software).
+pub fn active_gaming_disks(game_roots: &[PathBuf]) -> HashSet<String> {
+    let mut busy_disks = HashSet::new();
+    let Ok(running) = playing_roots_filtered(game_roots, true) else {
+        return busy_disks;
+    };
+    for root in running {
+        let drv = drive_label(&root);
+        let topo = crate::storage::drive_topology(&drv);
+        if !topo.disk_key.is_empty() && busy_disks.insert(topo.disk_key.clone()) {
+            let title = root
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            crate::applog::info(
+                crate::applog::Category::Engine,
+                Some(&title),
+                format!(
+                    "Disk {drv} ditandai sibuk karena game aktif: {} ({})",
+                    title, topo.disk_key
+                ),
+            );
+        }
+    }
+    busy_disks
+}
+
+fn playing_roots_filtered(
+    roots: &[PathBuf],
+    ignore_background_utilities: bool,
+) -> Result<Vec<PathBuf>> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::{Diagnostics::ToolHelp::*, Threading::*},
+    };
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prefixes: Vec<(String, &PathBuf)> = roots
+        .iter()
+        .filter(|root| {
+            !ignore_background_utilities || !crate::game_detect::is_background_utility_root(root)
+        })
+        .map(|root| {
+            (
+                format!("{}\\", root.display())
+                    .trim_start_matches(r"\\?\")
+                    .to_lowercase(),
+                root,
+            )
+        })
+        .collect();
+    if prefixes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut matched_idx = HashSet::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut proc = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snap, &mut proc);
+        let mut buf = vec![0u16; 32768];
+        while more != 0 {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, proc.th32ProcessID);
+            if !h.is_null() {
+                let mut n = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n);
+                CloseHandle(h);
+                if ok != 0 {
+                    let path = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
+                    if !(ignore_background_utilities
+                        && crate::game_detect::is_non_game_exe(Path::new(&path)))
+                    {
+                        for (idx, (prefix, _)) in prefixes.iter().enumerate() {
+                            if path.starts_with(prefix) {
+                                matched_idx.insert(idx);
+                            }
+                        }
+                    }
+                }
+            }
+            more = Process32NextW(snap, &mut proc);
+        }
+        CloseHandle(snap);
+    }
+    Ok(matched_idx
+        .into_iter()
+        .map(|i| prefixes[i].1.clone())
+        .collect())
 }
 
 fn idle(root: &Path) -> Result<()> {
@@ -1302,7 +1678,52 @@ fn idle(root: &Path) -> Result<()> {
             "Operasi ditunda: Steam sedang memperbarui atau mengunduh game ini",
             Some(root.display().to_string()),
         );
-        return Err("Steam sedang memperbarui atau mengunduh game ini".into());
+        return Err(if crate::metrics::is_english() {
+            "Steam is currently updating or downloading this game"
+        } else {
+            "Steam sedang memperbarui atau mengunduh game ini"
+        }
+        .into());
+    }
+    if crate::discovery::epic_patching(root) {
+        let title = root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        crate::applog::warn(
+            crate::applog::Category::Engine,
+            Some("EPIC_PATCH"),
+            Some(&title),
+            "Operasi ditunda: Epic Games sedang memperbarui game ini",
+            Some(root.display().to_string()),
+        );
+        return Err(if crate::metrics::is_english() {
+            "Epic Games is currently updating this game"
+        } else {
+            "Epic Games sedang memperbarui game ini"
+        }
+        .into());
+    }
+    if has_active_download_lock(root) {
+        let title = root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        crate::applog::warn(
+            crate::applog::Category::Engine,
+            Some("PATCH_LOCK"),
+            Some(&title),
+            "Operasi ditunda: terdeteksi unduhan/patch aktif (*.part/*.crdownload)",
+            Some(root.display().to_string()),
+        );
+        return Err(if crate::metrics::is_english() {
+            "A download or patch is still running in the game folder"
+        } else {
+            "Unduhan atau patch masih berjalan di folder game"
+        }
+        .into());
     }
     if playing([root])? {
         let title = root
@@ -1317,23 +1738,278 @@ fn idle(root: &Path) -> Result<()> {
             "Operasi ditunda: proses game sedang berjalan",
             Some(root.display().to_string()),
         );
-        return Err("Tutup game sebelum melanjutkan".into());
+        return Err(if crate::metrics::is_english() {
+            "Close the game before continuing"
+        } else {
+            "Tutup game sebelum melanjutkan"
+        }
+        .into());
     }
     Ok(())
 }
+
+#[test]
+fn patch_lock_blocks_idle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    assert!(idle(&root).is_ok());
+    fs::write(root.join("update.part"), b"downloading").unwrap();
+    assert!(idle(&root).is_err());
+    fs::remove_file(root.join("update.part")).unwrap();
+    fs::create_dir_all(root.join(".egstore").join("Pending")).unwrap();
+    fs::write(root.join(".egstore").join("Pending").join("x"), b"1").unwrap();
+    assert!(idle(&root).is_err());
+}
+
+#[test]
+#[ignore = "NTFS local only"]
+fn os_integrity_roundtrip_all_modes() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let p = root.join("integrity.pak");
+    // Structured compressible data > 256 KiB so both 3-point & full mode exercise multi-window reads
+    let data: Vec<u8> = (0..(300 * 1024))
+        .map(|i| ((i / 31) ^ (i % 13)) as u8)
+        .collect();
+    fs::write(&p, &data).unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::store::migrate(&mut db).unwrap();
+    let ctrl = AtomicU8::new(0);
+    for m in MODES {
+        let plan = prepare(&db, &root, Some(m)).unwrap();
+        let sum =
+            run_prepared(&mut db, plan, &ctrl, true, &mut || Ok(()), |_, _, _, _| {}).unwrap();
+        assert_eq!(sum.verified, 1);
+        assert!(sum.integrity_verified);
+        assert_eq!(probe(&p).unwrap(), Some(m));
+        assert_eq!(fs::read(&p).unwrap(), data);
+
+        let restore = prepare(&db, &root, None).unwrap();
+        let sum2 = run_prepared(
+            &mut db,
+            restore,
+            &ctrl,
+            false,
+            &mut || Ok(()),
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(sum2.verified, 1);
+        assert_eq!(probe(&p).unwrap(), None);
+        assert_eq!(fs::read(&p).unwrap(), data);
+    }
+}
+
+#[test]
+#[ignore = "NTFS local only"]
+fn os_incompressible_file_safe_skip() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    // Deterministic high-entropy PRNG buffer (incompressible)
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut noise = vec![0u8; 256 * 1024];
+    for b in &mut noise {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        *b = (rng >> 56) as u8;
+    }
+    let incompressible = root.join("encrypted.pak");
+    let compressible = root.join("textures.pak");
+    fs::write(&incompressible, &noise).unwrap();
+    fs::write(&compressible, vec![55u8; 256 * 1024]).unwrap();
+
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::store::migrate(&mut db).unwrap();
+    let ctrl = AtomicU8::new(0);
+    let plan = prepare(&db, &root, Some("LZX")).unwrap();
+    assert_eq!(plan.count(), 2);
+    let sum = run_prepared(&mut db, plan, &ctrl, false, &mut || Ok(()), |_, _, _, _| {}).unwrap();
+    assert_eq!(sum.verified + sum.skipped, 2);
+    assert_eq!(probe(&compressible).unwrap(), Some("LZX"));
+    assert_eq!(fs::read(&incompressible).unwrap(), noise);
+}
+
+#[test]
+#[ignore = "NTFS local only"]
+fn os_incompressible_no_false_recompress() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    // Deterministic high-entropy PRNG buffer (incompressible) + compressible asset
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut noise = vec![0u8; 256 * 1024];
+    for b in &mut noise {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        *b = (rng >> 56) as u8;
+    }
+    let dense = root.join("encrypted.pak");
+    let tex = root.join("textures.pak");
+    fs::write(&dense, &noise).unwrap();
+    fs::write(&tex, vec![55u8; 256 * 1024]).unwrap();
+
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::store::migrate(&mut db).unwrap();
+    let ctrl = AtomicU8::new(0);
+
+    // 1. Initial LZX compression: tex compresses, dense returns WOF_NOT_BENEFICIAL & is recorded
+    let plan = prepare(&db, &root, Some("LZX")).unwrap();
+    assert_eq!(plan.count(), 2);
+    let sum = run_prepared(&mut db, plan, &ctrl, false, &mut || Ok(()), |_, _, _, _| {}).unwrap();
+    assert_eq!(sum.verified, 1);
+    assert_eq!(sum.skipped, 1);
+
+    // 2. Subsequent scan must NOT flag the game for recompress!
+    let (_, gid) = crate::catalog::dir_volume_and_id(&root).unwrap();
+    let skipped = crate::store::load_game_wof_skipped_by_fid(&db, &gid);
+    assert_eq!(skipped.len(), 1);
+    let out = crate::catalog::inspect_with_cache(
+        &root,
+        &[],
+        None,
+        None,
+        Some(&skipped),
+        "LZX",
+        false,
+        1,
+        None,
+    );
+    let mut g = out.game;
+    g.update_info = crate::updates::detect(&db, &g.id, None, g.candidates).unwrap();
+    assert_eq!(g.wof, 1);
+    assert_eq!(g.candidates, 0);
+    assert_eq!(g.skipped_incompressible, 1);
+    assert!(!g.update_info.has_candidates());
+    assert_eq!(g.health(), crate::health::Health::Optimized);
+
+    // 3. Re-running prepare with LZX must reject (no-op prevented!)
+    let err = prepare(&db, &root, Some("LZX")).err().unwrap();
+    assert!(
+        err.to_string().contains("sudah padat") || err.to_string().contains("already dense"),
+        "unexpected prepare error: {err}"
+    );
+
+    // 4. Simulate a REAL game update replacing encrypted.pak with new compressible data
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let updated = vec![33u8; 300 * 1024];
+    fs::write(&dense, &updated).unwrap();
+    let out2 = crate::catalog::inspect_with_cache(
+        &root,
+        &[],
+        None,
+        None,
+        Some(&skipped),
+        "LZX",
+        false,
+        1,
+        None,
+    );
+    let mut g2 = out2.game;
+    g2.update_info = crate::updates::detect(&db, &g2.id, None, g2.candidates).unwrap();
+    assert_eq!(g2.candidates, 1);
+    assert!(g2.update_info.has_candidates());
+    assert_eq!(g2.health(), crate::health::Health::NeedsRecompress);
+
+    // 5. Recompress now compresses ONLY the newly updated file
+    let replan = prepare(&db, &root, Some("LZX")).unwrap();
+    assert_eq!(replan.count(), 1);
+    let sum2 = run_prepared(
+        &mut db,
+        replan,
+        &ctrl,
+        false,
+        &mut || Ok(()),
+        |_, _, _, _| {},
+    )
+    .unwrap();
+    assert_eq!(sum2.verified, 1);
+    assert_eq!(probe(&dense).unwrap(), Some("LZX"));
+    assert_eq!(fs::read(&dense).unwrap(), updated);
+}
+
+#[test]
+#[ignore = "NTFS local only"]
+fn os_full_restore_clears_stale_baseline() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let a = root.join("a.pak");
+    let b = root.join("b.pak");
+    fs::write(&a, vec![7u8; 256 * 1024]).unwrap();
+    fs::write(&b, vec![9u8; 256 * 1024]).unwrap();
+
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::store::migrate(&mut db).unwrap();
+    let ctrl = AtomicU8::new(0);
+    let plan = prepare(&db, &root, Some("LZX")).unwrap();
+    run_prepared(&mut db, plan, &ctrl, false, &mut || Ok(()), |_, _, _, _| {}).unwrap();
+
+    // Launcher deletes b.pak before user runs full decompress
+    fs::remove_file(&b).unwrap();
+    let restore = prepare(&db, &root, None).unwrap();
+    assert_eq!(restore.count(), 1);
+    run_prepared(
+        &mut db,
+        restore,
+        &ctrl,
+        false,
+        &mut || Ok(()),
+        |_, _, _, _| {},
+    )
+    .unwrap();
+
+    let (_, gid) = crate::catalog::dir_volume_and_id(&root).unwrap();
+    let info = crate::updates::detect(&db, &gid, None, 1).unwrap();
+    assert!(
+        !info.has_candidates(),
+        "full restore must clear stale owned/baseline rows of deleted files"
+    );
+    assert_eq!(managed(&db, &root).unwrap(), (false, false));
+}
+
+#[test]
+#[ignore = "NTFS local only"]
+fn os_locked_file_never_corrupted() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let p = root.join("locked.pak");
+    let data = vec![22u8; 128 * 1024];
+    fs::write(&p, &data).unwrap();
+    // Hold an open write handle on the file (simulating game/launcher lock)
+    let _writer = File::options().write(true).open(&p).unwrap();
+    let db = Connection::open_in_memory().unwrap();
+    // prepare must reject opening a file with active writer because FILE_SHARE_READ denies writers
+    assert!(prepare(&db, &root, Some("LZX")).is_err());
+    drop(_writer);
+    assert_eq!(probe(&p).unwrap(), None);
+    assert_eq!(fs::read(&p).unwrap(), data);
+}
 fn playing<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Result<bool> {
+    playing_filtered(roots, false)
+}
+
+fn playing_filtered<'a>(
+    roots: impl IntoIterator<Item = &'a Path>,
+    ignore_background_utilities: bool,
+) -> Result<bool> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
         System::{Diagnostics::ToolHelp::*, Threading::*},
     };
     let prefixes = roots
         .into_iter()
+        .filter(|root| {
+            !ignore_background_utilities || !crate::game_detect::is_background_utility_root(root)
+        })
         .map(|root| {
             format!("{}\\", root.display())
                 .trim_start_matches(r"\\?\")
                 .to_lowercase()
         })
         .collect::<Vec<_>>();
+    if prefixes.is_empty() {
+        return Ok(false);
+    }
     // All owned handles are closed before leaving the snapshot walk.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -1355,7 +2031,9 @@ fn playing<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Result<bool> {
                 CloseHandle(h);
                 if ok != 0 && {
                     let path = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
-                    prefixes.iter().any(|prefix| path.starts_with(prefix))
+                    !(ignore_background_utilities
+                        && crate::game_detect::is_non_game_exe(Path::new(&path)))
+                        && prefixes.iter().any(|prefix| path.starts_with(prefix))
                 } {
                     busy = true;
                     break;
@@ -1366,6 +2044,18 @@ fn playing<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Result<bool> {
         CloseHandle(snap);
         Ok(busy)
     }
+}
+
+#[test]
+fn background_utility_root_ignored_in_cross_game_check() {
+    let util_roots = vec![
+        PathBuf::from(r"D:\SteamLibrary\steamapps\common\wallpaper_engine"),
+        PathBuf::from(r"F:\SteamLibrary\steamapps\common\DSX"),
+    ];
+    // Even if Wallpaper Engine / DSX are actively running on this machine,
+    // cross-game detection must never mark them as active games or busy disks.
+    assert_eq!(any_game_running(&util_roots), Some(false));
+    assert!(active_gaming_disks(&util_roots).is_empty());
 }
 #[test]
 #[ignore = "NTFS"]
@@ -1416,7 +2106,7 @@ pub fn batch(
         let title = plan.title();
         let lengths: Vec<_> = plan.items.iter().map(|item| u128::from(item.len)).collect();
         notify(done, bytes.get(), index, saved_total.get());
-        match run_guarded(db, plan, ctrl, &mut gate, |n, _, delta| {
+        match run_guarded(db, plan, ctrl, &mut gate, |n, _, _, delta| {
             bytes.set(bytes.get() + lengths[n - 1]);
             saved_total.set(saved_total.get() + i128::from(delta));
             notify(done + n, bytes.get(), index, saved_total.get())

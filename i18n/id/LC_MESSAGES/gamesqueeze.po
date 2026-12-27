@@ -757,3 +757,1219 @@ msgstr "Log & diagnostik"
 
 msgid "Lihat Log"
 msgstr "Lihat Log"
+
+msgid "Library game"
+msgstr "Library game"
+
+msgid "Uji 4 Metode"
+msgstr "Uji 4 Metode"
+
+msgid "LZX ★ (Rekomendasi): Penghematan terbesar (~35–55%), aman untuk hampir semua game. Ideal untuk SSD modern."
+msgstr "LZX ★ (Rekomendasi): Penghematan terbesar (~35–55%), aman untuk hampir semua game. Ideal untuk SSD modern."
+
+msgid "XPRESS16K: Rasio hemat besar dengan proses kompresi lebih cepat dari LZX. Seimbang untuk SSD & HDD."
+msgstr "XPRESS16K: Rasio hemat besar dengan proses kompresi lebih cepat dari LZX. Seimbang untuk SSD & HDD."
+
+msgid "XPRESS8K: Seimbang antara kecepatan kompresi dan penghematan ruang, beban CPU ringan saat game berjalan."
+msgstr "XPRESS8K: Seimbang antara kecepatan kompresi dan penghematan ruang, beban CPU ringan saat game berjalan."
+
+msgid "XPRESS4K: Tercepat dengan beban CPU paling rendah, cocok untuk CPU lama atau game kompetitif sensitif latensi."
+msgstr "XPRESS4K: Tercepat dengan beban CPU paling rendah, cocok untuk CPU lama atau game kompetitif sensitif latensi."
+
+msgid "Smart: Menguji sampel aset secara cepat untuk memilih metode tercepat yang mendekati rasio terbaik otomatis."
+msgstr "Smart: Menguji sampel aset secara cepat untuk memilih metode tercepat yang mendekati rasio terbaik otomatis."
+
+msgid "+ Folder"
+msgstr "+ Folder"
+
+msgid "Scan"
+msgstr "Scan"
+
+msgid "● Dijeda"
+msgstr "● Dijeda"
+
+msgid "● Jeda Game"
+msgstr "● Jeda Game"
+
+msgid "● Tunda"
+msgstr "● Tunda"
+
+msgid "● Siap"
+msgstr "● Siap"
+
+msgid "METODE"
+msgstr "METODE"
+
+msgid "Peringatan DirectStorage"
+msgstr "Peringatan DirectStorage"
+
+msgid "Game ini memakai dstorage.dll (pemuatan cepat GPU). Kompresi tetap aman bagi file, namun bisa sedikit memperlambat loading. Klik 'Yakin? (DS)' sekali lagi untuk lanjut, atau Batal."
+msgstr "Game ini memakai dstorage.dll (pemuatan cepat GPU). Kompresi tetap aman bagi file, namun bisa sedikit memperlambat loading. Klik 'Yakin? (DS)' sekali lagi untuk lanjut, atau Batal."
+
+msgid "Cari game…"
+msgstr "Cari game…"
+
+msgid "Non-Steam"
+msgstr "Non-Steam"
+
+msgid "Belum"
+msgstr "Belum"
+
+msgid "Besar"
+msgstr "Besar"
+
+msgid "A–Z"
+msgstr "A–Z"
+
+msgid "Semua drv"
+msgstr "Semua drv"
+
+msgid "DS: Dok."
+msgstr "DS: Dok."
+
+msgid "DS: ⚠"
+msgstr "DS: ⚠"
+
+msgid "DS: Aman"
+msgstr "DS: Aman"
+
+msgid "GAME"
+msgstr "GAME"
+
+msgid "Ukuran"
+msgstr "Ukuran"
+
+msgid "Dihemat"
+msgstr "Dihemat"
+
+msgid "Tidak ada aset baru yang perlu dikompres ulang."
+msgstr "Tidak ada aset baru yang perlu dikompres ulang."
+
+msgid "Belum ada game terkompresi yang bisa didekompres."
+msgstr "Belum ada game terkompresi yang bisa didekompres."
+
+msgid "Tidak ada game yang cocok dengan filter."
+msgstr "Tidak ada game yang cocok dengan filter."
+
+msgid "Siapkan…"
+msgstr "Siapkan…"
+
+msgid "Antre ×"
+msgstr "Antre ×"
+
+msgid "Tunda ×"
+msgstr "Tunda ×"
+
+msgid "Batal…"
+msgstr "Batal…"
+
+msgid "Dekompres"
+msgstr "Dekompres"
+
+msgid "Kompres ulang"
+msgstr "Kompres ulang"
+
+msgid "Yakin? (DS)"
+msgstr "Yakin? (DS)"
+
+msgid "Kompres ⚠"
+msgstr "Kompres ⚠"
+
+msgid "Detail"
+msgstr "Detail"
+
+msgid "Antrean kosong. Klik Kompres pada game mana saja di Dashboard atau Library."
+msgstr "Antrean kosong. Klik Kompres pada game mana saja di Dashboard atau Library."
+
+msgid "Gaming · Antrean disk fisik ini ditunda otomatis, drive lain tetap berjalan."
+msgstr "Gaming · Antrean disk fisik ini ditunda otomatis, drive lain tetap berjalan."
+
+msgid "Tunda (disk)"
+msgstr "Tunda (disk)"
+
+msgid "Bandingkan empat metode kompresi"
+msgstr "Bandingkan empat metode kompresi"
+
+msgid "Hanya salinan 1 MiB dari tengah file yang diuji pada folder scratch tanpa mengubah file asli. Pilih aset game (.pak/.rpf/.ucas), bukan file pribadi."
+msgstr "Hanya salinan 1 MiB dari tengah file yang diuji pada folder scratch tanpa mengubah file asli. Pilih aset game (.pak/.rpf/.ucas), bukan file pribadi."
+
+msgid "Umum & Kompresi"
+msgstr "Umum & Kompresi"
+
+msgid "Storage & Keamanan"
+msgstr "Storage & Keamanan"
+
+msgid "Notifikasi & Tampilan"
+msgstr "Notifikasi & Tampilan"
+
+msgid "Tentang & Pembaruan"
+msgstr "Tentang & Pembaruan"
+
+msgid "Metode kompresi default"
+msgstr "Metode kompresi default"
+
+msgid "Bahasa / Language"
+msgstr "Bahasa / Language"
+
+msgid "Ubah bahasa seluruh antarmuka dan notifikasi secara langsung."
+msgstr "Ubah bahasa seluruh antarmuka dan notifikasi secara langsung."
+
+msgid "Lewati file video/audio pra-kompresi"
+msgstr "Lewati file video/audio pra-kompresi"
+
+msgid "Melewati .bk2, .bik, .mp4, .webm, .wem, .ogg agar kompresi LZX 30–60% lebih cepat."
+msgstr "Melewati .bk2, .bik, .mp4, .webm, .wem, .ogg agar kompresi LZX 30–60% lebih cepat."
+
+msgid "Aktif ★"
+msgstr "Aktif ★"
+
+msgid "Prioritas CPU & Mode Kerja"
+msgstr "Prioritas CPU & Mode Kerja"
+
+msgid "Eco · Prioritas CPU terendah, ideal sambil kerja berat."
+msgstr "Eco · Prioritas CPU terendah, ideal sambil kerja berat."
+
+msgid "Balanced · Prioritas di bawah normal (direkomendasikan)."
+msgstr "Balanced · Prioritas di bawah normal (direkomendasikan)."
+
+msgid "Performance · Prioritas CPU normal untuk kompresi paling cepat."
+msgstr "Performance · Prioritas CPU normal untuk kompresi paling cepat."
+
+msgid "Gaming · Jeda otomatis penuh setiap kali ada game berjalan."
+msgstr "Gaming · Jeda otomatis penuh setiap kali ada game berjalan."
+
+msgid "Perilaku aplikasi"
+msgstr "Perilaku aplikasi"
+
+msgid "Pindai saat buka"
+msgstr "Pindai saat buka"
+
+msgid "Estimasi otomatis"
+msgstr "Estimasi otomatis"
+
+msgid "Mulai saat masuk Windows"
+msgstr "Mulai saat masuk Windows"
+
+msgid "Tunda otomatis saat bermain di disk/partisi fisik yang sama"
+msgstr "Tunda otomatis saat bermain di disk/partisi fisik yang sama"
+
+msgid "HDD selalu aktif: jika bermain game di D:, kompresi pada disk fisik D: (termasuk partisi lain di disk itu) ditunda & lompat ke drive lain, lalu lanjut otomatis."
+msgstr "HDD selalu aktif: jika bermain game di D:, kompresi pada disk fisik D: (termasuk partisi lain di disk itu) ditunda & lompat ke drive lain, lalu lanjut otomatis."
+
+msgid "✓ Tunda SSD juga: Aktif"
+msgstr "✓ Tunda SSD juga: Aktif"
+
+msgid "HDD Wajib · SSD Opsional (Off)"
+msgstr "HDD Wajib · SSD Opsional (Off)"
+
+msgid "Verifikasi Anti-Korup (SHA-256 + Rollback Otomatis)"
+msgstr "Verifikasi Anti-Korup (SHA-256 + Rollback Otomatis)"
+
+msgid "Membaca ulang byte file sebelum & sesudah WOF. Jika ada ketidakcocokan, file otomatis dikembalikan."
+msgstr "Membaca ulang byte file sebelum & sesudah WOF. Jika ada ketidakcocokan, file otomatis dikembalikan."
+
+msgid "Penuh 100% Byte (Maks)"
+msgstr "Penuh 100% Byte (Maks)"
+
+msgid "3-Titik 64 KiB Cepat ★"
+msgstr "3-Titik 64 KiB Cepat ★"
+
+msgid "Folder Scan Kustom & Detektor Non-Steam"
+msgstr "Folder Scan Kustom & Detektor Non-Steam"
+
+msgid "Kelola folder koleksi game portable dan aturan pemisahan non-game."
+msgstr "Kelola folder koleksi game portable dan aturan pemisahan non-game."
+
+msgid "Detektor: Ketat"
+msgstr "Detektor: Ketat"
+
+msgid "Detektor: Seimbang"
+msgstr "Detektor: Seimbang"
+
+msgid "Kelola Folder →"
+msgstr "Kelola Folder →"
+
+msgid "Kecualikan ekstensi tambahan"
+msgstr "Kecualikan ekstensi tambahan"
+
+msgid "Contoh: .pak, .vpk, .zip"
+msgstr "Contoh: .pak, .vpk, .zip"
+
+msgid "Charger:"
+msgstr "Charger:"
+
+msgid "Idle:"
+msgstr "Idle:"
+
+msgid "Game disetujui untuk jadwal otomatis:"
+msgstr "Game disetujui untuk jadwal otomatis:"
+
+msgid "Notifikasi Windows saat kompresi / dekompresi selesai"
+msgstr "Notifikasi Windows saat kompresi / dekompresi selesai"
+
+msgid "Menampilkan judul game, penghematan (GiB & %), ukuran sebelum → sesudah, metode WOF, dan status integritas terverifikasi."
+msgstr "Menampilkan judul game, penghematan (GiB & %), ukuran sebelum → sesudah, metode WOF, dan status integritas terverifikasi."
+
+msgid "Uji notifikasi"
+msgstr "Uji notifikasi"
+
+msgid "Tema aplikasi (Logo otomatis menyesuaikan Dark / Light)"
+msgstr "Tema aplikasi (Logo otomatis menyesuaikan Dark / Light)"
+
+msgid "Animasi & gerakan antarmuka"
+msgstr "Animasi & gerakan antarmuka"
+
+msgid "Mode Sistem mengikuti preferensi animasi Windows secara otomatis (0% CPU saat idle)."
+msgstr "Mode Sistem mengikuti preferensi animasi Windows secara otomatis (0% CPU saat idle)."
+
+msgid "Panduan Interaktif / Tutorial"
+msgstr "Panduan Interaktif / Tutorial"
+
+msgid "Tampilkan tur interaktif yang menyorot langsung setiap panel aplikasi."
+msgstr "Tampilkan tur interaktif yang menyorot langsung setiap panel aplikasi."
+
+msgid "Buka tutorial"
+msgstr "Buka tutorial"
+
+msgid "Saat mulai: Off"
+msgstr "Saat mulai: Off"
+
+msgid "Saat mulai: On"
+msgstr "Saat mulai: On"
+
+msgid "Utilitas kompresi game Windows Overlay Filter (WOF NTFS) lokal yang aman, cepat, tanpa akun, dan tanpa telemetri."
+msgstr "Utilitas kompresi game Windows Overlay Filter (WOF NTFS) lokal yang aman, cepat, tanpa akun, dan tanpa telemetri."
+
+msgid "Pembuat: KazumaS0w0  ·  GitHub ↗"
+msgstr "Pembuat: KazumaS0w0  ·  GitHub ↗"
+
+msgid "Releases ↗"
+msgstr "Releases ↗"
+
+msgid "Laporkan Bug ↗"
+msgstr "Laporkan Bug ↗"
+
+msgid "Auto-Update (GitHub Releases)"
+msgstr "Auto-Update (GitHub Releases)"
+
+msgid "Cek otomatis: Aktif"
+msgstr "Cek otomatis: Aktif"
+
+msgid "Cek otomatis: Nonaktif"
+msgstr "Cek otomatis: Nonaktif"
+
+msgid "Sumber resmi: github.com/KazumaS0w0/Gamesqueeze (HTTPS + verifikasi SHA-256)"
+msgstr "Sumber resmi: github.com/KazumaS0w0/Gamesqueeze (HTTPS + verifikasi SHA-256)"
+
+msgid "Memeriksa…"
+msgstr "Memeriksa…"
+
+msgid "Periksa pembaruan"
+msgstr "Periksa pembaruan"
+
+msgid "Unduh"
+msgstr "Unduh"
+
+msgid "Tunggu kompresi selesai…"
+msgstr "Tunggu kompresi selesai…"
+
+msgid "Pasang & Restart sekarang"
+msgstr "Pasang & Restart sekarang"
+
+msgid "Data & riwayat tersimpan lokal di %LOCALAPPDATA%\\GameSqueeze\\library.db (atau folder aplikasi pada mode --portable).\nLisensi: Slint (Royalty-free / GPLv3 sesuai distribusi), SQLite (Public Domain), dependensi Rust MIT/Apache-2.0.\nKeamanan: Verifikasi SHA-256 pra/pasca WOF, anti-sleep RAII, dan pengecekan proses game aktif secara lokal."
+msgstr "Data & riwayat tersimpan lokal di %LOCALAPPDATA%\\GameSqueeze\\library.db (atau folder aplikasi pada mode --portable).\nLisensi: Slint (Royalty-free / GPLv3 sesuai distribusi), SQLite (Public Domain), dependensi Rust MIT/Apache-2.0.\nKeamanan: Verifikasi SHA-256 pra/pasca WOF, anti-sleep RAII, dan pengecekan proses game aktif secara lokal."
+
+msgid "Deteksi otomatis game portable/non-Steam — memisahkan aplikasi, media, & installer secara akurat."
+msgstr "Deteksi otomatis game portable/non-Steam — memisahkan aplikasi, media, & installer secara akurat."
+
+msgid "FOLDER KUSTOM TERDAFTAR"
+msgstr "FOLDER KUSTOM TERDAFTAR"
+
+msgid "Filter: Ketat"
+msgstr "Filter: Ketat"
+
+msgid "Filter: Seimbang ★"
+msgstr "Filter: Seimbang ★"
+
+msgid "Belum ada folder scan kustom. Klik '+ Tambah folder' untuk memilih folder koleksi game (mis. D:\\Games) atau satu folder game non-Steam."
+msgstr "Belum ada folder scan kustom. Klik '+ Tambah folder' untuk memilih folder koleksi game (mis. D:\\Games) atau satu folder game non-Steam."
+
+msgid "game"
+msgstr "game"
+
+msgid "lewati"
+msgstr "lewati"
+
+msgid "Hapus"
+msgstr "Hapus"
+
+msgid "✓ Terdeteksi Game"
+msgstr "✓ Terdeteksi Game"
+
+msgid "? Perlu Tinjau"
+msgstr "? Perlu Tinjau"
+
+msgid "✕ Bukan Game / Dilewati"
+msgstr "✕ Bukan Game / Dilewati"
+
+msgid "Tambahkan folder kustom di atas untuk melihat hasil klasifikasi game dan folder yang disaring."
+msgstr "Tambahkan folder kustom di atas untuk melihat hasil klasifikasi game dan folder yang disaring."
+
+msgid "+ Jadikan game"
+msgstr "+ Jadikan game"
+
+msgid "Abaikan"
+msgstr "Abaikan"
+
+msgid "TELEMETRI PENYIMPANAN"
+msgstr "TELEMETRI PENYIMPANAN"
+
+msgid "DIHEMAT"
+msgstr "DIHEMAT"
+
+msgid "Total game"
+msgstr "Total game"
+
+msgid "drive aktif"
+msgstr "drive aktif"
+
+msgid "Potensi lagi"
+msgstr "Potensi lagi"
+
+msgid "Antrean →"
+msgstr "Antrean →"
+
+msgid "Kompres aman"
+msgstr "Kompres aman"
+
+msgid "Kompres aman di"
+msgstr "Kompres aman di"
+
+msgid "Pembaruan →"
+msgstr "Pembaruan →"
+
+msgid "KOMPRES CEPAT · 1 KLIK"
+msgstr "KOMPRES CEPAT · 1 KLIK"
+
+msgid "Library →"
+msgstr "Library →"
+
+msgid "Pindai atau tambah folder game untuk kompresi 1-klik."
+msgstr "Pindai atau tambah folder game untuk kompresi 1-klik."
+
+msgid "Semua game aman sudah terkompresi optimal!"
+msgstr "Semua game aman sudah terkompresi optimal!"
+
+msgid "PENGHEMATAN TERBESAR"
+msgstr "PENGHEMATAN TERBESAR"
+
+msgid "Belum ada game terkompresi. Klik Kompres pada game di samping untuk melihat penghematan terbesar."
+msgstr "Belum ada game terkompresi. Klik Kompres pada game di samping untuk melihat penghematan terbesar."
+
+msgid "AKTIVITAS TERBARU"
+msgstr "AKTIVITAS TERBARU"
+
+msgid "Belum ada riwayat kompresi."
+msgstr "Belum ada riwayat kompresi."
+
+msgid "Uji 4 Metode →"
+msgstr "Uji 4 Metode →"
+
+msgid "Analitik & Peta →"
+msgstr "Analitik & Peta →"
+
+msgid "Total"
+msgstr "Total"
+
+msgid "RUANG PER DRIVE"
+msgstr "RUANG PER DRIVE"
+
+msgid "Sisa"
+msgstr "Sisa"
+
+msgid "Belum ada game terdeteksi."
+msgstr "Belum ada game terdeteksi."
+
+msgid "Klik drive untuk menyaring seluruh tampilan."
+msgstr "Klik drive untuk menyaring seluruh tampilan."
+
+msgid "Tutorial & Bantuan"
+msgstr "Tutorial & Bantuan"
+
+msgid "DRIVE TERHUBUNG"
+msgstr "DRIVE TERHUBUNG"
+
+msgid "●  WOF lokal · Aman"
+msgstr "●  WOF lokal · Aman"
+
+msgid "Tentang DirectStorage:\nDirectStorage memuat tekstur game cepat ke GPU lewat dstorage.dll. Mengompres game ini tetap aman bagi file, tetapi pada sebagian game dapat sedikit menambah waktu muat. Jika terasa lebih lambat, pulihkan 1 klik lewat Dekompresi."
+msgstr "Tentang DirectStorage:\nDirectStorage memuat tekstur game cepat ke GPU lewat dstorage.dll. Mengompres game ini tetap aman bagi file, tetapi pada sebagian game dapat sedikit menambah waktu muat. Jika terasa lebih lambat, pulihkan 1 klik lewat Dekompresi."
+
+msgid "Tutup info DS"
+msgstr "Tutup info DS"
+
+msgid "Tentang DirectStorage"
+msgstr "Tentang DirectStorage"
+
+msgid "✓ Sertakan semua DS"
+msgstr "✓ Sertakan semua DS"
+
+msgid "Kompres sekarang"
+msgstr "Kompres sekarang"
+
+msgid "Kompres ⚠ (DS)"
+msgstr "Kompres ⚠ (DS)"
+
+msgid "Pulihkan (Dekompres)"
+msgstr "Pulihkan (Dekompres)"
+
+msgid "Selamat datang di GameSqueeze"
+msgstr "Selamat datang di GameSqueeze"
+
+msgid "Telemetri Penyimpanan & Gauge"
+msgstr "Telemetri Penyimpanan & Gauge"
+
+msgid "Kompres Cepat · 1 Klik"
+msgstr "Kompres Cepat · 1 Klik"
+
+msgid "Daftar Penghematan Terbesar"
+msgstr "Daftar Penghematan Terbesar"
+
+msgid "Ruang per Drive & Filter Klik"
+msgstr "Ruang per Drive & Filter Klik"
+
+msgid "Library 1-Klik, LZX ★ & DirectStorage"
+msgstr "Library 1-Klik, LZX ★ & DirectStorage"
+
+msgid "Antrean Dinamis & Tunda Disk Sibuk"
+msgstr "Antrean Dinamis & Tunda Disk Sibuk"
+
+msgid "Pengaturan, Auto-Update & Bantuan"
+msgstr "Pengaturan, Auto-Update & Bantuan"
+
+msgid "GameSqueeze mengompres game secara transparan lewat Windows WOF NTFS tanpa merusak file atau mengubah save/mod. Ikuti panduan singkat ini untuk mengenal setiap panel, atau klik Lewati kapan saja."
+msgstr "GameSqueeze mengompres game secara transparan lewat Windows WOF NTFS tanpa merusak file atau mengubah save/mod. Ikuti panduan singkat ini untuk mengenal setiap panel, atau klik Lewati kapan saja."
+
+msgid "Panel atas menampilkan total ruang yang sudah dihemat (Lime), potensi tambahan (Ungu), serta tombol Kompres aman untuk mengompres semua game layak dalam satu klik."
+msgstr "Panel atas menampilkan total ruang yang sudah dihemat (Lime), potensi tambahan (Ungu), serta tombol Kompres aman untuk mengompres semua game layak dalam satu klik."
+
+msgid "Langsung kompres 3 game terbesar yang belum terkompresi dari Dashboard tanpa harus berpindah halaman. Klik sekali langsung masuk antrean."
+msgstr "Langsung kompres 3 game terbesar yang belum terkompresi dari Dashboard tanpa harus berpindah halaman. Klik sekali langsung masuk antrean."
+
+msgid "Lihat peringkat game yang paling banyak menghemat penyimpanan lengkap dengan ukuran sebelum → sesudah. Tukar tampilan GiB / % atau klik game untuk detail."
+msgstr "Lihat peringkat game yang paling banyak menghemat penyimpanan lengkap dengan ukuran sebelum → sesudah. Tukar tampilan GiB / % atau klik game untuk detail."
+
+msgid "Klik salah satu drive (C:, D:, E:) di kartu ini atau di Sidebar 'Drive terhubung' untuk menyaring KPI Dashboard & daftar Library khusus drive tersebut."
+msgstr "Klik salah satu drive (C:, D:, E:) di kartu ini atau di Sidebar 'Drive terhubung' untuk menyaring KPI Dashboard & daftar Library khusus drive tersebut."
+
+msgid "LZX ★ aktif sebagai default (hemat terbesar & aman). Klik Kompres langsung jalan tanpa pop-up. Game dengan dstorage.dll (DirectStorage) memakai konfirmasi 2-tap berwarna kuning agar Anda tetap terlindungi."
+msgstr "LZX ★ aktif sebagai default (hemat terbesar & aman). Klik Kompres langsung jalan tanpa pop-up. Game dengan dstorage.dll (DirectStorage) memakai konfirmasi 2-tap berwarna kuning agar Anda tetap terlindungi."
+
+msgid "Tombol '+ Folder' membuka pemindai koleksi game Non-Steam/portable. Detektor 4-lapis otomatis membedakan game asli (Unreal/Unity/PE DirectX) dari aplikasi biasa, film, atau installer mentah."
+msgstr "Tombol '+ Folder' membuka pemindai koleksi game Non-Steam/portable. Detektor 4-lapis otomatis membedakan game asli (Unreal/Unity/PE DirectX) dari aplikasi biasa, film, atau installer mentah."
+
+msgid "Klik pil status di kanan atas untuk membuka Antrean. Jika Anda bermain game di HDD (termasuk partisi lain di disk fisik yang sama), kompresi di disk itu otomatis ditunda dan lompat ke drive lain, lalu lanjut otomatis setelah game ditutup."
+msgstr "Klik pil status di kanan atas untuk membuka Antrean. Jika Anda bermain game di HDD (termasuk partisi lain di disk fisik yang sama), kompresi di disk itu otomatis ditunda dan lompat ke drive lain, lalu lanjut otomatis setelah game ditutup."
+
+msgid "Atur bahasa (ID/EN), notifikasi Windows, verifikasi anti-korup SHA-256, serta Auto-Update GitHub di menu Pengaturan. Panduan ini dapat dibuka kembali kapan saja lewat tombol '? Tutorial & Bantuan' di atas Drive terhubung."
+msgstr "Atur bahasa (ID/EN), notifikasi Windows, verifikasi anti-korup SHA-256, serta Auto-Update GitHub di menu Pengaturan. Panduan ini dapat dibuka kembali kapan saja lewat tombol '? Tutorial & Bantuan' di atas Drive terhubung."
+
+msgid "Langkah"
+msgstr "Langkah"
+
+msgid "Ringkas"
+msgstr "Ringkas"
+
+msgid "Lihat semua"
+msgstr "Lihat semua"
+
+msgid "Jangan tampilkan lagi"
+msgstr "Jangan tampilkan lagi"
+
+msgid "← Balik"
+msgstr "← Balik"
+
+msgid "Selesai ✓"
+msgstr "Selesai ✓"
+
+msgid "Lanjut →"
+msgstr "Lanjut →"
+
+
+msgid "Cari"
+msgstr "Cari"
+
+msgid "Folder"
+msgstr "Folder"
+
+msgid "● Jeda"
+msgstr "● Jeda"
+
+msgid "Catatan kompresi WOF, uji 4 metode, log sesi, & analitik."
+msgstr "Catatan kompresi WOF, uji 4 metode, log sesi, & analitik."
+
+msgid "Game terkelola dengan file aset baru/berubah setelah update launcher. Kompres ulang hanya memproses file berubah."
+msgstr "Game terkelola dengan file aset baru/berubah setelah update launcher. Kompres ulang hanya memproses file berubah."
+
+msgid "Kembalikan file game terkompresi WOF ke ukuran penuh tanpa merusak data, mod, atau save."
+msgstr "Kembalikan file game terkompresi WOF ke ukuran penuh tanpa merusak data, mod, atau save."
+
+msgid "+ Folder kustom"
+msgstr "+ Folder kustom"
+
+msgid "Game perlu kompres ulang"
+msgstr "Game perlu kompres ulang"
+
+msgid "Game terkompresi WOF"
+msgstr "Game terkompresi WOF"
+
+msgid "Pot."
+msgstr "Pot."
+
+msgid "PLATFORM"
+msgstr "PLATFORM"
+
+msgid "DRIVE"
+msgstr "DRIVE"
+
+msgid "UKURAN ASLI"
+msgstr "UKURAN ASLI"
+
+msgid "HEMAT / POTENSI"
+msgstr "HEMAT / POTENSI"
+
+msgid "TINDAKAN"
+msgstr "TINDAKAN"
+
+msgid "Reset default"
+msgstr "Reset default"
+
+msgid "Auto-Scan Game Non-Launcher"
+msgstr "Auto-Scan Game Non-Launcher"
+
+msgid "Otomatis memindai folder game umum (Games, PC Games, GOG Games, Non-Steam) & Registry saat Scan."
+msgstr "Otomatis memindai folder game umum (Games, PC Games, GOG Games, Non-Steam) & Registry saat Scan."
+
+msgid "Kompresi game Windows WOF NTFS lokal yang aman, cepat, tanpa akun, dan tanpa telemetri."
+msgstr "Kompresi game Windows WOF NTFS lokal yang aman, cepat, tanpa akun, dan tanpa telemetri."
+
+msgid "PEMBUAT & REPOSITORI"
+msgstr "PEMBUAT & REPOSITORI"
+
+msgid "MESIN & PRIVASI"
+msgstr "MESIN & PRIVASI"
+
+msgid "Windows Overlay Filter (WOF NTFS) · Verifikasi SHA-256 + rollback otomatis · 100% lokal tanpa akun & tanpa telemetri · SQLite di %LOCALAPPDATA%\\GameSqueeze."
+msgstr "Windows Overlay Filter (WOF NTFS) · Verifikasi SHA-256 + rollback otomatis · 100% lokal tanpa akun & tanpa telemetri · SQLite di %LOCALAPPDATA%\\GameSqueeze."
+
+msgid "LAUNCHER & DETEKSI DIDUKUNG"
+msgstr "LAUNCHER & DETEKSI DIDUKUNG"
+
+msgid "Scan Non-Launcher & Folder Kustom"
+msgstr "Scan Non-Launcher & Folder Kustom"
+
+msgid "SUMBER NON-LAUNCHER"
+msgstr "SUMBER NON-LAUNCHER"
+
+msgid "Auto-Scan: Aktif ★"
+msgstr "Auto-Scan: Aktif ★"
+
+msgid "Auto-Scan: Nonaktif"
+msgstr "Auto-Scan: Nonaktif"
+
+msgid "Auto-Scan aktif memeriksa folder umum (Games, PC Games, GOG Games, Non-Steam) & Registry. Klik '+ Tambah folder' jika game disimpan di lokasi lain."
+msgstr "Auto-Scan aktif memeriksa folder umum (Games, PC Games, GOG Games, Non-Steam) & Registry. Klik '+ Tambah folder' jika game disimpan di lokasi lain."
+
+msgid "Klik 'Pindai' atau '+ Tambah folder' untuk melihat hasil klasifikasi game Non-Launcher dan folder yang disaring."
+msgstr "Klik 'Pindai' atau '+ Tambah folder' untuk melihat hasil klasifikasi game Non-Launcher dan folder yang disaring."
+
+msgid "TELEMETRI"
+msgstr "TELEMETRI"
+
+msgid "potensi"
+msgstr "potensi"
+
+msgid "dari"
+msgstr "dari"
+
+msgid "TERKOMPRESI"
+msgstr "TERKOMPRESI"
+
+msgid "METODE AKTIF"
+msgstr "METODE AKTIF"
+
+msgid "Konfirmasi 2-tap"
+msgstr "Konfirmasi 2-tap"
+
+msgid "Aman semua"
+msgstr "Aman semua"
+
+msgid "Buka Library →"
+msgstr "Buka Library →"
+
+msgid "Kompres cepat · 1 klik"
+msgstr "Kompres cepat · 1 klik"
+
+msgid "Potensi terbesar dengan metode"
+msgstr "Potensi terbesar dengan metode"
+
+msgid "Semua →"
+msgstr "Semua →"
+
+msgid "Penghematan terbesar"
+msgstr "Penghematan terbesar"
+
+msgid "Peringkat game terkompresi tertinggi"
+msgstr "Peringkat game terkompresi tertinggi"
+
+msgid "Aktivitas"
+msgstr "Aktivitas"
+
+msgid "Riwayat →"
+msgstr "Riwayat →"
+
+msgid "Bandingkan 4 Metode"
+msgstr "Bandingkan 4 Metode"
+
+msgid "Ruang per drive"
+msgstr "Ruang per drive"
+
+msgid "Klik drive untuk saring KPI"
+msgstr "Klik drive untuk saring KPI"
+
+msgid "Total dihemat"
+msgstr "Total dihemat"
+
+msgid "Hero Telemetri & Gauge"
+msgstr "Hero Telemetri & Gauge"
+
+msgid "Penghematan Terbesar"
+msgstr "Penghematan Terbesar"
+
+msgid "GameSqueeze mengompres game lewat Windows WOF NTFS secara transparan tanpa merusak file, save, atau mod. Ikuti tur singkat ini atau klik Lewati kapan saja."
+msgstr "GameSqueeze mengompres game lewat Windows WOF NTFS secara transparan tanpa merusak file, save, atau mod. Ikuti tur singkat ini atau klik Lewati kapan saja."
+
+msgid "Ringkasan persentase dihemat (Lime), potensi tambahan (Ungu), 3 metrik status, dan tombol Kompres aman untuk memproses semua game layak sekaligus."
+msgstr "Ringkasan persentase dihemat (Lime), potensi tambahan (Ungu), 3 metrik status, dan tombol Kompres aman untuk memproses semua game layak sekaligus."
+
+msgid "Langsung kompres 3 game terbesar yang belum terkompresi dari Dashboard tanpa pindah halaman. Satu klik langsung masuk antrean."
+msgstr "Langsung kompres 3 game terbesar yang belum terkompresi dari Dashboard tanpa pindah halaman. Satu klik langsung masuk antrean."
+
+msgid "Peringkat game yang paling banyak menghemat penyimpanan lengkap dengan ukuran sebelum → sesudah dan persentase hemat. Tukar GB / % atau klik game untuk detail."
+msgstr "Peringkat game yang paling banyak menghemat penyimpanan lengkap dengan ukuran sebelum → sesudah dan persentase hemat. Tukar GB / % atau klik game untuk detail."
+
+msgid "Klik salah satu drive (C:, D:, E:) di kartu ini atau di Sidebar 'Drive terhubung' untuk menyaring KPI Dashboard dan daftar Library khusus drive tersebut."
+msgstr "Klik salah satu drive (C:, D:, E:) di kartu ini atau di Sidebar 'Drive terhubung' untuk menyaring KPI Dashboard dan daftar Library khusus drive tersebut."
+
+msgid "LZX ★ aktif sebagai default (hemat terbesar & aman). Game dengan dstorage.dll memakai konfirmasi 2-tap warna kuning agar Anda tetap terlindungi."
+msgstr "LZX ★ aktif sebagai default (hemat terbesar & aman). Game dengan dstorage.dll memakai konfirmasi 2-tap warna kuning agar Anda tetap terlindungi."
+
+msgid "Tombol Scan otomatis mendeteksi 11 launcher dan game Non-Launcher/portable. Klik 'Folder' di kanan atas untuk menambah koleksi kustom atau meninjau folder borderline."
+msgstr "Tombol Scan otomatis mendeteksi 11 launcher dan game Non-Launcher/portable. Klik 'Folder' di kanan atas untuk menambah koleksi kustom atau meninjau folder borderline."
+
+msgid "Klik pil status di kanan atas untuk membuka Antrean. Jika Anda bermain game di HDD (termasuk partisi lain di disk fisik sama), antrean disk itu otomatis ditunda & lompat ke drive lain."
+msgstr "Klik pil status di kanan atas untuk membuka Antrean. Jika Anda bermain game di HDD (termasuk partisi lain di disk fisik sama), antrean disk itu otomatis ditunda & lompat ke drive lain."
+
+msgid "Atur bahasa (ID/EN), tema Obsidian/Midnight/OLED/Light, notifikasi Windows, verifikasi anti-korup SHA-256, dan Auto-Update GitHub. Buka panduan lagi lewat tombol '?' di Sidebar."
+msgstr "Atur bahasa (ID/EN), tema Obsidian/Midnight/OLED/Light, notifikasi Windows, verifikasi anti-korup SHA-256, dan Auto-Update GitHub. Buka panduan lagi lewat tombol '?' di Sidebar."
+
+msgid "Tekan tombol Panah Kiri/Kanan atau klik Lanjut → untuk menyorot tiap panel."
+msgstr "Tekan tombol Panah Kiri/Kanan atau klik Lanjut → untuk menyorot tiap panel."
+
+msgid "Coba arahkan ke tombol 'Kompres aman' atau klik 'Buka Library →'."
+msgstr "Coba arahkan ke tombol 'Kompres aman' atau klik 'Buka Library →'."
+
+msgid "Klik 'Kompres' di baris game untuk kompresi 1-klik langsung tanpa pop-up."
+msgstr "Klik 'Kompres' di baris game untuk kompresi 1-klik langsung tanpa pop-up."
+
+msgid "Klik toggle GB | % di kanan atas kartu untuk mengubah skala batang peringkat."
+msgstr "Klik toggle GB | % di kanan atas kartu untuk mengubah skala batang peringkat."
+
+msgid "Klik tile D: di Sidebar 'Drive terhubung' untuk menyaring seluruh KPI."
+msgstr "Klik tile D: di Sidebar 'Drive terhubung' untuk menyaring seluruh KPI."
+
+msgid "Gunakan filter pill Semua / Belum / Terkompresi / Non-Steam di toolbar tabel."
+msgstr "Gunakan filter pill Semua / Belum / Terkompresi / Non-Steam di toolbar tabel."
+
+msgid "Buka tombol 'Folder' di Top Bar untuk melihat tab Terdeteksi / Perlu Tinjau."
+msgstr "Buka tombol 'Folder' di Top Bar untuk melihat tab Terdeteksi / Perlu Tinjau."
+
+msgid "Klik pil '● Siap' di pojok kanan atas untuk melihat atau mengatur urutan antrean."
+msgstr "Klik pil '● Siap' di pojok kanan atas untuk melihat atau mengatur urutan antrean."
+
+msgid "Pilih tab 'Tentang & Pembaruan' untuk cek rilis terbaru di KazumaS0w0/Gamesqueeze."
+msgstr "Pilih tab 'Tentang & Pembaruan' untuk cek rilis terbaru di KazumaS0w0/Gamesqueeze."
+
+msgid "LANGKAH"
+msgstr "LANGKAH"
+
+msgid "Lihat semua (9)"
+msgstr "Lihat semua (9)"
+
+
+msgid "Non-Launcher"
+msgstr "Non-Launcher"
+
+msgid "ANTREAN"
+msgstr "ANTREAN"
+
+msgid "Dijeda manual · Klik Lanjut untuk meneruskan kompresi."
+msgstr "Dijeda manual · Klik Lanjut untuk meneruskan kompresi."
+
+msgid "Gaming terdeteksi · Disk fisik ini ditunda otomatis, drive lain tetap berjalan."
+msgstr "Gaming terdeteksi · Disk fisik ini ditunda otomatis, drive lain tetap berjalan."
+
+msgid "Memproses 1-klik berurutan · Verifikasi SHA-256 aktif"
+msgstr "Memproses 1-klik berurutan · Verifikasi SHA-256 aktif"
+
+msgid "antre"
+msgstr "antre"
+
+msgid "tunda"
+msgstr "tunda"
+
+msgid "game menunggu disk fisik selesai dipakai bermain game"
+msgstr "game menunggu disk fisik selesai dipakai bermain game"
+
+msgid "pekerjaan sesi ini selesai"
+msgstr "pekerjaan sesi ini selesai"
+
+msgid "Siap · Klik Kompres pada game mana saja di Dashboard atau Library."
+msgstr "Siap · Klik Kompres pada game mana saja di Dashboard atau Library."
+
+msgid "HDD Auto · SSD: On"
+msgstr "HDD Auto · SSD: On"
+
+msgid "HDD Auto · SSD: Off"
+msgstr "HDD Auto · SSD: Off"
+
+msgid "Bersihkan selesai"
+msgstr "Bersihkan selesai"
+
+msgid "Antrean kompresi kosong"
+msgstr "Antrean kompresi kosong"
+
+msgid "Klik Kompres pada game mana saja untuk langsung masuk antrean dengan verifikasi SHA-256 & tunda otomatis saat bermain game di HDD yang sama."
+msgstr "Klik Kompres pada game mana saja untuk langsung masuk antrean dengan verifikasi SHA-256 & tunda otomatis saat bermain game di HDD yang sama."
+
+msgid "Dijeda manual · Klik Lanjut untuk meneruskan"
+msgstr "Dijeda manual · Klik Lanjut untuk meneruskan"
+
+msgid "Gaming terdeteksi · Menunggu game ditutup"
+msgstr "Gaming terdeteksi · Menunggu game ditutup"
+
+msgid "LAJU SAAT INI"
+msgstr "LAJU SAAT INI"
+
+msgid "Puncak"
+msgstr "Puncak"
+
+msgid "ESTIMASI (ETA)"
+msgstr "ESTIMASI (ETA)"
+
+msgid "Berjalan"
+msgstr "Berjalan"
+
+msgid "PROGRES DATA"
+msgstr "PROGRES DATA"
+
+msgid "HEMAT TERVERIFIKASI"
+msgstr "HEMAT TERVERIFIKASI"
+
+msgid "60 dtk terakhir"
+msgstr "60 dtk terakhir"
+
+msgid "LAJU LOGIS (REAL-TIME)"
+msgstr "LAJU LOGIS (REAL-TIME)"
+
+msgid "CPU GAMESQUEEZE (0–100%)"
+msgstr "CPU GAMESQUEEZE (0–100%)"
+
+msgid "BACA DISK (I/O)"
+msgstr "BACA DISK (I/O)"
+
+msgid "TULIS WOF (I/O)"
+msgstr "TULIS WOF (I/O)"
+
+msgid "Mengumpulkan sampel telemetri…"
+msgstr "Mengumpulkan sampel telemetri…"
+
+msgid "Grafik aktif otomatis saat kompresi berjalan"
+msgstr "Grafik aktif otomatis saat kompresi berjalan"
+
+msgid "DAFTAR ANTREAN"
+msgstr "DAFTAR ANTREAN"
+
+msgid "DRIVE & METODE"
+msgstr "DRIVE & METODE"
+
+msgid "STATUS"
+msgstr "STATUS"
+
+msgid "AKSI"
+msgstr "AKSI"
+
+msgid "Menyiapkan…"
+msgstr "Menyiapkan…"
+
+msgid "Tunda Disk"
+msgstr "Tunda Disk"
+
+msgid "Gagal"
+msgstr "Gagal"
+
+msgid "Hapus dari antrean"
+msgstr "Hapus dari antrean"
+
+msgid "Otomatis memindai folder game umum (Games, PC Games, GOG Games, Non-Launcher) & Registry saat Scan."
+msgstr "Otomatis memindai folder game umum (Games, PC Games, GOG Games, Non-Launcher) & Registry saat Scan."
+
+msgid "Folder Scan Kustom & Detektor Non-Launcher"
+msgstr "Folder Scan Kustom & Detektor Non-Launcher"
+
+msgid "Deteksi otomatis game portable/Non-Launcher — memisahkan aplikasi, media, & installer secara akurat."
+msgstr "Deteksi otomatis game portable/Non-Launcher — memisahkan aplikasi, media, & installer secara akurat."
+
+msgid "Auto-Scan aktif memeriksa folder umum (Games, PC Games, GOG Games, Non-Launcher) & Registry. Klik '+ Tambah folder' jika game disimpan di lokasi lain."
+msgstr "Auto-Scan aktif memeriksa folder umum (Games, PC Games, GOG Games, Non-Launcher) & Registry. Klik '+ Tambah folder' jika game disimpan di lokasi lain."
+
+msgid "Belum ada folder scan kustom. Klik '+ Tambah folder' untuk memilih folder koleksi game (mis. D:\\Games) atau satu folder game Non-Launcher."
+msgstr "Belum ada folder scan kustom. Klik '+ Tambah folder' untuk memilih folder koleksi game (mis. D:\\Games) atau satu folder game Non-Launcher."
+
+msgid "Gunakan filter pill Semua / Belum / Hemat / Non-Launcher di toolbar tabel."
+msgstr "Gunakan filter pill Semua / Belum / Hemat / Non-Launcher di toolbar tabel."
+
+msgid "Perkecil"
+msgstr "Perkecil"
+
+msgid "Perbesar"
+msgstr "Perbesar"
+
+
+msgid "RIWAYAT"
+msgstr "RIWAYAT"
+
+msgid "PEMBARUAN"
+msgstr "PEMBARUAN"
+
+msgid "DEKOMPRESI"
+msgstr "DEKOMPRESI"
+
+msgid "Game ini memakai dstorage.dll (pemuatan cepat GPU). Kompresi tetap aman bagi file, namun bisa sedikit memperlambat loading. Klik 'Lanjut kompres ⚠' atau 'Yakin? (DS)' untuk mulai."
+msgstr "Game ini memakai dstorage.dll (pemuatan cepat GPU). Kompresi tetap aman bagi file, namun bisa sedikit memperlambat loading. Klik 'Lanjut kompres ⚠' atau 'Yakin? (DS)' untuk mulai."
+
+msgid "Lanjut kompres ⚠"
+msgstr "Lanjut kompres ⚠"
+
+msgid "CPU SISTEM & WOF (0–100%)"
+msgstr "CPU SISTEM & WOF (0–100%)"
+
+msgid "Tur otomatis hanya muncul saat pertama kali membuka aplikasi. Buka ulang kapan saja di sini atau lewat tombol '?' di Sidebar."
+msgstr "Tur otomatis hanya muncul saat pertama kali membuka aplikasi. Buka ulang kapan saja di sini atau lewat tombol '?' di Sidebar."
+
+msgid "HERO TELEMETRI"
+msgstr "HERO TELEMETRI"
+
+msgid "KOMPRES CEPAT"
+msgstr "KOMPRES CEPAT"
+
+msgid "FILTER DRIVE"
+msgstr "FILTER DRIVE"
+
+msgid "LZX ★ & DIRECTSTORAGE"
+msgstr "LZX ★ & DIRECTSTORAGE"
+
+msgid "FOLDER NON-LAUNCHER"
+msgstr "FOLDER NON-LAUNCHER"
+
+msgid "ANTREAN & GRAFIK LIVE"
+msgstr "ANTREAN & GRAFIK LIVE"
+
+msgid "PENGATURAN & BANTUAN"
+msgstr "PENGATURAN & BANTUAN"
+
+msgid "Tukar GB ↔ %"
+msgstr "Tukar GB ↔ %"
+
+msgid "Coba filter drive"
+msgstr "Coba filter drive"
+
+msgid "Ganti metode LZX"
+msgstr "Ganti metode LZX"
+
+msgid "Filter Non-Launcher"
+msgstr "Filter Non-Launcher"
+
+msgid "Ganti grafik metrik"
+msgstr "Ganti grafik metrik"
+
+msgid "Ganti tab pengaturan"
+msgstr "Ganti tab pengaturan"
+
+msgid "✓ Skala diubah ke %"
+msgstr "✓ Skala diubah ke %"
+
+msgid "✓ Skala diubah ke GB"
+msgstr "✓ Skala diubah ke GB"
+
+msgid "✓ Disaring ke"
+msgstr "✓ Disaring ke"
+
+msgid "✓ Menampilkan semua drive"
+msgstr "✓ Menampilkan semua drive"
+
+msgid "✓ Filter Non-Launcher aktif"
+msgstr "✓ Filter Non-Launcher aktif"
+
+msgid "✓ Menampilkan semua game"
+msgstr "✓ Menampilkan semua game"
+
+msgid "Lanjut ⚠"
+msgstr "Lanjut ⚠"
+
+msgid "Antrean Dinamis & Grafik Live"
+msgstr "Antrean Dinamis & Grafik Live"
+
+msgid "GameSqueeze mengompres game lewat Windows WOF NTFS secara transparan tanpa merusak file, save, atau mod. Tur ini hanya muncul sekali saat pertama membuka aplikasi — Anda bisa klik elemen yang disorot langsung!"
+msgstr "GameSqueeze mengompres game lewat Windows WOF NTFS secara transparan tanpa merusak file, save, atau mod. Tur ini hanya muncul sekali saat pertama membuka aplikasi — Anda bisa klik elemen yang disorot langsung!"
+
+msgid "LZX ★ aktif sebagai default (hemat terbesar & aman). Game DirectStorage tetap bisa dikompres lewat konfirmasi 2-tap warna kuning yang aman."
+msgstr "LZX ★ aktif sebagai default (hemat terbesar & aman). Game DirectStorage tetap bisa dikompres lewat konfirmasi 2-tap warna kuning yang aman."
+
+msgid "Pantau Laju (MiB/s), Estimasi ETA, CPU, Baca, dan Tulis secara live di halaman Antrean. Jika sedang bermain game di HDD, antrean disk itu ditunda otomatis & lompat ke drive lain."
+msgstr "Pantau Laju (MiB/s), Estimasi ETA, CPU, Baca, dan Tulis secara live di halaman Antrean. Jika sedang bermain game di HDD, antrean disk itu ditunda otomatis & lompat ke drive lain."
+
+msgid "Atur bahasa (ID/EN), tema Obsidian/Midnight/OLED/Light, notifikasi Windows, verifikasi anti-korup SHA-256, dan Auto-Update GitHub. Buka panduan kapan saja lewat tombol '?' di Sidebar."
+msgstr "Atur bahasa (ID/EN), tema Obsidian/Midnight/OLED/Light, notifikasi Windows, verifikasi anti-korup SHA-256, dan Auto-Update GitHub. Buka panduan kapan saja lewat tombol '?' di Sidebar."
+
+msgid "Interaktif · Klik target atau coba:"
+msgstr "Interaktif · Klik target atau coba:"
+
+msgid "Mulai →"
+msgstr "Mulai →"
+
+
+msgid "METODE & FILTER"
+msgstr "METODE & FILTER"
+
+msgid "DAFTAR GAME 1-KLIK"
+msgstr "DAFTAR GAME 1-KLIK"
+
+msgid "TOP BAR"
+msgstr "TOP BAR"
+
+msgid "MENU WORKSPACE"
+msgstr "MENU WORKSPACE"
+
+msgid "PENGATURAN"
+msgstr "PENGATURAN"
+
+msgid "Buka Antrean"
+msgstr "Buka Antrean"
+
+msgid "Lihat Dekompresi"
+msgstr "Lihat Dekompresi"
+
+msgid "✓ Membuka Antrean & Grafik Live"
+msgstr "✓ Membuka Antrean & Grafik Live"
+
+msgid "Ringkasan Penghematan & Cincin Efisiensi"
+msgstr "Ringkasan Penghematan & Cincin Efisiensi"
+
+msgid "Kompres 1-Klik Langsung dari Dashboard"
+msgstr "Kompres 1-Klik Langsung dari Dashboard"
+
+msgid "Ranking Game Terkompresi Terbesar"
+msgstr "Ranking Game Terkompresi Terbesar"
+
+msgid "Filter Instan Per Drive & Partisi"
+msgstr "Filter Instan Per Drive & Partisi"
+
+msgid "Pemilih Metode LZX ★ & Filter Non-Launcher"
+msgstr "Pemilih Metode LZX ★ & Filter Non-Launcher"
+
+msgid "Kompres Beruntun, Ikon Lokal & DirectStorage"
+msgstr "Kompres Beruntun, Ikon Lokal & DirectStorage"
+
+msgid "Folder Scan Kustom, Scan Ringan & Antrean"
+msgstr "Folder Scan Kustom, Scan Ringan & Antrean"
+
+msgid "Menu Workspace: Pembaruan, Dekompresi & Antrean"
+msgstr "Menu Workspace: Pembaruan, Dekompresi & Antrean"
+
+msgid "Proteksi Disk, Notifikasi Windows & Auto-Update"
+msgstr "Proteksi Disk, Notifikasi Windows & Auto-Update"
+
+msgid "Menampilkan total ruang yang sudah dibebaskan (lime), potensi tambahan LZX ★ (ungu), serta status live saat kompresi berjalan. Klik 'Kompres aman' untuk mengompres semua game non-DS sekaligus."
+msgstr "Menampilkan total ruang yang sudah dibebaskan (lime), potensi tambahan LZX ★ (ungu), serta status live saat kompresi berjalan. Klik 'Kompres aman' untuk mengompres semua game non-DS sekaligus."
+
+msgid "Menampilkan 3 game dengan potensi penghematan terbesar. Klik 'Kompres' langsung jalan di latar; klik 'Kompres ⚠' pada game DirectStorage untuk konfirmasi 2-ketuk yang aman."
+msgstr "Menampilkan 3 game dengan potensi penghematan terbesar. Klik 'Kompres' langsung jalan di latar; klik 'Kompres ⚠' pada game DirectStorage untuk konfirmasi 2-ketuk yang aman."
+
+msgid "Melihat game mana yang paling banyak menghemat penyimpanan beserta ukuran sebelum → sesudah. Tukar skala GB / % atau klik baris mana saja untuk membuka Detail & Pulihkan."
+msgstr "Melihat game mana yang paling banyak menghemat penyimpanan beserta ukuran sebelum → sesudah. Tukar skala GB / % atau klik baris mana saja untuk membuka Detail & Pulihkan."
+
+msgid "Menampilkan rasio ruang terpakai, potensi bergaris, dan hemat solid per drive. Klik salah satu baris drive untuk menyaring seluruh angka Dashboard & Library khusus drive tersebut."
+msgstr "Menampilkan rasio ruang terpakai, potensi bergaris, dan hemat solid per drive. Klik salah satu baris drive untuk menyaring seluruh angka Dashboard & Library khusus drive tersebut."
+
+msgid "LZX ★ adalah default & rekomendasi (hemat maksimal). Pilih 16K, 8K, 4K, atau Smart langsung di toolbar, lalu gunakan tab Non-Launcher untuk menyaring game luar launcher."
+msgstr "LZX ★ adalah default & rekomendasi (hemat maksimal). Pilih 16K, 8K, 4K, atau Smart langsung di toolbar, lalu gunakan tab Non-Launcher untuk menyaring game luar launcher."
+
+msgid "Klik 'Kompres' pada beberapa game sekaligus untuk masuk ke antrean dinamis tanpa pindah halaman. Game DirectStorage memakai konfirmasi 2-tap warna kuning yang aman dan bisa dipulihkan 1-klik."
+msgstr "Klik 'Kompres' pada beberapa game sekaligus untuk masuk ke antrean dinamis tanpa pindah halaman. Game DirectStorage memakai konfirmasi 2-tap warna kuning yang aman dan bisa dipulihkan 1-klik."
+
+msgid "Tombol 'Folder' memindai koleksi game Non-Launcher (otomatis memisahkan game vs aplikasi/media/installer). 'Scan' berjalan ringan di latar, dan pil status membuka Antrean & Grafik Live."
+msgstr "Tombol 'Folder' memindai koleksi game Non-Launcher (otomatis memisahkan game vs aplikasi/media/installer). 'Scan' berjalan ringan di latar, dan pil status membuka Antrean & Grafik Live."
+
+msgid "Gunakan 'Pembaruan' untuk 1-klik kompres ulang file pasca-update, 'Dekompresi' untuk memulihkan ukuran penuh, 'Antrean' untuk grafik CPU/Baca/Tulis live, dan 'Riwayat' untuk log & Uji 4 Metode."
+msgstr "Gunakan 'Pembaruan' untuk 1-klik kompres ulang file pasca-update, 'Dekompresi' untuk memulihkan ukuran penuh, 'Antrean' untuk grafik CPU/Baca/Tulis live, dan 'Riwayat' untuk log & Uji 4 Metode."
+
+msgid "Atur bahasa (ID/EN), proteksi HDD/partisi saat main game (+ opsi SSD), verifikasi anti-korup SHA-256, notifikasi Windows, tema, dan Auto-Update GitHub. Buka panduan kapan saja lewat '?' di Sidebar."
+msgstr "Atur bahasa (ID/EN), proteksi HDD/partisi saat main game (+ opsi SSD), verifikasi anti-korup SHA-256, notifikasi Windows, tema, dan Auto-Update GitHub. Buka panduan kapan saja lewat '?' di Sidebar."
+
+msgid "Coba klik tombol di dalam panel yang disorot ini — panel tetap aktif!"
+msgstr "Coba klik tombol di dalam panel yang disorot ini — panel tetap aktif!"
+
+msgid "Klik 'Kompres' atau klik baris game di panel ini untuk membuka detailnya."
+msgstr "Klik 'Kompres' atau klik baris game di panel ini untuk membuka detailnya."
+
+msgid "Tukar tampilan GB ↔ % atau klik game terkompresi di panel yang disorot."
+msgstr "Tukar tampilan GB ↔ % atau klik game terkompresi di panel yang disorot."
+
+msgid "Klik salah satu drive di panel ini untuk menyaring KPI secara instan."
+msgstr "Klik salah satu drive di panel ini untuk menyaring KPI secara instan."
+
+msgid "Coba ganti metode kompresi atau filter Non-Launcher langsung di toolbar."
+msgstr "Coba ganti metode kompresi atau filter Non-Launcher langsung di toolbar."
+
+msgid "Klik baris game untuk membuka Detail, atau klik Kompres untuk mulai 1-klik."
+msgstr "Klik baris game untuk membuka Detail, atau klik Kompres untuk mulai 1-klik."
+
+msgid "Klik 'Folder', 'Scan', atau pil status di bar atas yang disorot!"
+msgstr "Klik 'Folder', 'Scan', atau pil status di bar atas yang disorot!"
+
+msgid "Semua menu utama selalu mudah dijangkau dari sidebar kiri ini."
+msgstr "Semua menu utama selalu mudah dijangkau dari sidebar kiri ini."
+
+msgid "Coba pindah antar tab Pengaturan, atau klik '? Tutorial & Bantuan' kapan saja."
+msgstr "Coba pindah antar tab Pengaturan, atau klik '? Tutorial & Bantuan' kapan saja."
+
+msgid "PANDUAN RINGKAS"
+msgstr "PANDUAN RINGKAS"
+
+msgid "Mode sorot panel"
+msgstr "Mode sorot panel"
+
+msgid "Pilih Panel untuk Disorot Langsung"
+msgstr "Pilih Panel untuk Disorot Langsung"
+
+msgid "Sorot →"
+msgstr "Sorot →"
+
+msgid "Langkah sebelumnya"
+msgstr "Langkah sebelumnya"
+
+msgid "Hemat terbesar (~35–55%) · ideal SSD"
+msgstr "Hemat terbesar (~35–55%) · ideal SSD"
+
+msgid "Hemat besar & lebih cepat dari LZX"
+msgstr "Hemat besar & lebih cepat dari LZX"
+
+msgid "Seimbang · beban CPU ringan"
+msgstr "Seimbang · beban CPU ringan"
+
+msgid "Tercepat · beban CPU paling rendah"
+msgstr "Tercepat · beban CPU paling rendah"
+
+msgid "Pilih metode otomatis lewat sampel"
+msgstr "Pilih metode otomatis lewat sampel"
+
+msgid "LOG"
+msgstr "LOG"
+
+msgid "TINJAU BATCH"
+msgstr "TINJAU BATCH"
+
+msgid "PROSES AKTIF"
+msgstr "PROSES AKTIF"
+
+msgid "DITUNDA"
+msgstr "DITUNDA"
+
+msgid "DALAM ANTREAN"
+msgstr "DALAM ANTREAN"
+
+msgid "Drive offline atau folder tidak terjangkau"
+msgstr "Drive offline atau folder tidak terjangkau"
+
+msgid "ESTIMASI POTENSI"
+msgstr "ESTIMASI POTENSI"
+
+msgid "UKURAN DI DISK"
+msgstr "UKURAN DI DISK"
+
+msgid "Cakupan kompresi"
+msgstr "Cakupan kompresi"
+
+msgid "KANDIDAT"
+msgstr "KANDIDAT"
+
+msgid "FILE WOF"
+msgstr "FILE WOF"
+
+msgid "Terkompresi"
+msgstr "Terkompresi"
+
+msgid "Belum ada"
+msgstr "Belum ada"
+
+msgid "RUANG BEBAS"
+msgstr "RUANG BEBAS"
+
+msgid "Volume"
+msgstr "Volume"
+
+msgid "LOKASI FOLDER"
+msgstr "LOKASI FOLDER"
+
+msgid "Salin"
+msgstr "Salin"
+
+msgid "Explorer ↗"
+msgstr "Explorer ↗"
+
+msgid "Info"
+msgstr "Info"
+
+msgid "Aman bagi integritas file, namun pada sebagian game dapat sedikit menambah waktu muat. Bisa dipulihkan 1 klik lewat Dekompresi."
+msgstr "Aman bagi integritas file, namun pada sebagian game dapat sedikit menambah waktu muat. Bisa dipulihkan 1 klik lewat Dekompresi."
+
+msgid "Penggunaan saat bermain belum diverifikasi. Keberadaan DLL saja tidak membuktikan DirectStorage aktif saat bermain."
+msgstr "Penggunaan saat bermain belum diverifikasi. Keberadaan DLL saja tidak membuktikan DirectStorage aktif saat bermain."
+
+msgid "Referensi DirectStorage ↗"
+msgstr "Referensi DirectStorage ↗"
+
+msgid "Catatan pindai parsial"
+msgstr "Catatan pindai parsial"
+
+msgid "Lihat"
+msgstr "Lihat"
+
+msgid "AKTIVITAS TERAKHIR"
+msgstr "AKTIVITAS TERAKHIR"
+
+msgid "Belum ada riwayat kompresi untuk game ini."
+msgstr "Belum ada riwayat kompresi untuk game ini."
+
+msgid "Lihat Antrean"
+msgstr "Lihat Antrean"
+
+msgid "METODE KOMPRESI"
+msgstr "METODE KOMPRESI"
+
+msgid "Semua kandidat sudah terkompresi WOF"
+msgstr "Semua kandidat sudah terkompresi WOF"
+
+msgid "Tidak ada aksi kompresi atau pemulihan yang tersedia saat ini."
+msgstr "Tidak ada aksi kompresi atau pemulihan yang tersedia saat ini."

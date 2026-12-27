@@ -1,31 +1,218 @@
 import { Theme } from "theme.slint";
-import { Action, Hint, Label, Panel, Row } from "types.slint";
+import { Action, GameBadge, GameDetail, Hint, Label, MonoLabel, Panel, Row } from "types.slint";
 import { ScrollView } from "std-widgets.slint";
+
+component DrawerChip inherits Rectangle {
+    in property <string> text;
+    // 0 = neutral, 1 = lime, 2 = amber, 3 = red, 4 = purple, 5 = cyan
+    in property <int> tone: 0;
+    in property <bool> mono: false;
+
+    height: 22px;
+    border-radius: 6px;
+    border-width: 1px;
+    background: root.tone == 1 ? Theme.lime-badge
+        : root.tone == 2 ? Theme.warning-bg
+        : root.tone == 3 ? Theme.failed-bg
+        : root.tone == 4 ? Theme.purple-badge
+        : root.tone == 5 ? Theme.cyan-bg
+        : Theme.control;
+    border-color: root.tone == 1 ? Theme.accent-border
+        : root.tone == 2 ? Theme.warning-border
+        : root.tone == 3 ? Theme.failed
+        : root.tone == 4 ? Theme.purple-border
+        : root.tone == 5 ? Theme.cyan-border
+        : Theme.border;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+        Text {
+            vertical-alignment: center;
+            font-family: root.mono ? "Cascadia Mono" : "Segoe UI";
+            font-size: 11px;
+            font-weight: root.mono || root.tone > 0 ? 700 : 600;
+            color: root.tone == 1 ? Theme.accent
+                : root.tone == 2 ? Theme.warning
+                : root.tone == 3 ? Theme.failed
+                : root.tone == 4 ? Theme.purple
+                : root.tone == 5 ? Theme.cyan
+                : Theme.muted;
+            text: root.text;
+        }
+    }
+}
+
+component MiniAction inherits Rectangle {
+    in property <string> caption;
+    in property <bool> accent-cyan: false;
+    in property <bool> warning-tone: false;
+    in property <bool> subtle-ghost: false;
+    // 0 = none, 1 = down chevron, 2 = up chevron
+    in property <int> chevron: 0;
+    callback run();
+
+    height: 25px;
+    border-radius: 6px;
+    border-width: root.subtle-ghost ? 0px : 1px;
+    border-color: f.has-focus ? Theme.accent
+        : root.warning-tone ? Theme.warning-border
+        : root.accent-cyan ? Theme.cyan-border
+        : t.has-hover ? Theme.line
+        : Theme.border;
+    background: t.pressed ? Theme.pressed
+        : root.subtle-ghost ? (t.has-hover ? Theme.hover : transparent)
+        : t.has-hover ? Theme.hover
+        : Theme.control;
+    animate background, border-color {
+        duration: Theme.reduce || Theme.system-reduce ? 0ms : 130ms;
+    }
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        spacing: 5px;
+        alignment: center;
+        Text {
+            vertical-alignment: center;
+            font-size: 11px;
+            font-weight: 600;
+            color: t.pressed ? #ffffff
+                : root.warning-tone ? Theme.warning
+                : root.accent-cyan ? Theme.cyan
+                : root.subtle-ghost ? (t.has-hover ? Theme.text : Theme.muted)
+                : Theme.text;
+            text: root.caption;
+        }
+        if root.chevron != 0: Rectangle {
+            width: 8px;
+            height: 25px;
+            Path {
+                x: 0px;
+                y: 8.5px;
+                width: 8px;
+                height: 8px;
+                viewbox-width: 8;
+                viewbox-height: 8;
+                stroke-width: 1.4px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                stroke: t.pressed ? #ffffff
+                    : root.warning-tone ? Theme.warning
+                    : root.accent-cyan ? Theme.cyan
+                    : root.subtle-ghost ? (t.has-hover ? Theme.text : Theme.muted)
+                    : Theme.text;
+                commands: root.chevron == 2 ? "M 1.5 5.5 L 4 2.5 L 6.5 5.5" : "M 1.5 2.5 L 4 5.5 L 6.5 2.5";
+            }
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.caption;
+    accessible-action-default => { root.run(); }
+
+    f := FocusScope {
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.run();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    t := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.run(); }
+    }
+}
+
+component DrawerCloseButton inherits Rectangle {
+    in property <bool> disabled: false;
+    callback run();
+
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    border-width: f.has-focus ? 2px : 1px;
+    border-color: f.has-focus ? Theme.accent : t.has-hover ? Theme.line : Theme.border;
+    background: t.pressed ? Theme.pressed : t.has-hover ? Theme.hover : Theme.control;
+    opacity: root.disabled ? 0.45 : 1.0;
+    animate background, border-color {
+        duration: Theme.reduce || Theme.system-reduce ? 0ms : 130ms;
+    }
+
+    Path {
+        x: 9px;
+        y: 9px;
+        width: 12px;
+        height: 12px;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        stroke: t.pressed ? #ffffff : t.has-hover ? Theme.text : Theme.muted;
+        commands: "M 2 2 L 10 10 M 10 2 L 2 10";
+    }
+
+    accessible-role: button;
+    accessible-label: @tr("" => "Tutup");
+    accessible-action-default => {
+        if !root.disabled { root.run(); }
+    }
+
+    f := FocusScope {
+        enabled: !root.disabled;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.run();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    t := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: pointer;
+        clicked => { root.run(); }
+    }
+}
 
 export component DetailReviewDrawer inherits Rectangle {
     in property <string> heading: "";
     in property <string> detail: "";
     in property <string> message: "";
     in property <Row> chosen;
+    in property <GameDetail> game-detail;
     in property <[Row]> ds-candidates;
     in property <bool> busy: false;
     in property <bool> running: false;
     in property <bool> reviewing: false;
     in property <bool> finished: false;
+    in property <bool> still: false;
     in property <float> drawer-progress: 1.0;
     in property <string> active-job-id: "";
     in property <int> active-job-failed: 0;
     in property <bool> active-job-compress: false;
     in property <bool> is-log-detail: false;
-    in-out property <int> method: 2;
+    in-out property <int> method: 1;
     in-out property <bool> ds-batch-override: false;
     in-out property <bool> ds-help-open: false;
     in-out property <bool> shutdown-after: false;
 
+    callback set-method(int);
     callback review(string, int);
     callback review-override(string, int);
+    callback quick-compress(string, bool);
+    callback quick-restore(string);
     callback toggle-ds-game(string);
     callback open-folder(string);
+    callback copy-path(string);
+    callback open-url(string);
+    callback open-queue();
+    callback cancel-game(string);
     callback undo-job(string);
     callback retry-job(string);
     callback copy-detail();
@@ -33,10 +220,48 @@ export component DetailReviewDrawer inherits Rectangle {
     callback start();
     callback close();
 
-    background: #99000000;
+    private property <bool> is-game-mode:
+        root.game-detail.active
+        && !root.reviewing
+        && !root.running
+        && !root.finished
+        && root.active-job-id == ""
+        && !root.is-log-detail;
+    private property <bool> can-close: !(root.busy && !root.running && !root.finished);
+    private property <bool> ds-info-expanded: false;
+    private property <bool> issues-expanded: false;
+    private property <string> watched-game-key: root.game-detail.key;
+    changed watched-game-key => {
+        root.ds-info-expanded = false;
+        root.issues-expanded = false;
+        scroll.content-y = 0px;
+    }
+
+    private property <string> method-short-hint:
+        root.method == 1 ? @tr("" => "Hemat terbesar (~35–55%) · ideal SSD")
+        : root.method == 3 ? @tr("" => "Hemat besar & lebih cepat dari LZX")
+        : root.method == 2 ? @tr("" => "Seimbang · beban CPU ringan")
+        : root.method == 0 ? @tr("" => "Tercepat · beban CPU paling rendah")
+        : @tr("" => "Pilih metode otomatis lewat sampel");
+
+    // Smooth backdrop scrim fade synced with drawer slide (Slint hex format: #RRGGBBAA)
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.is-light ? #0f172a47 : #0000008c;
+        opacity: clamp(root.drawer-progress, 0.0, 1.0);
+        TouchArea {
+            clicked => {
+                if root.can-close {
+                    root.close();
+                }
+            }
+        }
+    }
+
     FocusScope {
         capture-key-pressed(e) => {
-            if e.text == Key.Escape && !root.busy {
+            if e.text == Key.Escape && root.can-close {
                 root.close();
                 return accept;
             }
@@ -46,247 +271,1188 @@ export component DetailReviewDrawer inherits Rectangle {
             return reject;
         }
     }
-    TouchArea {
-        clicked => {
-            if !root.busy {
-                root.close();
-            }
-        }
-    }
 
-    Panel {
-        x: parent.width - 440px + 20px * (1 - root.drawer-progress);
-        opacity: 0.75 + 0.25 * root.drawer-progress;
-        width: 440px;
+    drawer-panel := Panel {
+        width: min(452px, parent.width - 24px);
         height: parent.height;
+        x: parent.width - self.width + 48px * (1 - root.drawer-progress);
+        opacity: 0.45 + 0.55 * root.drawer-progress;
+        border-radius: 0px;
+        border-width: 0px;
+        background: Theme.panel;
+        drop-shadow-blur: 28px;
+        drop-shadow-offset-x: -6px;
+        drop-shadow-color: Theme.is-light ? #0f172a2e : #00000078;
         TouchArea {}
 
-        Label {
-            x: 24px;
-            y: 20px;
-            height: 36px;
-            width: 392px;
-            font-size: 20px;
-            font-weight: 600;
-            text: root.heading;
+        // Crisp 1px left edge definition separating drawer from scrim
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: 1px;
+            height: parent.height;
+            background: Theme.line;
         }
 
-        ScrollView {
-            x: 24px;
-            y: 64px;
-            width: 392px;
-            height: root.is-log-detail ? parent.height - 246px : parent.height - 344px;
-            content-width: 370px;
-            content-height: content-box.preferred-height;
+        VerticalLayout {
+            x: 1px;
+            y: 0px;
+            width: parent.width - 1px;
+            height: parent.height;
+            spacing: 0px;
 
-            content-box := VerticalLayout {
-                spacing: 12px;
-                desc := Label {
-                    width: 370px;
-                    vertical-alignment: top;
-                    wrap: word-wrap;
-                    text: root.message != "" ? root.message : root.detail;
-                }
+            // ============================================================
+            // ZONE 1: STICKY HEADER
+            // ============================================================
+            Rectangle {
+                vertical-stretch: 0;
+                background: Theme.panel;
 
-                // Per-game DirectStorage opt-in checkboxes for THIS batch only (h07_consent)
-                if root.ds-candidates.length > 0 && !root.running && root.active-job-id == "" && !root.is-log-detail: Panel {
-                    width: 370px;
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 6px;
-                        Hint {
-                            text: @tr("" => "Game berindikasi DirectStorage (lewati secara default · khusus batch ini)");
-                            wrap: word-wrap;
+                VerticalLayout {
+                    spacing: 0px;
+
+                    if root.is-game-mode: HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 16px;
+                        padding-top: 15px;
+                        padding-bottom: 13px;
+                        spacing: 12px;
+
+                        GameBadge {
+                            horizontal-stretch: 0;
+                            size: 44px;
+                            icon: root.game-detail.icon;
+                            has-icon: root.game-detail.has-icon;
+                            monogram: root.game-detail.monogram;
+                            tone: root.game-detail.monogram-tone;
                         }
-                        for dsg in root.ds-candidates: Action {
-                            height: 34px;
-                            selected: dsg.selected;
-                            busy: root.busy;
-                            caption: (dsg.selected ? "✓ " : "○ ") + dsg.name + "  ·  " + dsg.meta;
-                            run => { root.toggle-ds-game(dsg.key); }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 6px;
+
+                            Text {
+                                font-size: 16px;
+                                font-weight: 700;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                                text: root.game-detail.title != "" ? root.game-detail.title : root.heading;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: LayoutAlignment.start;
+
+                                if root.game-detail.platform != "": DrawerChip {
+                                    text: root.game-detail.platform;
+                                    tone: 0;
+                                }
+                                if root.game-detail.drive != "": DrawerChip {
+                                    text: root.game-detail.drive;
+                                    tone: 0;
+                                    mono: true;
+                                }
+                                if root.game-detail.health-label != "": DrawerChip {
+                                    text: root.game-detail.health-label;
+                                    tone: root.game-detail.health-tone;
+                                }
+                            }
+                        }
+
+                        DrawerCloseButton {
+                            horizontal-stretch: 0;
+                            disabled: !root.can-close;
+                            run => { root.close(); }
                         }
                     }
-                }
 
-                if root.ds-help-open: Panel {
-                    width: 370px;
-                    Hint {
-                        x: 12px;
-                        y: 10px;
-                        width: 346px;
-                        wrap: word-wrap;
-                        text: @tr("" => "Panduan DirectStorage\nDirectStorage adalah API pemuatan aset game, bukan metode kompresi disk WOF. Kehadiran dstorage.dll tidak membuktikan GPU decompression aktif.\n\nCara ukur pribadi: muat save game yang sama 2× sebelum kompresi (catat waktu muat kedua), kompres game, lalu muat save yang sama 2× lagi. Jika lebih lambat, pulihkan lewat Dekompresi.\nReferensi: https://github.com/microsoft/DirectStorage");
+                    if !root.is-game-mode: HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 16px;
+                        padding-top: 14px;
+                        padding-bottom: 12px;
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 5px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: LayoutAlignment.start;
+                                DrawerChip {
+                                    text: root.is-log-detail ? @tr("" => "LOG")
+                                        : root.active-job-id != "" ? @tr("" => "RIWAYAT")
+                                        : root.chosen.key == "__updates__" ? @tr("" => "PEMBARUAN")
+                                        : @tr("" => "TINJAU BATCH");
+                                    tone: root.is-log-detail ? 0
+                                        : root.active-job-id != "" ? 5
+                                        : root.chosen.key == "__updates__" ? 2
+                                        : 1;
+                                    mono: true;
+                                }
+                            }
+                            Text {
+                                font-size: 16.5px;
+                                font-weight: 700;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                                text: root.heading;
+                            }
+                        }
+
+                        DrawerCloseButton {
+                            disabled: !root.can-close;
+                            run => { root.close(); }
+                        }
                     }
+
+                    Rectangle { height: 1px; background: Theme.border; }
                 }
             }
-        }
 
-        // Method picker (available both before and INSIDE review for live switching — d02_preview & j02_smart)
-        if !root.running && !root.finished && root.active-job-id == "" && !root.is-log-detail: Rectangle {
-            y: parent.height - 268px;
-            height: 200px;
+            // ============================================================
+            // ZONE 2: FLEXIBLE SCROLLABLE BODY (auto-bounded, zero void)
+            // ============================================================
+            scroll := ScrollView {
+                vertical-stretch: 1;
+                min-height: 0px;
+                content-width: max(220px, self.width - 14px);
+                content-height: content-box.preferred-height;
 
-            for m[i] in ["4K", "LZX", "8K", "16K", "Smart"]: Action {
-                y: 0px;
-                x: 24px + i * 80px;
-                width: 74px;
-                height: 36px;
-                caption: m;
-                selected: root.method == i;
-                busy: root.busy;
-                run => {
-                    root.method = i;
-                    if root.reviewing {
-                        if root.ds-batch-override {
-                            root.review-override(root.chosen.key, i);
-                        } else {
-                            root.review(root.chosen.key, i);
+                content-box := VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: scroll.content-width;
+                    padding-left: 18px;
+                    padding-right: 10px;
+                    padding-top: 14px;
+                    padding-bottom: 16px;
+                    spacing: 10px;
+
+                    // ----------------------------------------------------
+                    // GAME INSPECTOR STRUCTURED CARDS
+                    // ----------------------------------------------------
+
+                    // Live Active / Queued Banner (when game is currently in LiveQueue)
+                    if root.is-game-mode && root.game-detail.job-state > 0: Rectangle {
+                        border-radius: 10px;
+                        border-width: 1px;
+                        background: root.game-detail.job-state == 4 ? Theme.warning-bg : Theme.accent-bg;
+                        border-color: root.game-detail.job-state == 4 ? Theme.warning-border : Theme.accent-border;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                MonoLabel {
+                                    font-size: 10.5px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.7px;
+                                    color: root.game-detail.job-state == 4 ? Theme.warning : Theme.accent;
+                                    text: root.game-detail.job-state == 2 ? @tr("" => "PROSES AKTIF")
+                                        : root.game-detail.job-state == 4 ? @tr("" => "DITUNDA")
+                                        : @tr("" => "DALAM ANTREAN");
+                                }
+                                if root.game-detail.job-state == 2: MonoLabel {
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: Theme.accent;
+                                    text: round(root.game-detail.job-progress * 100) + "%";
+                                }
+                            }
+
+                            Text {
+                                font-size: 12px;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                                text: root.game-detail.job-status-label;
+                            }
+
+                            if root.game-detail.job-state == 2: Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.track;
+                                clip: true;
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width * clamp(root.game-detail.job-progress, 0.0, 1.0);
+                                    height: parent.height;
+                                    border-radius: 3px;
+                                    background: Theme.accent;
+                                    animate width {
+                                        duration: root.still ? 0ms : 160ms;
+                                        easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-            }
 
-            // DirectStorage help & batch toggle (h06_detail & h07_consent)
-            if root.chosen.can-override || root.chosen.key == "" || root.chosen.key == "__updates__" || root.ds-candidates.length > 0: Rectangle {
-                y: 44px;
-                height: 36px;
-                Action {
-                    x: 24px;
-                    width: 170px;
-                    height: 34px;
-                    caption: root.ds-help-open ? @tr("" => "Tutup panduan DS") : @tr("" => "Pelajari lebih lanjut");
-                    run => { root.ds-help-open = !root.ds-help-open; }
-                }
-                Action {
-                    x: 202px;
-                    width: 214px;
-                    height: 34px;
-                    selected: root.ds-batch-override;
-                    caption: root.ds-batch-override ? @tr("" => "✓ Sertakan semua DS (batch ini)") : @tr("" => "Lewati DS (default aman)");
-                    busy: root.busy;
-                    run => {
-                        root.ds-batch-override = !root.ds-batch-override;
-                        if root.reviewing {
-                            if root.ds-batch-override {
-                                root.review-override(root.chosen.key, root.method);
-                            } else {
-                                root.review(root.chosen.key, root.method);
+                    // Offline / Block Reason Alert (when action is blocked)
+                    if root.is-game-mode && (root.game-detail.offline || root.game-detail.block-reason != ""): Rectangle {
+                        border-radius: 10px;
+                        border-width: 1px;
+                        background: Theme.failed-bg;
+                        border-color: Theme.failed;
+
+                        HorizontalLayout {
+                            padding: 11px;
+                            spacing: 8px;
+                            Text {
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.failed;
+                                text: "!";
+                                vertical-alignment: top;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                font-size: 12px;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                                text: root.game-detail.block-reason != ""
+                                    ? root.game-detail.block-reason
+                                    : @tr("" => "Drive offline atau folder tidak terjangkau");
+                            }
+                        }
+                    }
+
+                    // Post-Update Changed Files Banner (when managed game received launcher patch)
+                    if root.is-game-mode && root.game-detail.update-summary != "": Rectangle {
+                        border-radius: 10px;
+                        border-width: 1px;
+                        background: Theme.warning-bg;
+                        border-color: Theme.warning-border;
+
+                        VerticalLayout {
+                            padding: 11px;
+                            spacing: 3px;
+                            Text {
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.warning;
+                                wrap: word-wrap;
+                                text: "↻  " + root.game-detail.update-summary;
+                            }
+                            if root.game-detail.update-build != "": MonoLabel {
+                                font-size: 11px;
+                                color: Theme.muted;
+                                text: root.game-detail.update-build;
+                            }
+                        }
+                    }
+
+                    // CARD A: HERO STORAGE SUMMARY
+                    if root.is-game-mode: Rectangle {
+                        border-radius: 10px;
+                        border-width: 1px;
+                        background: Theme.canvas;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 11px;
+
+                            // Top 2-Column Headline KPI
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: space-between;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+                                    Text {
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.7px;
+                                        color: Theme.subtle;
+                                        text: root.game-detail.has-saved
+                                            ? @tr("" => "DIHEMAT")
+                                            : @tr("" => "ESTIMASI POTENSI");
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: LayoutAlignment.start;
+                                        MonoLabel {
+                                            font-size: 20px;
+                                            font-weight: 700;
+                                            color: root.game-detail.has-saved ? Theme.accent
+                                                : (root.game-detail.potential-label == "—" || root.game-detail.potential-label == "") ? Theme.subtle
+                                                : Theme.purple;
+                                            text: root.game-detail.has-saved
+                                                ? "−" + root.game-detail.saved-label
+                                                : (root.game-detail.potential-label != "" ? root.game-detail.potential-label : "—");
+                                        }
+                                        if root.game-detail.has-saved && root.game-detail.saved-pct-label != "": DrawerChip {
+                                            text: root.game-detail.saved-pct-label;
+                                            tone: 1;
+                                            mono: true;
+                                        }
+                                    }
+                                    if root.game-detail.has-saved && root.game-detail.potential-label != "" && root.game-detail.potential-label != "—": HorizontalLayout {
+                                        alignment: LayoutAlignment.start;
+                                        DrawerChip {
+                                            text: "+ " + root.game-detail.potential-label + " " + @tr("" => "potensi");
+                                            tone: 4;
+                                            mono: true;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 0;
+                                    spacing: 3px;
+                                    Text {
+                                        horizontal-alignment: right;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.7px;
+                                        color: Theme.subtle;
+                                        text: @tr("" => "UKURAN DI DISK");
+                                    }
+                                    MonoLabel {
+                                        horizontal-alignment: right;
+                                        font-size: 14.5px;
+                                        font-weight: 700;
+                                        color: Theme.text;
+                                        text: root.game-detail.allocated-label;
+                                    }
+                                    MonoLabel {
+                                        horizontal-alignment: right;
+                                        font-size: 11px;
+                                        color: Theme.muted;
+                                        text: @tr("" => "dari") + " " + root.game-detail.logical-label;
+                                    }
+                                }
+                            }
+
+                            // Coverage Progress Bar
+                            VerticalLayout {
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text {
+                                        font-size: 11.5px;
+                                        color: Theme.muted;
+                                        text: @tr("" => "Cakupan kompresi");
+                                    }
+                                    MonoLabel {
+                                        font-size: 11.5px;
+                                        font-weight: 700;
+                                        color: root.game-detail.coverage-ratio > 0.005 ? Theme.accent : Theme.muted;
+                                        text: root.game-detail.coverage-label;
+                                    }
+                                }
+                                Rectangle {
+                                    height: 7px;
+                                    border-radius: 3.5px;
+                                    background: Theme.track;
+                                    clip: true;
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 0px;
+                                        width: parent.width * clamp(root.game-detail.coverage-ratio, 0.0, 1.0);
+                                        height: parent.height;
+                                        border-radius: 3.5px;
+                                        background: Theme.accent;
+                                        animate width {
+                                            duration: root.still ? 0ms : 220ms;
+                                            easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border; }
+
+                            // 3-Column Sub-metrics Grid
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        font-size: 9.5px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                        color: Theme.subtle;
+                                        text: @tr("" => "KANDIDAT");
+                                    }
+                                    MonoLabel {
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        color: Theme.text;
+                                        text: root.game-detail.candidates-label;
+                                    }
+                                    MonoLabel {
+                                        font-size: 10.5px;
+                                        color: Theme.muted;
+                                        text: root.game-detail.candidates-size-label
+                                            + (root.game-detail.dense-note != "" ? " · " + root.game-detail.dense-note : "");
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        font-size: 9.5px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                        color: Theme.subtle;
+                                        text: @tr("" => "FILE WOF");
+                                    }
+                                    MonoLabel {
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        color: root.game-detail.wof-count > 0 ? Theme.cyan : Theme.text;
+                                        text: root.game-detail.wof-label;
+                                    }
+                                    Text {
+                                        font-size: 10.5px;
+                                        color: Theme.muted;
+                                        overflow: elide;
+                                        text: root.game-detail.wof-count > 0 ? @tr("" => "Terkompresi") : @tr("" => "Belum ada");
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        font-size: 9.5px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                        color: Theme.subtle;
+                                        text: @tr("" => "RUANG BEBAS");
+                                    }
+                                    MonoLabel {
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        color: root.game-detail.restore-low-space ? Theme.warning : Theme.text;
+                                        text: root.game-detail.drive-free-label;
+                                    }
+                                    Text {
+                                        font-size: 10.5px;
+                                        color: Theme.muted;
+                                        overflow: elide;
+                                        text: @tr("" => "Volume") + " " + root.game-detail.drive;
+                                    }
+                                }
+                            }
+
+                            if root.game-detail.restore-need-label != "": VerticalLayout {
+                                spacing: 8px;
+                                Rectangle { height: 1px; background: Theme.border; }
+                                Text {
+                                    font-size: 11px;
+                                    color: root.game-detail.restore-low-space ? Theme.warning : Theme.muted;
+                                    wrap: word-wrap;
+                                    text: (root.game-detail.restore-low-space ? "⚠  " : "ℹ  ") + root.game-detail.restore-need-label;
+                                }
+                            }
+                        }
+                    }
+
+                    // CARD B: FOLDER LOCATION (Clean path without \\?\ + inline Copy & Explorer)
+                    if root.is-game-mode: Rectangle {
+                        border-radius: 10px;
+                        border-width: 1px;
+                        background: Theme.canvas;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: LayoutAlignment.start;
+                                    Text {
+                                        vertical-alignment: center;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.7px;
+                                        color: Theme.subtle;
+                                        text: @tr("" => "LOKASI FOLDER");
+                                    }
+                                    if root.game-detail.engine != "": DrawerChip {
+                                        text: root.game-detail.engine;
+                                        tone: 0;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    MiniAction {
+                                        caption: @tr("" => "Salin");
+                                        run => { root.copy-path(root.game-detail.clean-path); }
+                                    }
+                                    MiniAction {
+                                        caption: @tr("" => "Explorer ↗");
+                                        run => { root.open-folder(root.game-detail.key); }
+                                    }
+                                }
+                            }
+
+                            Text {
+                                font-family: "Cascadia Mono";
+                                font-size: 11px;
+                                color: Theme.muted;
+                                wrap: char-wrap;
+                                text: root.game-detail.clean-path;
+                            }
+                        }
+                    }
+
+                    // CARD C: PROGRESSIVE DIRECTSTORAGE
+                    if root.is-game-mode: Rectangle {
+                        border-radius: 10px;
+                        border-width: 1px;
+                        background: root.game-detail.ds-level > 0 ? Theme.warning-bg : Theme.canvas;
+                        border-color: root.game-detail.ds-level > 0 ? Theme.warning-border : Theme.border;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: LayoutAlignment.start;
+                                    Text {
+                                        vertical-alignment: center;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        color: root.game-detail.ds-level > 0 ? Theme.warning : Theme.text;
+                                        text: root.game-detail.ds-level > 0 ? "⚠ DirectStorage" : "DirectStorage";
+                                    }
+                                    DrawerChip {
+                                        text: root.game-detail.ds-badge;
+                                        tone: root.game-detail.ds-level > 0 ? 2 : 0;
+                                        mono: true;
+                                    }
+                                }
+
+                                if root.game-detail.ds-level == 0: MiniAction {
+                                    subtle-ghost: true;
+                                    chevron: root.ds-info-expanded ? 2 : 1;
+                                    caption: root.ds-info-expanded ? @tr("" => "Tutup") : @tr("" => "Info");
+                                    run => { root.ds-info-expanded = !root.ds-info-expanded; }
+                                }
+                            }
+
+                            if root.game-detail.ds-level > 0 || root.ds-info-expanded: VerticalLayout {
+                                spacing: 7px;
+
+                                Text {
+                                    font-size: 11.5px;
+                                    color: root.game-detail.ds-level > 0 ? Theme.text : Theme.muted;
+                                    wrap: word-wrap;
+                                    text: root.game-detail.ds-evidence;
+                                }
+
+                                Text {
+                                    font-size: 11px;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                    text: root.game-detail.ds-level > 0
+                                        ? @tr("" => "Aman bagi integritas file, namun pada sebagian game dapat sedikit menambah waktu muat. Bisa dipulihkan 1 klik lewat Dekompresi.")
+                                        : @tr("" => "Penggunaan saat bermain belum diverifikasi. Keberadaan DLL saja tidak membuktikan DirectStorage aktif saat bermain.");
+                                }
+
+                                HorizontalLayout {
+                                    alignment: LayoutAlignment.start;
+                                    MiniAction {
+                                        accent-cyan: root.game-detail.ds-level == 0;
+                                        warning-tone: root.game-detail.ds-level > 0;
+                                        caption: @tr("" => "Referensi DirectStorage ↗");
+                                        run => {
+                                            root.open-url(root.game-detail.ds-url != ""
+                                                ? root.game-detail.ds-url
+                                                : "https://github.com/microsoft/DirectStorage");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // CARD D: PARTIAL SCAN ISSUES (collapsible, shown only when issues exist)
+                    if root.is-game-mode && root.game-detail.issue-count > 0: Rectangle {
+                        border-radius: 10px;
+                        border-width: 1px;
+                        background: Theme.canvas;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    vertical-alignment: center;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: Theme.warning;
+                                    text: @tr("" => "Catatan pindai parsial") + " (" + root.game-detail.issue-count + ")";
+                                }
+                                MiniAction {
+                                    subtle-ghost: true;
+                                    chevron: root.issues-expanded ? 2 : 1;
+                                    caption: root.issues-expanded ? @tr("" => "Tutup") : @tr("" => "Lihat");
+                                    run => { root.issues-expanded = !root.issues-expanded; }
+                                }
+                            }
+
+                            if root.issues-expanded: VerticalLayout {
+                                spacing: 6px;
+                                Rectangle { height: 1px; background: Theme.border; }
+                                Text {
+                                    font-family: "Cascadia Mono";
+                                    font-size: 11px;
+                                    color: Theme.muted;
+                                    wrap: char-wrap;
+                                    text: root.game-detail.issues-text;
+                                }
+                            }
+                        }
+                    }
+
+                    // CARD E: RECENT ACTIVITY
+                    if root.is-game-mode: Rectangle {
+                        border-radius: 10px;
+                        border-width: 1px;
+                        background: Theme.canvas;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 7px;
+
+                            Text {
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.7px;
+                                color: Theme.subtle;
+                                text: @tr("" => "AKTIVITAS TERAKHIR");
+                            }
+
+                            if root.game-detail.recent-jobs.length == 0: Text {
+                                font-size: 11.5px;
+                                color: Theme.subtle;
+                                wrap: word-wrap;
+                                text: @tr("" => "Belum ada riwayat kompresi untuk game ini.");
+                            }
+
+                            for job[idx] in root.game-detail.recent-jobs: VerticalLayout {
+                                spacing: 6px;
+                                if idx > 0: Rectangle { height: 1px; background: Theme.border; }
+                                Text {
+                                    font-family: "Cascadia Mono";
+                                    font-size: 11px;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                    text: job;
+                                }
+                            }
+                        }
+                    }
+
+                    // ----------------------------------------------------
+                    // NON-GAME MODES (Batch Review / Job History / Log)
+                    // ----------------------------------------------------
+                    if !root.is-game-mode: Rectangle {
+                        border-radius: 10px;
+                        border-width: 1px;
+                        background: Theme.canvas;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding: 13px;
+                            Text {
+                                font-family: root.is-log-detail || root.active-job-id != "" ? "Cascadia Mono" : "Segoe UI";
+                                font-size: root.is-log-detail ? 11.5px : 12.5px;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                                text: root.message != "" ? root.message : root.detail;
+                            }
+                        }
+                    }
+
+                    if !root.is-game-mode && root.ds-candidates.length > 0 && !root.running && root.active-job-id == "" && !root.is-log-detail: Rectangle {
+                        border-radius: 10px;
+                        border-width: 1px;
+                        background: Theme.canvas;
+                        border-color: Theme.warning-border;
+
+                        VerticalLayout {
+                            padding: 11px;
+                            spacing: 6px;
+                            Text {
+                                font-size: 11.5px;
+                                color: Theme.warning;
+                                wrap: word-wrap;
+                                text: @tr("" => "Game berindikasi DirectStorage (lewati secara default · khusus batch ini)");
+                            }
+                            for dsg in root.ds-candidates: Action {
+                                height: 32px;
+                                selected: dsg.selected;
+                                busy: root.busy;
+                                caption: (dsg.selected ? "✓ " : "○ ") + dsg.name + "  ·  " + dsg.meta;
+                                run => { root.toggle-ds-game(dsg.key); }
+                            }
+                        }
+                    }
+
+                    if !root.is-game-mode && root.ds-help-open: Rectangle {
+                        border-radius: 10px;
+                        border-width: 1px;
+                        background: Theme.warning-bg;
+                        border-color: Theme.warning-border;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            Text {
+                                font-size: 11.5px;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                                text: @tr("" => "Tentang DirectStorage:\nDirectStorage memuat tekstur game cepat ke GPU lewat dstorage.dll. Mengompres game ini tetap aman bagi file, tetapi pada sebagian game dapat sedikit menambah waktu muat. Jika terasa lebih lambat, pulihkan 1 klik lewat Dekompresi.");
                             }
                         }
                     }
                 }
             }
 
-            if !root.reviewing: Action {
-                x: 24px;
-                y: 88px;
-                width: 190px;
-                caption: root.chosen.can ? @tr("" => "Tinjau kompresi") : @tr("" => "Kompres (batch ini)");
-                primary: true;
-                busy: root.busy || (!root.chosen.can && !root.chosen.can-override);
-                run => {
-                    if root.chosen.can && !root.ds-batch-override {
-                        root.review(root.chosen.key, root.method);
-                    } else {
-                        root.review-override(root.chosen.key, root.method);
+            // ============================================================
+            // ZONE 3: STICKY ACTION DOCK
+            // ============================================================
+            Rectangle {
+                vertical-stretch: 0;
+                background: Theme.surface-2;
+
+                VerticalLayout {
+                    spacing: 0px;
+                    Rectangle { height: 1px; background: Theme.border; }
+
+                    // --- GAME INSPECTOR FOOTER ---
+                    if root.is-game-mode: VerticalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        padding-top: 12px;
+                        padding-bottom: 14px;
+                        spacing: 10px;
+
+                        // Case 1: Currently in queue / running
+                        if root.game-detail.job-state > 0: HorizontalLayout {
+                            spacing: 10px;
+                            Action {
+                                horizontal-stretch: 1.3;
+                                height: 36px;
+                                primary: true;
+                                caption: @tr("" => "Lihat Antrean");
+                                run => { root.open-queue(); }
+                            }
+                            if root.game-detail.job-state >= 2 && root.game-detail.job-state <= 4: Action {
+                                horizontal-stretch: 0.9;
+                                height: 36px;
+                                danger: true;
+                                caption: @tr("" => "Batalkan");
+                                run => { root.cancel-game(root.game-detail.key); }
+                            }
+                        }
+
+                        // Case 2: Compressible or DirectStorage override available
+                        if root.game-detail.job-state == 0 && (root.game-detail.can || root.game-detail.can-override): VerticalLayout {
+                            spacing: 10px;
+
+                            // Method Picker label + segmented capsule
+                            VerticalLayout {
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 8px;
+                                    Text {
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.7px;
+                                        color: Theme.subtle;
+                                        text: @tr("" => "METODE KOMPRESI");
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        horizontal-alignment: right;
+                                        font-size: 11px;
+                                        color: Theme.muted;
+                                        overflow: elide;
+                                        text: root.method-short-hint;
+                                    }
+                                }
+                                Rectangle {
+                                    height: 32px;
+                                    border-radius: 8px;
+                                    background: Theme.canvas;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+
+                                    HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 2px;
+                                        for m in [
+                                            { lbl: "LZX ★", id: 1 },
+                                            { lbl: "16K", id: 3 },
+                                            { lbl: "8K", id: 2 },
+                                            { lbl: "4K", id: 0 },
+                                            { lbl: "Smart", id: 4 }
+                                        ]: Rectangle {
+                                            horizontal-stretch: m.id == 1 ? 1.35 : 1.0;
+                                            border-radius: 6px;
+                                            background: root.method == m.id ? Theme.lime-nav : m-touch.has-hover ? Theme.card-hi : transparent;
+                                            animate background {
+                                                duration: root.still ? 0ms : 140ms;
+                                                easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
+                                            }
+                                            Text {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                font-family: "Cascadia Mono";
+                                                font-size: 11px;
+                                                font-weight: root.method == m.id ? 700 : 500;
+                                                color: root.method == m.id ? Theme.accent : Theme.muted;
+                                                text: m.lbl;
+                                            }
+                                            accessible-role: button;
+                                            accessible-label: m.lbl;
+                                            accessible-action-default => {
+                                                if !root.busy {
+                                                    root.method = m.id;
+                                                    root.set-method(m.id);
+                                                }
+                                            }
+                                            m-touch := TouchArea {
+                                                enabled: !root.busy;
+                                                mouse-cursor: pointer;
+                                                clicked => {
+                                                    root.method = m.id;
+                                                    root.set-method(m.id);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Primary + Secondary Action Row
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Action {
+                                    horizontal-stretch: 1.35;
+                                    height: 36px;
+                                    caption: root.game-detail.can
+                                        ? (root.game-detail.update-summary != "" ? @tr("" => "Kompres ulang") : @tr("" => "Kompres sekarang"))
+                                        : @tr("" => "Kompres ⚠ (DS)");
+                                    primary: root.game-detail.can;
+                                    warning-solid: root.game-detail.can-override;
+                                    busy: root.busy;
+                                    run => {
+                                        root.quick-compress(root.game-detail.key, root.game-detail.can-override);
+                                        root.close();
+                                    }
+                                }
+                                Action {
+                                    horizontal-stretch: 1.0;
+                                    height: 36px;
+                                    caption: @tr("" => "Pulihkan");
+                                    busy: root.busy || !root.game-detail.restore;
+                                    run => {
+                                        root.quick-restore(root.game-detail.key);
+                                        root.close();
+                                    }
+                                }
+                            }
+                        }
+
+                        // Case 3: Fully optimized (0 remaining candidates, can restore)
+                        if root.game-detail.job-state == 0 && !root.game-detail.can && !root.game-detail.can-override && root.game-detail.restore: VerticalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                height: 28px;
+                                border-radius: 7px;
+                                background: Theme.lime-badge;
+                                border-width: 1px;
+                                border-color: Theme.accent-border;
+                                Text {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    height: parent.height;
+                                    vertical-alignment: center;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    color: Theme.accent;
+                                    overflow: elide;
+                                    text: "✓  " + @tr("" => "Semua kandidat sudah terkompresi WOF");
+                                }
+                            }
+                            Action {
+                                height: 36px;
+                                caption: @tr("" => "Pulihkan (Dekompres)");
+                                busy: root.busy;
+                                run => {
+                                    root.quick-restore(root.game-detail.key);
+                                    root.close();
+                                }
+                            }
+                        }
+
+                        // Case 4: Unavailable / offline / nothing actionable
+                        if root.game-detail.job-state == 0 && !root.game-detail.can && !root.game-detail.can-override && !root.game-detail.restore: Text {
+                            horizontal-alignment: center;
+                            font-size: 11.5px;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                            text: @tr("" => "Tidak ada aksi kompresi atau pemulihan yang tersedia saat ini.");
+                        }
+                    }
+
+                    // --- BATCH / UPDATE REVIEW FOOTER ---
+                    if !root.is-game-mode && !root.running && !root.finished && root.active-job-id == "" && !root.is-log-detail: VerticalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        padding-top: 12px;
+                        padding-bottom: 14px;
+                        spacing: 9px;
+
+                        // Segmented Method Picker
+                        Rectangle {
+                            height: 32px;
+                            border-radius: 8px;
+                            background: Theme.canvas;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 2px;
+                                for item in [
+                                    { lbl: "LZX ★", id: 1 },
+                                    { lbl: "16K", id: 3 },
+                                    { lbl: "8K", id: 2 },
+                                    { lbl: "4K", id: 0 },
+                                    { lbl: "Smart", id: 4 }
+                                ]: Rectangle {
+                                    horizontal-stretch: item.id == 1 ? 1.35 : 1.0;
+                                    border-radius: 6px;
+                                    background: root.method == item.id ? Theme.lime-nav : bm-t.has-hover ? Theme.card-hi : transparent;
+                                    Text {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        font-family: "Cascadia Mono";
+                                        font-size: 11px;
+                                        font-weight: root.method == item.id ? 700 : 500;
+                                        color: root.method == item.id ? Theme.accent : Theme.muted;
+                                        text: item.lbl;
+                                    }
+                                    bm-t := TouchArea {
+                                        enabled: !root.busy;
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.method = item.id;
+                                            root.set-method(item.id);
+                                            if root.reviewing {
+                                                if root.ds-batch-override {
+                                                    root.review-override(root.chosen.key, item.id);
+                                                } else {
+                                                    root.review(root.chosen.key, item.id);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.chosen.can-override || root.chosen.key == "" || root.chosen.key == "__updates__" || root.ds-candidates.length > 0: HorizontalLayout {
+                            spacing: 8px;
+                            Action {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                caption: root.ds-help-open ? @tr("" => "Tutup info DS") : @tr("" => "Tentang DirectStorage");
+                                run => { root.ds-help-open = !root.ds-help-open; }
+                            }
+                            Action {
+                                horizontal-stretch: 1.25;
+                                height: 32px;
+                                warning: root.ds-batch-override;
+                                caption: root.ds-batch-override ? @tr("" => "✓ Sertakan semua DS") : @tr("" => "Lewati DS (default aman)");
+                                busy: root.busy;
+                                run => {
+                                    root.ds-batch-override = !root.ds-batch-override;
+                                    if root.reviewing {
+                                        if root.ds-batch-override {
+                                            root.review-override(root.chosen.key, root.method);
+                                        } else {
+                                            root.review(root.chosen.key, root.method);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.reviewing: Action {
+                            height: 34px;
+                            selected: root.shutdown-after;
+                            caption: (root.shutdown-after ? "✓ " : "○ ") + @tr("" => "Matikan PC setelah batch sukses (khusus batch ini)");
+                            run => { root.shutdown-after = !root.shutdown-after; }
+                        }
+
+                        if root.reviewing: HorizontalLayout {
+                            spacing: 10px;
+                            Action {
+                                horizontal-stretch: 0.7;
+                                height: 36px;
+                                caption: @tr("" => "Batal");
+                                busy: !root.can-close;
+                                run => { root.close(); }
+                            }
+                            Action {
+                                horizontal-stretch: 1.3;
+                                height: 36px;
+                                caption: @tr("" => "Setujui dan mulai");
+                                primary: true;
+                                busy: root.busy;
+                                run => { root.start(); }
+                            }
+                        }
+
+                        if !root.reviewing: HorizontalLayout {
+                            spacing: 10px;
+                            Action {
+                                horizontal-stretch: 1.2;
+                                height: 36px;
+                                caption: root.chosen.can ? @tr("" => "Kompres sekarang") : @tr("" => "Kompres ⚠ (DS)");
+                                primary: root.chosen.can;
+                                warning-solid: root.chosen.can-override;
+                                busy: root.busy || (!root.chosen.can && !root.chosen.can-override);
+                                run => {
+                                    if root.chosen.can && !root.ds-batch-override {
+                                        root.review(root.chosen.key, root.method);
+                                    } else {
+                                        root.review-override(root.chosen.key, root.method);
+                                    }
+                                }
+                            }
+                            Action {
+                                horizontal-stretch: 1.0;
+                                height: 36px;
+                                caption: @tr("" => "Pulihkan");
+                                busy: root.busy || !root.chosen.restore;
+                                run => { root.review(root.chosen.key, -1); }
+                            }
+                        }
+                    }
+
+                    // --- LOG DETAIL FOOTER ---
+                    if root.is-log-detail: HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        padding-top: 12px;
+                        padding-bottom: 14px;
+                        spacing: 10px;
+                        Action {
+                            horizontal-stretch: 1.1;
+                            height: 36px;
+                            primary: true;
+                            caption: @tr("" => "Salin detail ke clipboard");
+                            run => { root.copy-detail(); }
+                        }
+                        Action {
+                            horizontal-stretch: 1.0;
+                            height: 36px;
+                            caption: @tr("" => "Buka folder log");
+                            run => { root.open-logs-folder(); }
+                        }
+                    }
+
+                    // --- JOB HISTORY DETAIL FOOTER ---
+                    if !root.running && !root.reviewing && root.active-job-id != "": VerticalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        padding-top: 12px;
+                        padding-bottom: 14px;
+                        spacing: 8px;
+                        if root.active-job-failed > 0: Action {
+                            height: 36px;
+                            primary: true;
+                            caption: @tr("" => "Coba lagi berkas gagal") + " (" + root.active-job-failed + ")";
+                            busy: root.busy;
+                            run => { root.retry-job(root.active-job-id); }
+                        }
+                        if root.active-job-compress: Action {
+                            height: 36px;
+                            caption: @tr("" => "Pulihkan hasil kompresi ini");
+                            busy: root.busy;
+                            run => { root.undo-job(root.active-job-id); }
+                        }
+                        if root.active-job-failed == 0 && !root.active-job-compress: Action {
+                            height: 36px;
+                            caption: @tr("" => "Tutup");
+                            run => { root.close(); }
+                        }
+                    }
+
+                    if root.reviewing && root.active-job-id != "": HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        padding-top: 12px;
+                        padding-bottom: 14px;
+                        spacing: 10px;
+                        Action {
+                            horizontal-stretch: 0.7;
+                            height: 36px;
+                            caption: @tr("" => "Batal");
+                            busy: !root.can-close;
+                            run => { root.close(); }
+                        }
+                        Action {
+                            horizontal-stretch: 1.3;
+                            height: 36px;
+                            caption: @tr("" => "Setujui dan mulai");
+                            primary: true;
+                            busy: root.busy;
+                            run => { root.start(); }
+                        }
+                    }
+
+                    // Running / Finished review fallback close bar
+                    if !root.is-game-mode && !root.is-log-detail && root.active-job-id == "" && (root.running || root.finished): VerticalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        padding-top: 12px;
+                        padding-bottom: 14px;
+                        Action {
+                            height: 36px;
+                            caption: @tr("" => "Tutup");
+                            busy: !root.can-close;
+                            run => { root.close(); }
+                        }
                     }
                 }
             }
-            if !root.reviewing: Action {
-                x: 222px;
-                y: 88px;
-                width: 194px;
-                caption: @tr("" => "Tinjau dekompresi");
-                busy: root.busy || !root.chosen.restore;
-                run => { root.review(root.chosen.key, -1); }
-            }
-            if !root.reviewing && root.chosen.key != "" && root.chosen.key != "__updates__": Action {
-                x: 24px;
-                y: 138px;
-                width: 392px;
-                caption: @tr("" => "Buka folder di Explorer");
-                run => { root.open-folder(root.chosen.key); }
-            }
-            if root.reviewing: Action {
-                x: 24px;
-                y: 88px;
-                width: 392px;
-                height: 36px;
-                selected: root.shutdown-after;
-                caption: (root.shutdown-after ? "✓ " : "○ ") + @tr("" => "Matikan PC setelah batch sukses (khusus batch ini)");
-                run => { root.shutdown-after = !root.shutdown-after; }
-            }
-            if root.reviewing: Action {
-                x: 24px;
-                y: 138px;
-                width: 392px;
-                caption: @tr("" => "Setujui dan mulai");
-                primary: true;
-                busy: root.busy;
-                run => { root.start(); }
-            }
-        }
-
-        if root.is-log-detail: Rectangle {
-            y: parent.height - 170px;
-            height: 98px;
-            Action {
-                x: 24px;
-                y: 0px;
-                width: 392px;
-                primary: true;
-                caption: @tr("" => "Salin detail ke clipboard");
-                run => { root.copy-detail(); }
-            }
-            Action {
-                x: 24px;
-                y: 48px;
-                width: 392px;
-                caption: @tr("" => "Buka folder log di Explorer");
-                run => { root.open-logs-folder(); }
-            }
-        }
-
-        // Job history detail actions: Retry failed only (e02_details) & Undo compression (j12_undo)
-        if !root.running && !root.reviewing && root.active-job-id != "": Rectangle {
-            y: parent.height - 178px;
-            height: 108px;
-            if root.active-job-failed > 0: Action {
-                x: 24px;
-                y: 0px;
-                width: 392px;
-                primary: true;
-                caption: @tr("" => "Coba lagi berkas gagal") + " (" + root.active-job-failed + ")";
-                busy: root.busy;
-                run => { root.retry-job(root.active-job-id); }
-            }
-            if root.active-job-compress: Action {
-                x: 24px;
-                y: 48px;
-                width: 392px;
-                caption: @tr("" => "Pulihkan hasil kompresi ini");
-                busy: root.busy;
-                run => { root.undo-job(root.active-job-id); }
-            }
-        }
-
-        if root.reviewing && root.active-job-id != "": Action {
-            x: 24px;
-            y: parent.height - 120px;
-            width: 392px;
-            caption: @tr("" => "Setujui dan mulai");
-            primary: true;
-            busy: root.busy;
-            run => { root.start(); }
-        }
-
-        Action {
-            x: 24px;
-            y: parent.height - 62px;
-            width: 392px;
-            caption: root.reviewing ? @tr("" => "Batal") : @tr("" => "Tutup");
-            busy: root.busy && !root.running && !root.finished;
-            run => { root.close(); }
         }
     }
 }

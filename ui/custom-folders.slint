@@ -1,0 +1,325 @@
+import { Theme } from "theme.slint";
+import { Action, BadgePill, CustomFolderRow, DetectItemRow, Hint, Label, MonoLabel, Panel } from "types.slint";
+import { ListView } from "std-widgets.slint";
+
+export component CustomFoldersModal inherits Rectangle {
+    in property <[CustomFolderRow]> folders;
+    in property <[DetectItemRow]> items;
+    in property <bool> detect-strict: false;
+    in property <bool> auto-scan-non-launcher: true;
+    in property <bool> busy: false;
+    in property <bool> still: false;
+    in property <float> enter-progress: 1.0;
+    in-out property <int> tab: 0; // 0 = Terdeteksi Game, 1 = Perlu Tinjau, 2 = Dilewati / Bukan Game
+
+    callback add-folder();
+    callback remove-folder(string);
+    callback rescan-custom();
+    callback toggle-strict();
+    callback toggle-auto-non-launcher();
+    callback force-game(string);
+    callback ignore-folder(string);
+    callback close();
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #99000000;
+        opacity: clamp(root.enter-progress, 0.0, 1.0);
+        TouchArea {
+            clicked => { root.close(); }
+        }
+    }
+
+    FocusScope {
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.close();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Panel {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2 + 12px * (1 - root.enter-progress);
+        width: min(840px, parent.width - 48px);
+        height: min(636px, parent.height - 48px);
+        opacity: 0.45 + 0.55 * root.enter-progress;
+        background: Theme.panel;
+        border-color: Theme.accent-border;
+        drop-shadow-blur: 32px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: #aa000000;
+        TouchArea {}
+
+        // Header
+        Label {
+            x: 20px;
+            y: 14px;
+            height: 26px;
+            width: parent.width - 270px;
+            font-size: 17px;
+            font-weight: 700;
+            text: @tr("" => "Scan Non-Launcher & Folder Kustom");
+        }
+        Hint {
+            x: 20px;
+            y: 41px;
+            height: 18px;
+            width: parent.width - 270px;
+            font-size: 11.5px;
+            text: @tr("" => "Deteksi otomatis game portable/Non-Launcher — memisahkan aplikasi, media, & installer secara akurat.");
+        }
+        Action {
+            x: parent.width - 246px;
+            y: 15px;
+            width: 146px;
+            height: 34px;
+            primary: true;
+            busy: root.busy;
+            caption: @tr("" => "+ Tambah folder");
+            run => { root.add-folder(); }
+        }
+        Action {
+            x: parent.width - 92px;
+            y: 15px;
+            width: 72px;
+            height: 34px;
+            caption: @tr("" => "Tutup");
+            run => { root.close(); }
+        }
+
+        // Section 1: Auto-Scan Non-Launcher toggle + Configured Custom Folders
+        Rectangle {
+            x: 20px;
+            y: 70px;
+            width: parent.width - 40px;
+            height: 144px;
+            border-radius: 10px;
+            background: Theme.canvas;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            Hint {
+                x: 12px;
+                y: 9px;
+                height: 18px;
+                font-size: 10px;
+                font-weight: 700;
+                letter-spacing: 0.8px;
+                color: Theme.subtle;
+                text: @tr("" => "SUMBER NON-LAUNCHER") + " (" + root.folders.length + ")";
+            }
+            Action {
+                x: parent.width - 426px;
+                y: 5px;
+                width: 174px;
+                height: 26px;
+                selected: root.auto-scan-non-launcher;
+                caption: root.auto-scan-non-launcher ? @tr("" => "Auto-Scan: Aktif ★") : @tr("" => "Auto-Scan: Nonaktif");
+                run => { root.toggle-auto-non-launcher(); }
+            }
+            Action {
+                x: parent.width - 246px;
+                y: 5px;
+                width: 148px;
+                height: 26px;
+                selected: root.detect-strict;
+                caption: root.detect-strict ? @tr("" => "Filter: Ketat") : @tr("" => "Filter: Seimbang ★");
+                run => { root.toggle-strict(); }
+            }
+            Action {
+                x: parent.width - 92px;
+                y: 5px;
+                width: 82px;
+                height: 26px;
+                busy: root.busy;
+                caption: @tr("" => "Pindai");
+                run => { root.rescan-custom(); }
+            }
+
+            Rectangle { x: 12px; y: 36px; width: parent.width - 24px; height: 1px; background: Theme.border; }
+
+            if root.folders.length == 0: Hint {
+                x: 14px;
+                y: 48px;
+                width: parent.width - 28px;
+                height: 76px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                text: root.auto-scan-non-launcher
+                    ? @tr("" => "Auto-Scan aktif memeriksa folder umum (Games, PC Games, GOG Games, Non-Launcher) & Registry. Klik '+ Tambah folder' jika game disimpan di lokasi lain.")
+                    : @tr("" => "Belum ada folder scan kustom. Klik '+ Tambah folder' untuk memilih folder koleksi game (mis. D:\\Games) atau satu folder game Non-Launcher.");
+            }
+
+            if root.folders.length > 0: ListView {
+                x: 8px;
+                y: 42px;
+                width: parent.width - 16px;
+                height: 94px;
+                for f in root.folders: Rectangle {
+                    height: 36px;
+                    border-radius: 7px;
+                    background: fhov.has-hover ? Theme.card-hi : transparent;
+                    Label {
+                        x: 8px;
+                        width: parent.width - 230px;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        text: f.path;
+                    }
+                    MonoLabel {
+                        x: parent.width - 216px;
+                        width: 130px;
+                        horizontal-alignment: right;
+                        font-size: 11px;
+                        color: Theme.accent;
+                        text: f.games-count + " " + @tr("" => "game") + " · " + f.skipped-count + " " + @tr("" => "lewati");
+                    }
+                    if !f.label.is-empty: Action {
+                        x: parent.width - 78px;
+                        y: 4px;
+                        width: 72px;
+                        height: 28px;
+                        danger: true;
+                        caption: @tr("" => "Hapus");
+                        run => { root.remove-folder(f.path); }
+                    }
+                    fhov := TouchArea { x: 0px; width: parent.width - 84px; }
+                }
+            }
+        }
+
+        // Section 2: Segmented Classifier Results Tabs
+        Rectangle {
+            x: 20px;
+            y: 224px;
+            width: parent.width - 40px;
+            height: 34px;
+            border-radius: 8px;
+            background: Theme.canvas;
+            border-width: 1px;
+            border-color: Theme.border;
+            HorizontalLayout {
+                padding: 3px;
+                spacing: 4px;
+                for t[i] in [
+                    @tr("" => "✓ Terdeteksi Game"),
+                    @tr("" => "? Perlu Tinjau"),
+                    @tr("" => "✕ Bukan Game / Dilewati")
+                ]: Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 6px;
+                    background: root.tab == i ? Theme.lime-nav : th.has-hover ? Theme.card-hi : transparent;
+                    animate background { duration: root.still ? 0ms : 150ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        font-size: 12px;
+                        font-weight: root.tab == i ? 700 : 500;
+                        color: root.tab == i ? Theme.accent : Theme.muted;
+                        text: t;
+                    }
+                    th := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.tab = i; }
+                    }
+                }
+            }
+        }
+
+        // Results list
+        Rectangle {
+            x: 20px;
+            y: 266px;
+            width: parent.width - 40px;
+            height: parent.height - 284px;
+            border-radius: 10px;
+            background: Theme.canvas;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            if root.items.length == 0: Hint {
+                x: 18px;
+                y: 20px;
+                width: parent.width - 36px;
+                height: parent.height - 40px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                text: @tr("" => "Klik 'Pindai' atau '+ Tambah folder' untuk melihat hasil klasifikasi game Non-Launcher dan folder yang disaring.");
+            }
+
+            if root.items.length > 0: ListView {
+                x: 8px;
+                y: 8px;
+                width: parent.width - 16px;
+                height: parent.height - 16px;
+
+                for item[idx] in root.items: Rectangle {
+                    property <bool> show-row:
+                        (root.tab == 0 && item.is-game)
+                        || (root.tab == 1 && item.needs-review)
+                        || (root.tab == 2 && !item.is-game && !item.needs-review);
+                    height: show-row ? 62px : 0px;
+                    visible: show-row;
+                    clip: true;
+                    border-radius: 7px;
+                    background: ihov.has-hover ? Theme.card-hi
+                        : mod(idx, 2) == 1 ? Theme.zebra : transparent;
+                    animate background { duration: root.still ? 0ms : 130ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+
+                    BadgePill {
+                        x: 8px;
+                        y: 13px;
+                        width: 72px;
+                        tone: item.is-game ? 1 : item.needs-review ? 3 : 0;
+                        mono: false;
+                        text: item.kind;
+                    }
+
+                    Label {
+                        x: 90px;
+                        y: 8px;
+                        width: parent.width - 236px;
+                        height: 20px;
+                        font-size: 13px;
+                        font-weight: 600;
+                        text: item.name + (item.size-label != "" ? "   ·   " + item.size-label : "");
+                    }
+                    Hint {
+                        x: 90px;
+                        y: 30px;
+                        width: parent.width - 236px;
+                        height: 20px;
+                        font-size: 11px;
+                        color: item.is-game ? Theme.positive : item.needs-review ? Theme.warning : Theme.subtle;
+                        text: item.reason;
+                    }
+
+                    if !item.is-game: Action {
+                        x: parent.width - 134px;
+                        y: 15px;
+                        width: 126px;
+                        height: 30px;
+                        selected: item.needs-review;
+                        caption: @tr("" => "+ Jadikan game");
+                        run => { root.force-game(item.path); }
+                    }
+                    if item.is-game: Action {
+                        x: parent.width - 114px;
+                        y: 15px;
+                        width: 106px;
+                        height: 30px;
+                        caption: @tr("" => "Abaikan");
+                        run => { root.ignore-folder(item.path); }
+                    }
+                    ihov := TouchArea { x: 0px; width: parent.width - 140px; }
+                }
+            }
+        }
+    }
+}

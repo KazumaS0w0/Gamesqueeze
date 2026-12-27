@@ -19,6 +19,27 @@ export struct LogRow {
     detail: string,
 }
 
+export struct CustomFolderRow {
+    path: string,
+    label: string,
+    games-count: int,
+    skipped-count: int,
+}
+
+export struct DetectItemRow {
+    path: string,
+    name: string,
+    kind: string,
+    engine: string,
+    platform: string,
+    score: int,
+    size-label: string,
+    reason: string,
+    is-game: bool,
+    needs-review: bool,
+    forced: bool,
+}
+
 export struct Row {
     saved-label: string,
     estimate-label: string,
@@ -35,6 +56,22 @@ export struct Row {
     can-override: bool,
     restore: bool,
     selected: bool,
+    icon: image,
+    has-icon: bool,
+    monogram: string,
+    monogram-tone: int,
+    platform-label: string,
+    drive-label: string,
+    engine-label: string,
+    job-state: int,
+    job-progress: float,
+    job-action: int,
+    ds-confirm: bool,
+    pct-label: string,
+    before-label: string,
+    after-label: string,
+    drive-short-saved: string,
+    accent-kind: int,
 }
 
 export struct Tile {
@@ -45,23 +82,167 @@ export struct Tile {
     depth: float,
 }
 
+export struct GameDetail {
+    active: bool,
+    key: string,
+    title: string,
+    icon: image,
+    has-icon: bool,
+    monogram: string,
+    monogram-tone: int,
+    platform: string,
+    drive: string,
+    engine: string,
+    clean-path: string,
+    health-label: string,
+    // 0 = neutral (Tersedia), 1 = lime (Dioptimalkan), 2 = amber (Parsial/Update), 3 = red (Gagal/Tidak tersedia)
+    health-tone: int,
+    has-saved: bool,
+    saved-label: string,
+    saved-pct-label: string,
+    potential-label: string,
+    logical-label: string,
+    allocated-label: string,
+    coverage-ratio: float,
+    coverage-label: string,
+    candidates-label: string,
+    candidates-size-label: string,
+    dense-note: string,
+    wof-count: int,
+    wof-label: string,
+    drive-free-label: string,
+    restore-need-label: string,
+    restore-low-space: bool,
+    // 0 = Unknown, 1 = Indicated, 2 = Documented
+    ds-level: int,
+    ds-badge: string,
+    ds-evidence: string,
+    ds-url: string,
+    update-summary: string,
+    update-build: string,
+    block-reason: string,
+    offline: bool,
+    issue-count: int,
+    issues-text: string,
+    recent-jobs: [string],
+    can: bool,
+    can-override: bool,
+    restore: bool,
+    job-state: int,
+    job-progress: float,
+    job-status-label: string,
+}
+
 export component Label inherits Text {
     color: Theme.text;
-    font-size: 14px;
+    font-size: 13px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component MonoLabel inherits Text {
+    color: Theme.text;
+    font-family: "Cascadia Mono";
+    font-size: 12px;
     vertical-alignment: center;
     overflow: elide;
 }
 
 export component Hint inherits Label {
     color: Theme.muted;
-    font-size: 13px;
+    font-size: 12px;
 }
 
 export component Panel inherits Rectangle {
+    in property <bool> spotlight: false;
+    in property <string> spotlight-tag: "";
     background: Theme.panel;
     border-radius: 12px;
+    border-width: root.spotlight ? 2px : 1px;
+    border-color: root.spotlight ? Theme.accent : Theme.border;
+    animate background, border-color {
+        duration: Theme.reduce || Theme.system-reduce ? 0ms : 180ms;
+        easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
+    }
+}
+
+export component BadgePill inherits Rectangle {
+    in property <string> text;
+    // 0 = neutral, 1 = lime (saved), 2 = purple (potential), 3 = amber (warn/update), 4 = cyan (decompress), 5 = red (error)
+    in property <int> tone: 0;
+    in property <bool> mono: true;
+
+    height: 22px;
+    border-radius: 6px;
     border-width: 1px;
-    border-color: Theme.line;
+    background: root.tone == 1 ? Theme.lime-badge
+        : root.tone == 2 ? Theme.purple-badge
+        : root.tone == 3 ? Theme.warning-bg
+        : root.tone == 4 ? Theme.cyan-bg
+        : root.tone == 5 ? Theme.failed-bg
+        : Theme.control;
+    border-color: root.tone == 1 ? Theme.accent-border
+        : root.tone == 2 ? Theme.purple-border
+        : root.tone == 3 ? Theme.warning-border
+        : root.tone == 4 ? Theme.cyan-border
+        : root.tone == 5 ? Theme.failed
+        : Theme.line;
+
+    Text {
+        x: 7px;
+        width: parent.width - 14px;
+        height: parent.height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        font-family: root.mono ? "Cascadia Mono" : "Segoe UI";
+        font-size: 11px;
+        font-weight: 700;
+        overflow: elide;
+        color: root.tone == 1 ? Theme.accent
+            : root.tone == 2 ? Theme.purple
+            : root.tone == 3 ? Theme.warning
+            : root.tone == 4 ? Theme.cyan
+            : root.tone == 5 ? Theme.failed
+            : Theme.muted;
+        text: root.text;
+    }
+}
+
+export component GameBadge inherits Rectangle {
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <string> monogram: "GS";
+    in property <int> tone: 0;
+    in property <length> size: 36px;
+
+    width: root.size;
+    height: root.size;
+    border-radius: root.size <= 30px ? 7px : 8px;
+    clip: true;
+    border-width: 1px;
+    border-color: root.has-icon ? (Theme.is-light ? Theme.line : #ffffff1a) : Theme.line;
+    background: root.has-icon ? Theme.card-hi : Theme.control;
+
+    if root.has-icon: Image {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        source: root.icon;
+        image-fit: contain;
+    }
+
+    if !root.has-icon: Text {
+        width: parent.width;
+        height: parent.height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        font-family: "Cascadia Mono";
+        font-size: root.size <= 28px ? 10.5px : root.size <= 32px ? 11px : 11.5px;
+        font-weight: 700;
+        color: Theme.accent;
+        text: root.monogram != "" ? root.monogram : "GS";
+    }
 }
 
 export component Action inherits Rectangle {
@@ -69,41 +250,66 @@ export component Action inherits Rectangle {
     in property <string> caption;
     in property <bool> primary;
     in property <bool> selected;
+    in property <bool> warning;
+    in property <bool> warning-solid: false;
+    in property <bool> danger;
     in property <bool> busy;
     in property <bool> compact: false;
+    in property <bool> ghost: false;
     out property <bool> hovered: t.has-hover || f.has-focus;
     callback run();
 
-    height: 40px;
+    height: 34px;
     border-radius: 8px;
-    opacity: busy ? 0.72 : 1;
+    opacity: busy ? 0.55 : 1;
+    drop-shadow-blur: root.primary && !root.busy && !t.pressed ? (t.has-hover ? 18px : 11px) : 0px;
+    drop-shadow-offset-y: root.primary && !root.busy && !t.pressed ? 2px : 0px;
+    drop-shadow-color: root.primary ? Theme.accent-border : transparent;
     background: t.pressed ? Theme.pressed
         : primary ? (t.has-hover ? Theme.accent-hover : Theme.accent)
-        : selected ? Theme.selected
+        : warning-solid ? (t.has-hover ? Theme.warning-border : Theme.warning)
+        : warning ? (t.has-hover ? Theme.warning-border : Theme.warning-bg)
+        : danger ? Theme.failed-bg
+        : selected ? Theme.lime-nav
+        : ghost ? (t.has-hover ? Theme.panel : transparent)
         : t.has-hover ? Theme.hover
         : Theme.control;
-    animate background { duration: Theme.reduce || Theme.system-reduce ? 0ms : (t.pressed ? 70ms : 100ms); }
+    animate background, border-color, opacity, drop-shadow-blur {
+        duration: Theme.reduce || Theme.system-reduce ? 0ms : (t.pressed ? 85ms : 160ms);
+        easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
+    }
 
     if root.icon.width > 0: Image {
-        x: root.compact ? (parent.width - 18px) / 2 : 10px;
-        y: (parent.height - 18px) / 2;
-        width: 18px;
-        height: 18px;
+        x: root.compact ? (parent.width - 16px) / 2 : 10px;
+        y: (parent.height - 16px) / 2 + (t.pressed ? 1px : 0px);
+        width: 16px;
+        height: 16px;
         source: root.icon;
-        colorize: root.selected ? Theme.selected-text : Theme.muted;
+        colorize: root.selected ? Theme.selected-text
+            : root.primary ? Theme.on-accent
+            : root.warning ? Theme.warning
+            : t.has-hover ? Theme.text
+            : Theme.muted;
+        animate colorize { duration: Theme.reduce || Theme.system-reduce ? 0ms : 140ms; }
     }
 
     if !root.compact: Label {
-        x: root.icon.width > 0 ? 36px : 6px;
-        width: parent.width - self.x - 6px;
-        font-size: root.icon.width > 0 && parent.width < 150px ? 13px : 14px;
+        x: root.icon.width > 0 ? 33px : 8px;
+        y: t.pressed ? 1px : 0px;
+        width: parent.width - self.x - 8px;
+        height: parent.height;
+        font-size: root.icon.width > 0 && parent.width < 150px ? 12px : 12.5px;
         text: root.caption;
         horizontal-alignment: root.icon.width > 0 ? left : center;
         color: t.pressed ? #ffffff
             : root.primary ? Theme.on-accent
+            : root.warning-solid ? (Theme.is-light ? #ffffff : #141006)
+            : root.warning ? Theme.warning
+            : root.danger ? Theme.failed
             : root.selected ? Theme.selected-text
-            : Theme.text;
-        font-weight: 600;
+            : (root.ghost && !t.has-hover ? Theme.muted : Theme.text);
+        font-weight: root.primary || root.selected || root.warning || root.warning-solid ? 700 : 500;
+        animate color { duration: Theme.reduce || Theme.system-reduce ? 0ms : 140ms; }
     }
 
     accessible-role: button;
@@ -125,14 +331,124 @@ export component Action inherits Rectangle {
         }
     }
 
-    border-width: f.has-focus ? 2px : 0px;
-    border-color: Theme.accent;
+    border-width: f.has-focus ? 2px : (root.primary || root.warning-solid || root.ghost ? 0px : 1px);
+    border-color: f.has-focus ? Theme.accent
+        : root.warning ? Theme.warning-border
+        : root.danger ? Theme.failed
+        : root.selected ? Theme.accent-border
+        : t.has-hover ? Theme.line
+        : Theme.border;
 
     t := TouchArea {
         enabled: !root.busy;
         mouse-cursor: pointer;
         clicked => {
             root.run();
+        }
+    }
+}
+
+export component WindowCaptionButtons inherits Rectangle {
+    in property <bool> maximized: false;
+    callback minimize();
+    callback toggle-maximize();
+    callback close();
+
+    width: 120px;
+    height: 52px;
+
+    // Minimize
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 40px;
+        height: parent.height;
+        background: min-t.pressed ? Theme.control : min-t.has-hover ? Theme.hover : transparent;
+        animate background { duration: Theme.reduce || Theme.system-reduce ? 0ms : 120ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+        Path {
+            x: 15px;
+            y: 25px;
+            width: 10px;
+            height: 2px;
+            viewbox-width: 10;
+            viewbox-height: 2;
+            stroke-width: 1.2px;
+            stroke: min-t.has-hover ? Theme.text : Theme.muted;
+            commands: "M 0 1 L 10 1";
+        }
+        accessible-role: button;
+        accessible-label: @tr("" => "Perkecil");
+        accessible-action-default => { root.minimize(); }
+        min-t := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.minimize(); }
+        }
+    }
+
+    // Maximize / Restore
+    Rectangle {
+        x: 40px;
+        y: 0px;
+        width: 40px;
+        height: parent.height;
+        background: max-t.pressed ? Theme.control : max-t.has-hover ? Theme.hover : transparent;
+        animate background { duration: Theme.reduce || Theme.system-reduce ? 0ms : 120ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+        if !root.maximized: Path {
+            x: 15px;
+            y: 21px;
+            width: 10px;
+            height: 10px;
+            viewbox-width: 10;
+            viewbox-height: 10;
+            stroke-width: 1.15px;
+            stroke: max-t.has-hover ? Theme.text : Theme.muted;
+            commands: "M 1 1 L 9 1 L 9 9 L 1 9 Z";
+        }
+        if root.maximized: Path {
+            x: 15px;
+            y: 21px;
+            width: 10px;
+            height: 10px;
+            viewbox-width: 10;
+            viewbox-height: 10;
+            stroke-width: 1.15px;
+            stroke: max-t.has-hover ? Theme.text : Theme.muted;
+            commands: "M 1 3 L 7 3 L 7 9 L 1 9 Z M 3 3 L 3 1 L 9 1 L 9 7 L 7 7";
+        }
+        accessible-role: button;
+        accessible-label: root.maximized ? @tr("" => "Pulihkan") : @tr("" => "Perbesar");
+        accessible-action-default => { root.toggle-maximize(); }
+        max-t := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.toggle-maximize(); }
+        }
+    }
+
+    // Close (Windows 11 crimson hover)
+    Rectangle {
+        x: 80px;
+        y: 0px;
+        width: 40px;
+        height: parent.height;
+        background: cls-t.pressed ? #a32116 : cls-t.has-hover ? #c42b1c : transparent;
+        animate background { duration: Theme.reduce || Theme.system-reduce ? 0ms : 120ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+        Path {
+            x: 15px;
+            y: 21px;
+            width: 10px;
+            height: 10px;
+            viewbox-width: 10;
+            viewbox-height: 10;
+            stroke-width: 1.25px;
+            stroke: (cls-t.has-hover || cls-t.pressed) ? #ffffff : Theme.muted;
+            commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+        }
+        accessible-role: button;
+        accessible-label: @tr("" => "Tutup");
+        accessible-action-default => { root.close(); }
+        cls-t := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.close(); }
         }
     }
 }

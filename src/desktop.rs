@@ -212,12 +212,42 @@ fn system_reduce() -> bool {
 fn e03_settings() {
     let mut db = rusqlite::Connection::open_in_memory().unwrap();
     crate::store::migrate(&mut db).unwrap();
-    assert_eq!(default_method(&db, None).unwrap(), 2);
-    default_method(&db, Some(1)).unwrap();
     assert_eq!(default_method(&db, None).unwrap(), 1);
+    default_method(&db, Some(2)).unwrap();
+    assert_eq!(default_method(&db, None).unwrap(), 2);
+    default_method(&db, Some(4)).unwrap();
+    assert_eq!(default_method(&db, None).unwrap(), 4);
     assert!(pref(&db, "scan_on_open", true, None).unwrap());
     pref(&db, "scan_on_open", true, Some(false)).unwrap();
     assert!(!pref(&db, "scan_on_open", true, None).unwrap());
+}
+
+pub fn open_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let allowed = trimmed.starts_with(crate::self_update::REPO_URL)
+        || trimmed.starts_with("https://github.com/microsoft/DirectStorage");
+    if !allowed {
+        return false;
+    }
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = trimmed.encode_utf16().chain([0]).collect();
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (res as isize) > 32
 }
 
 pub fn should_notify(enabled: bool, worker_mode: i32) -> bool {
@@ -565,20 +595,20 @@ fn motion_mode(db: &rusqlite::Connection, update: Option<i32>) -> rusqlite::Resu
 }
 
 fn default_method(db: &rusqlite::Connection, update: Option<i32>) -> rusqlite::Result<i32> {
-    if let Some(m @ 0..=3) = update {
+    if let Some(m @ 0..=4) = update {
         db.execute(
             "INSERT OR REPLACE INTO settings(key,value) VALUES('default_method',?)",
             [m.to_string()],
         )?;
     }
     db.query_row(
-        "SELECT coalesce((SELECT value FROM settings WHERE key='default_method'),'2')",
+        "SELECT coalesce((SELECT value FROM settings WHERE key='default_method'),'1')",
         [],
         |r| {
             Ok(r.get::<_, String>(0)?
                 .parse::<i32>()
-                .unwrap_or(2)
-                .clamp(0, 3))
+                .unwrap_or(1)
+                .clamp(0, 4))
         },
     )
 }
@@ -600,10 +630,12 @@ fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::erro
         &db,
         update.filter(|i| (3..=6).contains(i)).map(|i| i - 3),
     )?);
-    ui.set_method(default_method(
-        &db,
-        update.filter(|i| (12..=15).contains(i)).map(|i| i - 12),
-    )?);
+    let method_upd = if update == Some(28) {
+        Some(4)
+    } else {
+        update.filter(|i| (12..=15).contains(i)).map(|i| i - 12)
+    };
+    ui.set_method(default_method(&db, method_upd)?);
     ui.set_scan_on_open(pref(
         &db,
         "scan_on_open",
@@ -619,9 +651,70 @@ fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::erro
     ui.set_notify_done(pref(
         &db,
         "notify_done",
-        false,
+        true,
         (update == Some(19)).then(|| !ui.get_notify_done()),
     )?);
+    ui.set_skip_media(pref(
+        &db,
+        "skip_precompressed_media",
+        true,
+        (update == Some(29)).then(|| !ui.get_skip_media()),
+    )?);
+    ui.set_detect_strict(pref(
+        &db,
+        "detect_strict",
+        false,
+        (update == Some(30)).then(|| !ui.get_detect_strict()),
+    )?);
+    ui.set_defer_busy_ssd(pref(
+        &db,
+        "defer_busy_ssd",
+        false,
+        (update == Some(31)).then(|| !ui.get_defer_busy_ssd()),
+    )?);
+    ui.set_verify_full(pref(
+        &db,
+        "verify_full",
+        false,
+        (update == Some(32)).then(|| !ui.get_verify_full()),
+    )?);
+    ui.set_auto_update(pref(
+        &db,
+        "auto_update",
+        true,
+        (update == Some(33)).then(|| !ui.get_auto_update()),
+    )?);
+    ui.set_auto_scan_non_launcher(pref(
+        &db,
+        "auto_scan_non_launcher",
+        true,
+        (update == Some(37)).then(|| !ui.get_auto_scan_non_launcher()),
+    )?);
+    ui.set_tutorial_dismissed(pref(
+        &db,
+        "tutorial_dismissed",
+        false,
+        match update {
+            Some(34) => Some(true),
+            Some(35) => Some(false),
+            _ => None,
+        },
+    )?);
+    if update == Some(36) {
+        let en = ui.get_lang_code().eq_ignore_ascii_case("en");
+        notify_balloon(
+            if en {
+                "GameSqueeze · Notification Test"
+            } else {
+                "GameSqueeze · Uji Notifikasi"
+            },
+            if en {
+                "Cyber Frontier 2099: saved 20.0 GiB (29%) · 68.0 → 48.0 GiB · LZX · Integrity verified ✓"
+            } else {
+                "Cyber Frontier 2099: hemat 20,0 GiB (29%) · 68,0 → 48,0 GiB · LZX · Integritas terverifikasi ✓"
+            },
+        );
+    }
     let current_lang = db
         .query_row("SELECT value FROM settings WHERE key='lang'", [], |r| {
             r.get::<_, String>(0)
@@ -648,6 +741,7 @@ fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::erro
     if update == Some(20) {
         ui.invoke_status();
         ui.invoke_refresh();
+        ui.invoke_refresh_locale();
     }
     let mut sched = crate::schedule::load_rule(&db);
     let mut sched_changed = false;
@@ -709,7 +803,10 @@ fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::erro
 }
 fn sync(ui: &AppWindow, update: Option<i32>) {
     match settings(ui, update) {
-        Ok(()) => ui.set_problem("".into()),
+        Ok(()) => {
+            ui.set_problem("".into());
+            apply_window_chrome(ui);
+        }
         Err(e) => {
             crate::applog::error(
                 crate::applog::Category::App,
@@ -790,7 +887,225 @@ fn window_bounds(
     }))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NormalBounds {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+fn system_prefers_light() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
+        .map(|v| v != 0)
+        .unwrap_or(false)
+}
+
+fn dwm_border_colorref(theme_mode: i32) -> u32 {
+    let is_light = theme_mode == 3 || (theme_mode == 4 && system_prefers_light());
+    if is_light {
+        0x00e2_d2c7 // #c7d2e2 (BGR)
+    } else {
+        match theme_mode {
+            1 => 0x004f_3a2d, // Midnight #2d3a4f
+            2 => 0x0038_2d26, // OLED #262d38
+            _ => 0x003d_3128, // Obsidian #28313d
+        }
+    }
+}
+
+fn window_hwnd(ui: &AppWindow) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use slint::winit_030::{
+        WinitWindowAccessor,
+        winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    };
+    let mut out = None;
+    let _ = ui.window().with_winit_window(|w| {
+        if let Ok(handle) = w.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            out = Some(win32.hwnd.get() as windows_sys::Win32::Foundation::HWND);
+        }
+    });
+    out
+}
+
+/// Apply Windows 11 rounded corners and theme-matched hairline border via DWM
+/// (safely ignored on Windows 10 where these attributes are unavailable).
+pub fn apply_window_chrome(ui: &AppWindow) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+        DwmSetWindowAttribute,
+    };
+    let Some(hwnd) = window_hwnd(ui) else {
+        return;
+    };
+    let corner: u32 = if ui.get_window_maximized() {
+        DWMWCP_DONOTROUND as u32
+    } else {
+        DWMWCP_ROUND as u32
+    };
+    let border: u32 = dwm_border_colorref(ui.get_theme());
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&raw const corner).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            (&raw const border).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+fn monitor_work_area(hwnd: Option<windows_sys::Win32::Foundation::HWND>) -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    if let Some(h) = hwnd {
+        let hmon = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) };
+        if !hmon.is_null() {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..unsafe { std::mem::zeroed() }
+            };
+            if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0
+                && info.rcWork.right > info.rcWork.left
+                && info.rcWork.bottom > info.rcWork.top
+            {
+                return (
+                    info.rcWork.left,
+                    info.rcWork.top,
+                    info.rcWork.right,
+                    info.rcWork.bottom,
+                );
+            }
+        }
+    }
+    work_area()
+}
+
+fn restore_drag_origin(
+    cursor: (i32, i32),
+    ratio_x: f32,
+    normal: NormalBounds,
+    scale: f32,
+    work: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let clamped_ratio = ratio_x.clamp(0.12, 0.88);
+    let w = normal.width as i32;
+    let h = normal.height as i32;
+    let raw_x = cursor.0 - (w as f32 * clamped_ratio).round() as i32;
+    let raw_y = cursor.1 - (26.0 * scale.max(0.5)).round() as i32;
+    let max_x = (work.2 - w).max(work.0);
+    let max_y = (work.3 - h).max(work.1);
+    (raw_x.clamp(work.0, max_x), raw_y.clamp(work.1, max_y))
+}
+
+#[test]
+fn maximize_work_area_math() {
+    let work = (1920, 0, 3840, 1040); // Secondary monitor with 40px bottom taskbar
+    let normal = NormalBounds {
+        x: 2100,
+        y: 120,
+        width: 1240,
+        height: 800,
+    };
+    let (rx, ry) = restore_drag_origin((2880, 20), 0.5, normal, 1.0, work);
+    assert_eq!(rx, 2260);
+    assert_eq!(ry, 0);
+    let (rx_left, _) = restore_drag_origin((1925, 18), 0.0, normal, 1.0, work);
+    assert_eq!(rx_left, 1920);
+    assert_eq!(dwm_border_colorref(0), 0x003d_3128);
+    assert_eq!(dwm_border_colorref(3), 0x00e2_d2c7);
+}
+
+fn toggle_maximize(ui: &AppWindow, saved: &std::cell::Cell<Option<NormalBounds>>) {
+    let hwnd = window_hwnd(ui);
+    let work = monitor_work_area(hwnd);
+    if !ui.get_window_maximized() {
+        let pos = ui.window().position();
+        let size = ui.window().size();
+        if size.width >= 800 && size.height >= 540 {
+            saved.set(Some(NormalBounds {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+            }));
+        }
+        let w = (work.2 - work.0).max(800) as u32;
+        let h = (work.3 - work.1).max(540) as u32;
+        ui.set_window_maximized(true);
+        ui.window()
+            .set_position(slint::PhysicalPosition::new(work.0, work.1));
+        ui.window().set_size(slint::PhysicalSize::new(w, h));
+    } else {
+        let scale = ui.window().scale_factor().max(0.5);
+        let fallback = NormalBounds {
+            x: work.0 + ((work.2 - work.0) - (1240.0 * scale) as i32).max(0) / 2,
+            y: work.1 + ((work.3 - work.1) - (800.0 * scale) as i32).max(0) / 2,
+            width: (1240.0 * scale).round() as u32,
+            height: (800.0 * scale).round() as u32,
+        };
+        let nb = saved.get().unwrap_or(fallback);
+        let (cx, cy, cw, ch) = clamp_bounds(nb.x, nb.y, nb.width as i32, nb.height as i32, work);
+        ui.set_window_maximized(false);
+        ui.window()
+            .set_size(slint::PhysicalSize::new(cw as u32, ch as u32));
+        ui.window()
+            .set_position(slint::PhysicalPosition::new(cx, cy));
+    }
+    apply_window_chrome(ui);
+}
+
+fn drag_frameless_window(
+    ui: &AppWindow,
+    cursor_ratio_x: f32,
+    saved: &std::cell::Cell<Option<NormalBounds>>,
+) {
+    use slint::winit_030::WinitWindowAccessor;
+    use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    if ui.get_window_maximized() {
+        let hwnd = window_hwnd(ui);
+        let work = monitor_work_area(hwnd);
+        let scale = ui.window().scale_factor().max(0.5);
+        let fallback = NormalBounds {
+            x: work.0,
+            y: work.1,
+            width: (1240.0 * scale).round() as u32,
+            height: (800.0 * scale).round() as u32,
+        };
+        let nb = saved.get().unwrap_or(fallback);
+        let mut pt = POINT::default();
+        let cursor = if unsafe { GetCursorPos(&mut pt) } != 0 {
+            (pt.x, pt.y)
+        } else {
+            (work.0 + (work.2 - work.0) / 2, work.1 + 26)
+        };
+        let (rx, ry) = restore_drag_origin(cursor, cursor_ratio_x, nb, scale, work);
+        ui.set_window_maximized(false);
+        ui.window()
+            .set_size(slint::PhysicalSize::new(nb.width, nb.height));
+        ui.window()
+            .set_position(slint::PhysicalPosition::new(rx, ry));
+        apply_window_chrome(ui);
+    }
+    let _ = ui.window().with_winit_window(|w| {
+        let _ = w.drag_window();
+    });
+}
+
 fn save_window_bounds(u: &AppWindow) {
+    if u.get_window_maximized() {
+        return;
+    }
     let pos = u.window().position();
     let size = u.window().size();
     let scale = u.window().scale_factor().max(0.5);
@@ -802,6 +1117,37 @@ fn save_window_bounds(u: &AppWindow) {
     {
         let _ = window_bounds(&db, Some((pos.x, pos.y, w, h)));
     }
+}
+
+fn request_window_close(u: &AppWindow, hide_now: bool) -> CloseRequestResponse {
+    save_window_bounds(u);
+    if u.get_supported() && u.get_minimize() {
+        u.set_in_tray(true);
+        if let Ok(db) = store::connect()
+            && !pref(&db, "first_tray_hint", false, None).unwrap_or(true)
+        {
+            let _ = pref(&db, "first_tray_hint", false, Some(true));
+            let en = u.get_lang_code().eq_ignore_ascii_case("en");
+            notify_balloon(
+                if en {
+                    "GameSqueeze is running in the system tray"
+                } else {
+                    "GameSqueeze berjalan di system tray"
+                },
+                if en {
+                    "Click the tray icon to reopen, or right-click → Quit to exit."
+                } else {
+                    "Klik ikon tray untuk membuka kembali, atau klik kanan → Keluar untuk menutup."
+                },
+            );
+        }
+        if hide_now {
+            let _ = u.hide();
+        }
+        return CloseRequestResponse::HideWindow;
+    }
+    exit(u);
+    CloseRequestResponse::KeepWindowShown
 }
 
 fn exit(u: &AppWindow) {
@@ -935,6 +1281,7 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
                 w.set_minimized(false);
                 w.focus_window();
             });
+            apply_window_chrome(&u);
             if first.replace(false) {
                 u.invoke_load_cache();
                 if u.get_scan_on_open() {
@@ -949,6 +1296,43 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
             sync(&u, Some(id))
         }
     });
+    let normal_bounds = std::rc::Rc::new(std::cell::Cell::new(None::<NormalBounds>));
+    {
+        let weak_drag = ui.as_weak();
+        let nb_drag = normal_bounds.clone();
+        ui.on_window_drag(move |ratio_x| {
+            if let Some(u) = weak_drag.upgrade() {
+                drag_frameless_window(&u, ratio_x, &nb_drag);
+            }
+        });
+    }
+    {
+        let weak_max = ui.as_weak();
+        let nb_max = normal_bounds.clone();
+        ui.on_window_toggle_maximize(move || {
+            if let Some(u) = weak_max.upgrade() {
+                toggle_maximize(&u, &nb_max);
+            }
+        });
+    }
+    {
+        let weak_min = ui.as_weak();
+        ui.on_window_minimize(move || {
+            if let Some(u) = weak_min.upgrade() {
+                u.set_win_minimized(true);
+                u.window().set_minimized(true);
+                let _ = u.window().with_winit_window(|w| w.set_minimized(true));
+            }
+        });
+    }
+    {
+        let weak_cls = ui.as_weak();
+        ui.on_window_close(move || {
+            if let Some(u) = weak_cls.upgrade() {
+                let _ = request_window_close(&u, true);
+            }
+        });
+    }
     let weak = ui.as_weak();
     ui.on_exit_app(move || {
         if let Some(u) = weak.upgrade() {
@@ -958,30 +1342,7 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
     let weak = ui.as_weak();
     ui.window().on_close_requested(move || {
         if let Some(u) = weak.upgrade() {
-            save_window_bounds(&u);
-            if u.get_supported() && u.get_minimize() {
-                u.set_in_tray(true);
-                if let Ok(db) = store::connect()
-                    && !pref(&db, "first_tray_hint", false, None).unwrap_or(true)
-                {
-                    let _ = pref(&db, "first_tray_hint", false, Some(true));
-                    let en = u.get_lang_code().eq_ignore_ascii_case("en");
-                    notify_balloon(
-                        if en {
-                            "GameSqueeze is running in the system tray"
-                        } else {
-                            "GameSqueeze berjalan di system tray"
-                        },
-                        if en {
-                            "Click the tray icon to reopen, or right-click → Quit to exit."
-                        } else {
-                            "Klik ikon tray untuk membuka kembali, atau klik kanan → Keluar untuk menutup."
-                        },
-                    );
-                }
-                return CloseRequestResponse::HideWindow;
-            }
-            exit(&u)
+            return request_window_close(&u, false);
         }
         CloseRequestResponse::KeepWindowShown
     });

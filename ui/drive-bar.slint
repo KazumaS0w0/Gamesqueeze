@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Action, Hint, Label, Panel, Row } from "types.slint";
+import { Hint, Label, MonoLabel, Panel, Row } from "types.slint";
 import { ListView } from "std-widgets.slint";
 
 export component DriveBarPanel inherits Panel {
@@ -9,6 +9,7 @@ export component DriveBarPanel inherits Panel {
     in property <bool> still: false;
     in property <float> reveal-stats: 1.0;
     in property <string> selected-drive: "";
+    in property <string> total-saved-all: "0 B";
     in-out property <bool> scale-pct: false;
 
     callback select-drive(string);
@@ -16,187 +17,198 @@ export component DriveBarPanel inherits Panel {
     callback open-library();
 
     property <string> hover-tooltip: "";
-    property <bool> menu-open: false;
 
+    // Card header: title + subtitle left, segmented [GB | %] right
     Label {
-        x: 20px;
-        y: 14px;
-        height: 28px;
-        width: parent.width - 336px;
-        font-size: 18px;
-        font-weight: 600;
-        text: root.scale-pct ? @tr("" => "Penyimpanan per drive (% dari ukuran game)") : @tr("" => "Penyimpanan per drive (ukuran game)");
+        x: 16px;
+        y: 12px;
+        height: 19px;
+        width: parent.width - 110px;
+        font-size: 13.5px;
+        font-weight: 700;
+        text: @tr("" => "Ruang per drive");
+    }
+    Hint {
+        x: 16px;
+        y: 31px;
+        height: 15px;
+        width: parent.width - 110px;
+        font-size: 11px;
+        color: Theme.subtle;
+        text: @tr("" => "Klik drive untuk saring KPI");
     }
 
-    // Explicit [Semua drive ▼] dropdown selector in header
-    Action {
-        x: parent.width - 322px;
-        y: 10px;
-        width: 154px;
-        height: 32px;
-        selected: root.selected-drive != "" || root.menu-open;
-        caption: root.selected-drive == "" ? @tr("" => "Semua drive ▼") : @tr("" => "Drive") + " " + root.selected-drive + " ▼";
-        run => { root.menu-open = !root.menu-open; }
-    }
+    // Segmented [GB | %] capsule matching prototype
+    Rectangle {
+        x: parent.width - 92px;
+        y: 12px;
+        width: 78px;
+        height: 26px;
+        border-radius: 7px;
+        background: Theme.canvas;
+        border-width: 1px;
+        border-color: Theme.border;
 
-    Action {
-        x: parent.width - 156px;
-        y: 10px;
-        width: 66px;
-        height: 32px;
-        caption: "GiB";
-        selected: !root.scale-pct;
-        run => { root.scale-pct = false; }
-    }
-    Action {
-        x: parent.width - 84px;
-        y: 10px;
-        width: 66px;
-        height: 32px;
-        caption: "%";
-        selected: root.scale-pct;
-        run => { root.scale-pct = true; }
-    }
-
-    // 3-segment legend + active reset chip
-    HorizontalLayout {
-        x: 20px;
-        y: 46px;
-        height: 20px;
-        spacing: 16px;
-        HorizontalLayout {
-            spacing: 6px;
-            Rectangle { y: 5px; width: 10px; height: 10px; border-radius: 2px; background: Theme.bar; }
-            Hint { text: @tr("" => "Ukuran setelah estimasi"); font-size: 12px; }
+        Rectangle {
+            x: 2px;
+            y: 2px;
+            width: 36px;
+            height: 22px;
+            border-radius: 5px;
+            background: !root.scale-pct ? Theme.lime-nav : transparent;
+            animate background { duration: root.still ? 0ms : 150ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+            Text {
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                font-family: "Cascadia Mono";
+                font-size: 10.5px;
+                font-weight: 700;
+                color: !root.scale-pct ? Theme.accent : Theme.subtle;
+                text: "GB";
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.scale-pct = false; }
+            }
         }
-        HorizontalLayout {
-            spacing: 6px;
-            Rectangle { y: 5px; width: 10px; height: 10px; border-radius: 2px; background: Theme.accent; border-width: 1px; border-color: Theme.line; }
-            Hint { text: @tr("" => "Potensi tambahan (bergaris)"); font-size: 12px; }
-        }
-        HorizontalLayout {
-            spacing: 6px;
-            Rectangle { y: 5px; width: 10px; height: 10px; border-radius: 2px; background: Theme.positive; }
-            Hint { text: @tr("" => "Sudah dihemat"); font-size: 12px; }
+        Rectangle {
+            x: 40px;
+            y: 2px;
+            width: 36px;
+            height: 22px;
+            border-radius: 5px;
+            background: root.scale-pct ? Theme.lime-nav : transparent;
+            animate background { duration: root.still ? 0ms : 150ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+            Text {
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                font-family: "Cascadia Mono";
+                font-size: 10.5px;
+                font-weight: 700;
+                color: root.scale-pct ? Theme.accent : Theme.subtle;
+                text: "%";
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.scale-pct = true; }
+            }
         }
     }
 
-    if root.selected-drive != "": Action {
-        x: parent.width - 122px;
-        y: 44px;
-        width: 104px;
-        height: 24px;
-        selected: true;
-        caption: root.selected-drive + "  ×";
-        run => { root.menu-open = false; root.reset-drive(); }
-    }
-
-    if root.game-count == 0: Label {
-        y: 78px;
-        height: parent.height - 128px;
+    if root.game-count == 0: Hint {
+        x: 16px;
+        y: 62px;
+        width: parent.width - 32px;
+        height: parent.height - 104px;
         horizontal-alignment: center;
-        text: root.busy ? @tr("" => "Membaca folder game…") : @tr("" => "Belum ada game. Tambahkan folder instalasi untuk memulai.");
+        wrap: word-wrap;
+        text: root.busy ? @tr("" => "Membaca folder game…") : @tr("" => "Belum ada game terdeteksi.");
     }
 
     if root.game-count > 0: ListView {
-        x: 16px;
-        y: 74px;
-        width: parent.width - 32px;
-        height: parent.height - 126px;
+        x: 10px;
+        y: 54px;
+        width: parent.width - 20px;
+        height: max(40px, parent.height - 96px);
 
-        for item in root.drives: Rectangle {
-            height: 66px;
+        for item[i] in root.drives: Rectangle {
+            height: 54px;
             border-radius: 8px;
             border-width: root.selected-drive == item.name ? 1px : 0px;
-            border-color: Theme.accent;
-            background: root.selected-drive == item.name ? Theme.selected
-                : hover.has-hover ? Theme.hover : transparent;
+            border-color: Theme.accent-border;
+            background: root.selected-drive == item.name ? Theme.lime-nav
+                : hover.has-hover ? Theme.card-hi : transparent;
+            animate background, border-color {
+                duration: root.still ? 0ms : 150ms;
+                easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
+            }
 
-            property <float> total-w: root.scale-pct ? 1.0 : item.ratio;
+            property <float> total-w: root.scale-pct ? 1.0 : clamp(item.ratio, 0.08, 1.0);
             property <float> saved-w: root.scale-pct && item.ratio > 0 ? clamp(item.saving / item.ratio, 0, 1) : clamp(item.saving, 0, total-w);
             property <float> pot-w: root.scale-pct && item.ratio > 0
                 ? clamp(item.potential-ratio / item.ratio, 0, max(0, 1.0 - saved-w))
                 : clamp(item.potential-ratio, 0, max(0, total-w - saved-w));
-            property <float> rem-w: max(0, total-w - saved-w - pot-w);
+            property <color> drive-color: root.selected-drive == item.name ? Theme.accent
+                : item.accent-kind == 1 ? Theme.accent
+                : item.accent-kind == 2 ? Theme.cyan
+                : item.saving > 0.001 ? Theme.positive
+                : Theme.subtle;
 
             Label {
-                x: 10px;
-                y: 4px;
-                height: 28px;
-                width: parent.width - 148px;
-                font-weight: 600;
-                text: item.name + "     " + item.meta;
+                x: 8px;
+                y: 6px;
+                height: 18px;
+                width: 36px;
+                font-size: 12.5px;
+                font-weight: 700;
+                color: root.selected-drive == item.name ? Theme.accent : Theme.text;
+                text: item.name;
             }
             Hint {
-                x: parent.width - 134px;
-                y: 4px;
-                height: 28px;
-                width: 122px;
+                x: 42px;
+                y: 6px;
+                height: 18px;
+                width: parent.width - 134px;
+                font-size: 11px;
+                color: Theme.subtle;
+                text: item.meta;
+            }
+            MonoLabel {
+                x: parent.width - 88px;
+                y: 6px;
+                height: 18px;
+                width: 80px;
                 horizontal-alignment: right;
+                font-size: 11px;
+                font-weight: 600;
+                color: item.saving > 0.001 ? drive-color : Theme.muted;
                 text: item.size;
             }
 
-            // 3-segment bar track: [Remaining | Striped Potential | Solid Saved]
+            // Left-to-right prototype order: [Saved (drive color) | Hatched Purple Potential | Remaining Track]
             Rectangle {
-                x: 10px;
-                y: 38px;
-                width: parent.width - 20px;
-                height: 12px;
-                border-radius: 6px;
+                x: 8px;
+                y: 30px;
+                width: parent.width - 16px;
+                height: 7px;
+                border-radius: 4px;
                 clip: true;
                 background: Theme.track;
 
-                // 1. Remaining after estimate
+                // Remaining baseline bar for GiB mode
                 Rectangle {
                     x: 0px;
-                    width: parent.width * rem-w * root.reveal-stats;
+                    width: parent.width * total-w * root.reveal-stats;
                     height: parent.height;
-                    background: hover.has-hover ? Theme.accent-hover : Theme.bar;
-                    animate background { duration: root.still ? 0ms : 120ms; }
+                    border-radius: 4px;
+                    background: Theme.is-light ? #cbd5e1 : #2a3444;
+                    animate width { duration: root.still ? 0ms : 300ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
                 }
-
-                // 2. Projected additional potential (striped indigo)
-                Rectangle {
-                    x: parent.width * rem-w * root.reveal-stats;
-                    width: parent.width * pot-w * root.reveal-stats;
+                // Saved segment (leftmost, per-drive color)
+                if saved-w > 0.002: Rectangle {
+                    x: 0px;
+                    width: max(4px, parent.width * saved-w * root.reveal-stats);
                     height: parent.height;
-                    clip: true;
-                    background: Theme.accent;
-                    for s in 24: Rectangle {
-                        x: s * 8px;
-                        width: 3px;
-                        height: parent.height;
-                        background: Theme.panel;
-                        opacity: 0.42;
-                    }
+                    background: drive-color;
+                    animate width { duration: root.still ? 0ms : 300ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
                 }
-
-                // 3. Actually saved (solid mint)
-                Rectangle {
-                    x: parent.width * (rem-w + pot-w) * root.reveal-stats;
-                    width: parent.width * saved-w * root.reveal-stats;
+                // Hatched purple potential segment immediately after saved
+                if pot-w > 0.002: Rectangle {
+                    x: parent.width * saved-w * root.reveal-stats;
+                    width: max(4px, parent.width * pot-w * root.reveal-stats);
                     height: parent.height;
-                    background: Theme.positive;
-                }
-            }
-
-            f := FocusScope {
-                key-pressed(e) => {
-                    if e.text == " " || e.text == Key.Return {
-                        root.menu-open = false;
-                        if root.selected-drive == item.name {
-                            root.reset-drive();
-                        } else {
-                            root.select-drive(item.name);
-                        }
-                        return accept;
-                    }
-                    return reject;
-                }
-                changed has-focus => {
-                    if self.has-focus {
-                        root.hover-tooltip = item.tooltip;
-                    }
+                    background: @linear-gradient(135deg,
+                        Theme.purple 0%, Theme.purple 18%,
+                        Theme.purple-bg 18%, Theme.purple-bg 34%,
+                        Theme.purple 34%, Theme.purple 52%,
+                        Theme.purple-bg 52%, Theme.purple-bg 68%,
+                        Theme.purple 68%, Theme.purple 86%,
+                        Theme.purple-bg 86%, Theme.purple-bg 100%);
+                    animate x, width { duration: root.still ? 0ms : 300ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
                 }
             }
 
@@ -204,12 +216,9 @@ export component DriveBarPanel inherits Panel {
                 mouse-cursor: pointer;
                 moved => { root.hover-tooltip = item.tooltip; }
                 changed has-hover => {
-                    if !self.has-hover {
-                        root.hover-tooltip = "";
-                    }
+                    if !self.has-hover { root.hover-tooltip = ""; }
                 }
                 clicked => {
-                    root.menu-open = false;
                     if root.selected-drive == item.name {
                         root.reset-drive();
                     } else {
@@ -220,47 +229,32 @@ export component DriveBarPanel inherits Panel {
         }
     }
 
-    // Bottom tooltip + Lihat Library action
+    // Bottom hairline footer: Total dihemat | 80,0 GiB
+    Rectangle {
+        x: 16px;
+        y: parent.height - 36px;
+        width: parent.width - 32px;
+        height: 1px;
+        background: Theme.border;
+    }
     Hint {
-        x: 20px;
-        y: parent.height - 42px;
-        height: 32px;
-        width: parent.width - 178px;
-        text: root.hover-tooltip != "" ? root.hover-tooltip : @tr("" => "Klik drive untuk menyaring KPI Dashboard & target kompresi.");
+        x: 16px;
+        y: parent.height - 31px;
+        height: 24px;
+        width: parent.width - 122px;
+        font-size: 11.5px;
+        color: root.hover-tooltip != "" ? Theme.text : Theme.muted;
+        text: root.hover-tooltip != "" ? root.hover-tooltip : @tr("" => "Total dihemat");
     }
-    Action {
-        x: parent.width - 150px;
-        y: parent.height - 46px;
-        width: 134px;
-        height: 36px;
-        caption: @tr("" => "Lihat Library →");
-        run => { root.open-library(); }
-    }
-
-    // Dropdown overlay for [Semua drive ▼]
-    if root.menu-open: Panel {
-        x: parent.width - 322px;
-        y: 46px;
-        width: 176px;
-        height: min(192px, 40px + root.drives.length * 34px);
-        background: Theme.rail;
-        border-color: Theme.accent;
-
-        VerticalLayout {
-            padding: 4px;
-            spacing: 2px;
-            Action {
-                height: 32px;
-                selected: root.selected-drive == "";
-                caption: @tr("" => "Semua drive");
-                run => { root.menu-open = false; root.reset-drive(); }
-            }
-            for item in root.drives: Action {
-                height: 32px;
-                selected: root.selected-drive == item.name;
-                caption: item.name + "  ·  " + item.size;
-                run => { root.menu-open = false; root.select-drive(item.name); }
-            }
-        }
+    MonoLabel {
+        x: parent.width - 102px;
+        y: parent.height - 31px;
+        height: 24px;
+        width: 86px;
+        horizontal-alignment: right;
+        font-size: 12px;
+        font-weight: 700;
+        color: Theme.accent;
+        text: root.total-saved-all;
     }
 }

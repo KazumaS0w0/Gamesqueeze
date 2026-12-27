@@ -63,6 +63,20 @@ pub fn detect(
     })
 }
 
+pub fn last_method(db: &Connection, game_id: &str) -> Option<&'static str> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT method FROM files WHERE game=? AND baseline IS NOT NULL AND method IS NOT NULL LIMIT 1",
+            [game_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    raw.as_deref()
+        .and_then(|s| crate::compact::MODES.iter().copied().find(|m| *m == s))
+}
+
 pub fn record_baseline_build(db: &Connection, game_id: &str) -> rusqlite::Result<()> {
     db.execute(
         "UPDATE games SET baseline_build=build WHERE id=?",

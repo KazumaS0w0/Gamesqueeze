@@ -1,3 +1,30 @@
+/// RAII guard preventing Windows from entering sleep/idle while WOF compression
+/// or decompression is actively running. Automatically releases on drop.
+pub struct SleepGuard {
+    active: bool,
+}
+
+impl SleepGuard {
+    pub fn acquire() -> Self {
+        use windows_sys::Win32::System::Power::{
+            ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        };
+        let prev = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        Self { active: prev != 0 }
+    }
+}
+
+impl Drop for SleepGuard {
+    fn drop(&mut self) {
+        if self.active {
+            use windows_sys::Win32::System::Power::{ES_CONTINUOUS, SetThreadExecutionState};
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ShutdownPlan {
     pub opt_in: bool,
@@ -112,6 +139,12 @@ pub fn request_windows_shutdown() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sleep_guard_raii() {
+        let g = SleepGuard::acquire();
+        drop(g);
+    }
 
     #[test]
     fn k04_shutdown() {

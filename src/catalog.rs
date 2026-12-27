@@ -89,12 +89,17 @@ pub struct Game {
     pub covered: u128,
     pub eligible: u128,
     pub candidates: usize,
+    pub skipped_incompressible: usize,
     pub wof: usize,
     pub hints: Vec<String>,
     pub incomplete: bool,
     pub issues: Vec<String>,
     pub issue_count: usize,
     pub path: PathBuf,
+    pub icon_exe: Option<PathBuf>,
+    pub launch_exe: Option<PathBuf>,
+    pub engine_hint: String,
+    pub custom_root: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -108,6 +113,7 @@ pub struct WalkStats {
 pub struct InspectOutcome {
     pub game: Game,
     pub wof_delta: crate::store::WofCacheDelta,
+    pub wof_skipped_delta: crate::store::WofSkippedDelta,
     pub stats: WalkStats,
 }
 
@@ -294,6 +300,16 @@ pub fn merge_alias(games: &mut Vec<Game>, mut incoming: Game) {
         if existing.app_id.is_none() {
             existing.app_id = incoming.app_id;
         }
+        if existing.launch_exe.is_none() {
+            existing.launch_exe = incoming.launch_exe;
+        }
+        if existing.icon_exe.is_none() {
+            existing.icon_exe = incoming.icon_exe;
+        }
+        if existing.engine_hint.is_empty() && !incoming.engine_hint.is_empty() {
+            existing.engine_hint = incoming.engine_hint;
+        }
+        existing.custom_root |= incoming.custom_root;
         return;
     }
     if incoming.aliases.is_empty() && !incoming.platform.is_empty() {
@@ -336,7 +352,7 @@ pub fn inspect(path: &Path) -> Game {
 
 #[allow(dead_code)]
 pub fn inspect_with_exclusions(path: &Path, excluded: &[String]) -> Game {
-    inspect_with_cache(path, excluded, None, None, false, 1, None).game
+    inspect_with_cache(path, excluded, None, None, None, "LZX", false, 1, None).game
 }
 
 const MAX_ISSUES_PER_GAME: usize = 10;
@@ -350,6 +366,7 @@ struct WalkAcc {
     wof: usize,
     eligible: u128,
     candidates: usize,
+    skipped_incompressible: usize,
     incomplete: bool,
     issues: Vec<String>,
     issue_count: usize,
@@ -357,12 +374,53 @@ struct WalkAcc {
     samples: Vec<(u64, PathBuf)>,
     candidate_list: Vec<crate::estimate::Candidate>,
     hints: Vec<String>,
+    exes: Vec<(PathBuf, PathBuf, u64)>,
     upserts: Vec<(i64, crate::store::WofCacheEntry)>,
     seen_cache_fids: Vec<i64>,
+    skipped_upgrades: Vec<crate::store::WofSkippedEntry>,
+    seen_skipped_fids: Vec<String>,
     stats: WalkStats,
 }
 
 impl WalkAcc {
+    fn is_known_incompressible(
+        &mut self,
+        vol_serial: u32,
+        entry: &FastDirEntry,
+        wof_skipped: Option<&HashMap<(u32, i64), crate::store::WofSkippedEntry>>,
+        skip_method: &str,
+    ) -> bool {
+        if entry.file_id == 0 {
+            return false;
+        }
+        let Some(cached) = wof_skipped.and_then(|m| m.get(&(vol_serial, entry.file_id))) else {
+            return false;
+        };
+        let unchanged = if cached.is_legacy() {
+            crate::store::filetime_to_unix_secs(entry.mtime)
+                .is_some_and(|u| u <= cached.recorded_at)
+        } else {
+            u64::try_from(cached.logical).ok() == Some(entry.eof) && cached.mtime == entry.mtime
+        };
+        if !unchanged {
+            return false;
+        }
+        self.seen_skipped_fids.push(cached.fid.clone());
+        if cached.is_legacy() {
+            self.skipped_upgrades.push(crate::store::WofSkippedEntry {
+                fid: cached.fid.clone(),
+                logical: i64::try_from(entry.eof).unwrap_or(i64::MAX),
+                mtime: entry.mtime,
+                method: cached.method,
+                recorded_at: cached.recorded_at,
+            });
+        }
+        if !cached.matches_file(entry.eof, entry.mtime, skip_method) {
+            return false;
+        }
+        self.skipped_incompressible += 1;
+        true
+    }
     fn record_issue(&mut self, make_msg: impl FnOnce() -> String) {
         self.incomplete = true;
         self.issue_count += 1;
@@ -426,6 +484,7 @@ impl WalkAcc {
         self.wof += other.wof;
         self.eligible += other.eligible;
         self.candidates += other.candidates;
+        self.skipped_incompressible += other.skipped_incompressible;
         self.incomplete |= other.incomplete;
         self.issue_count += other.issue_count;
         for issue in other.issues {
@@ -437,8 +496,15 @@ impl WalkAcc {
         self.wof_files.append(&mut other.wof_files);
         self.candidate_list.append(&mut other.candidate_list);
         self.hints.append(&mut other.hints);
+        for exe in other.exes {
+            if self.exes.len() < 32 {
+                self.exes.push(exe);
+            }
+        }
         self.upserts.append(&mut other.upserts);
         self.seen_cache_fids.append(&mut other.seen_cache_fids);
+        self.skipped_upgrades.append(&mut other.skipped_upgrades);
+        self.seen_skipped_fids.append(&mut other.seen_skipped_fids);
         self.stats.dirs += other.stats.dirs;
         self.stats.files += other.stats.files;
         self.stats.wof_cache_hits += other.stats.wof_cache_hits;
@@ -528,6 +594,8 @@ fn process_dir_entries(
     vol_serial: u32,
     excluded: &[String],
     wof_cache: Option<&HashMap<i64, crate::store::WofCacheEntry>>,
+    wof_skipped: Option<&HashMap<(u32, i64), crate::store::WofSkippedEntry>>,
+    skip_method: &str,
     acc: &mut WalkAcc,
     subdirs: &mut Vec<(PathBuf, PathBuf, bool)>,
 ) {
@@ -547,16 +615,18 @@ fn process_dir_entries(
     for (i, entry) in entries.into_iter().enumerate() {
         let attr = entry.attributes;
         if (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            let child_excluded = dir_excluded || crate::engine::segment_excluded(&entry.name);
             if (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SPARSE_FILE)) != 0 {
-                acc.record_issue(|| {
-                    format!(
-                        "Folder junction/reparse dilewati: {}",
-                        make_rel(&entry.name).display()
-                    )
-                });
+                if !child_excluded {
+                    acc.record_issue(|| {
+                        format!(
+                            "Folder junction/reparse dilewati: {}",
+                            make_rel(&entry.name).display()
+                        )
+                    });
+                }
                 continue;
             }
-            let child_excluded = dir_excluded || crate::engine::segment_excluded(&entry.name);
             subdirs.push((dir.join(&entry.name), make_rel(&entry.name), child_excluded));
             continue;
         }
@@ -590,12 +660,14 @@ fn process_dir_entries(
                         acc.size += u128::from(entry.eof);
                         continue;
                     }
-                    acc.record_issue(|| {
-                        format!(
-                            "File reparse/sparse dilewati: {}",
-                            make_rel(&entry.name).display()
-                        )
-                    });
+                    if !dir_excluded {
+                        acc.record_issue(|| {
+                            format!(
+                                "File reparse/sparse dilewati: {}",
+                                make_rel(&entry.name).display()
+                            )
+                        });
+                    }
                     continue;
                 }
                 acc.stats.wof_cache_misses += 1;
@@ -631,20 +703,31 @@ fn process_dir_entries(
                     continue;
                 }
             }
-            acc.record_issue(|| {
-                format!(
-                    "File reparse/sparse dilewati: {}",
-                    make_rel(&entry.name).display()
-                )
-            });
+            if !dir_excluded {
+                acc.record_issue(|| {
+                    format!(
+                        "File reparse/sparse dilewati: {}",
+                        make_rel(&entry.name).display()
+                    )
+                });
+            }
             continue;
         }
 
-        // DirectStorage hint check directly on filename (zero PathBuf alloc unless matched)
-        if entry.name.to_str().is_some_and(|n| {
-            n.eq_ignore_ascii_case("dstorage.dll") || n.eq_ignore_ascii_case("dstoragecore.dll")
-        }) {
-            acc.hints.push(make_rel(&entry.name).display().to_string());
+        // DirectStorage hint check directly on filename (ignores redist/tools/mods/excluded dirs)
+        if let Some(n) = entry.name.to_str() {
+            if !dir_excluded && crate::direct_storage::is_runtime_ds_path(rel_dir, n) {
+                acc.hints.push(make_rel(&entry.name).display().to_string());
+            } else if acc.exes.len() < 32
+                && n.len() > 4
+                && n[n.len() - 4..].eq_ignore_ascii_case(".exe")
+            {
+                let depth = rel_dir.components().count();
+                if depth <= 3 && !crate::icons::is_helper_exe(&n.to_ascii_lowercase()) {
+                    acc.exes
+                        .push((dir.join(&entry.name), make_rel(&entry.name), entry.eof));
+                }
+            }
         }
 
         acc.size += u128::from(entry.eof);
@@ -655,11 +738,11 @@ fn process_dir_entries(
             continue;
         }
 
-        // Zero-syscall WOF pre-filter: verified across all 4 WOF modes that WOF FILE backing
-        // always has default-stream AllocationSize == 0 < EndOfFile and never sets
-        // FILE_ATTRIBUTE_COMPRESSED (NTFS LZNT1).
+        // Zero-syscall WOF pre-filter: plain non-sparse NTFS files always have
+        // AllocationSize >= EndOfFile; WOF FILE backing has AllocationSize < EndOfFile
+        // (typically 0) and never sets FILE_ATTRIBUTE_COMPRESSED (NTFS LZNT1).
         let maybe_wof =
-            entry.alloc == 0 && entry.eof > 0 && (attr & FILE_ATTRIBUTE_COMPRESSED) == 0;
+            entry.alloc < entry.eof && entry.eof > 0 && (attr & FILE_ATTRIBUTE_COMPRESSED) == 0;
         let is_eligible = crate::engine::ordinary(attr)
             && crate::engine::file_eligible_fast(&entry.name, entry.eof, dir_excluded, excluded);
 
@@ -685,7 +768,14 @@ fn process_dir_entries(
                     );
                 } else {
                     acc.allocated += u128::from(entry.eof);
-                    if is_eligible {
+                    if is_eligible
+                        && !acc.is_known_incompressible(
+                            vol_serial,
+                            &entry,
+                            wof_skipped,
+                            skip_method,
+                        )
+                    {
                         acc.record_candidate(
                             dir.join(&entry.name),
                             make_rel(&entry.name),
@@ -744,7 +834,14 @@ fn process_dir_entries(
                         acc.seen_cache_fids.push(entry.file_id);
                     }
                     acc.allocated += u128::from(entry.eof);
-                    if is_eligible {
+                    if is_eligible
+                        && !acc.is_known_incompressible(
+                            vol_serial,
+                            &entry,
+                            wof_skipped,
+                            skip_method,
+                        )
+                    {
                         acc.record_candidate(full, make_rel(&entry.name), entry.eof, entry.mtime);
                     }
                 }
@@ -763,7 +860,9 @@ fn process_dir_entries(
             }
         } else {
             acc.allocated += u128::from(entry.eof);
-            if is_eligible {
+            if is_eligible
+                && !acc.is_known_incompressible(vol_serial, &entry, wof_skipped, skip_method)
+            {
                 acc.record_candidate(
                     dir.join(&entry.name),
                     make_rel(&entry.name),
@@ -775,11 +874,14 @@ fn process_dir_entries(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn inspect_with_cache(
     path: &Path,
     excluded: &[String],
     validator: Option<&crate::engine::ScanRootValidator>,
     wof_cache: Option<&HashMap<i64, crate::store::WofCacheEntry>>,
+    wof_skipped: Option<&HashMap<(u32, i64), crate::store::WofSkippedEntry>>,
+    skip_method: &str,
     is_hdd: bool,
     intra_threads: usize,
     cancel: Option<&AtomicBool>,
@@ -852,6 +954,8 @@ pub(crate) fn inspect_with_cache(
             vol_serial,
             excluded,
             wof_cache,
+            wof_skipped,
+            skip_method,
             &mut acc,
             &mut local_subdirs,
         );
@@ -933,6 +1037,8 @@ pub(crate) fn inspect_with_cache(
                                 vol_serial,
                                 excluded,
                                 wof_cache,
+                                wof_skipped,
+                                skip_method,
                                 &mut local,
                                 &mut subs,
                             );
@@ -969,6 +1075,21 @@ pub(crate) fn inspect_with_cache(
         }
     }
 
+    // Compute stale wof_skipped fids ONLY when walk completed cleanly and cached entries disappeared/changed.
+    let mut stale_skipped_fids = Vec::new();
+    if !acc.incomplete
+        && let Some(prev) = wof_skipped
+        && !prev.is_empty()
+        && acc.seen_skipped_fids.len() < prev.len()
+    {
+        let seen_set: HashSet<&str> = acc.seen_skipped_fids.iter().map(String::as_str).collect();
+        for entry in prev.values() {
+            if !seen_set.contains(entry.fid.as_str()) {
+                stale_skipped_fids.push(entry.fid.clone());
+            }
+        }
+    }
+
     acc.hints.sort();
     g.size = acc.size;
     g.allocated = acc.allocated;
@@ -977,6 +1098,7 @@ pub(crate) fn inspect_with_cache(
     g.wof = acc.wof;
     g.eligible = acc.eligible;
     g.candidates = acc.candidates;
+    g.skipped_incompressible = acc.skipped_incompressible;
     g.incomplete = acc.incomplete;
     g.issues = acc.issues;
     g.issue_count = acc.issue_count;
@@ -984,12 +1106,17 @@ pub(crate) fn inspect_with_cache(
     g.samples = acc.samples;
     g.candidate_list = Arc::new(acc.candidate_list);
     g.hints = acc.hints;
+    g.icon_exe = crate::icons::pick_best_exe(&acc.exes);
 
     InspectOutcome {
         game: g,
         wof_delta: crate::store::WofCacheDelta {
             upserts: acc.upserts,
             stale_fids,
+        },
+        wof_skipped_delta: crate::store::WofSkippedDelta {
+            upserts: acc.skipped_upgrades,
+            stale_fids: stale_skipped_fids,
         },
         stats: acc.stats,
     }
@@ -1118,16 +1245,19 @@ impl Game {
         )
     }
 
+    pub fn is_direct_storage(&self) -> bool {
+        !self.hints.is_empty() || self.ds.doc.is_some()
+    }
+
     pub fn ready_ignoring_ds(&self) -> bool {
         !self.offline
             && self.block_reason.is_none()
             && self.candidates > 0
-            && !self.incomplete
             && self.path.to_str().is_some()
     }
 
     pub fn ready(&self) -> bool {
-        self.ready_ignoring_ds() && self.hints.is_empty() && self.ds.doc.is_none()
+        self.ready_ignoring_ds() && !self.is_direct_storage()
     }
 
     #[cfg(test)]
@@ -1196,7 +1326,7 @@ fn os_wof_single_handle_and_cache() {
     // Pass 1 (cold): all 60 WOF files probed, cache populated
     let mut db = rusqlite::Connection::open_in_memory().unwrap();
     crate::store::migrate(&mut db).unwrap();
-    let cold = inspect_with_cache(&root, &[], None, None, false, 4, None);
+    let cold = inspect_with_cache(&root, &[], None, None, None, "XPRESS8K", false, 4, None);
     assert_eq!(cold.game.wof, 60);
     assert_eq!(cold.stats.wof_cache_hits, 0);
     assert_eq!(cold.stats.wof_cache_misses, 60);
@@ -1208,6 +1338,7 @@ fn os_wof_single_handle_and_cache() {
         &mut db,
         std::slice::from_ref(&cold.game),
         &[(gid.clone(), cold.wof_delta)],
+        &[],
         1,
         false,
     )
@@ -1215,7 +1346,17 @@ fn os_wof_single_handle_and_cache() {
 
     // Pass 2 (warm): 100% cache hit, 0 WOF probe misses, identical metrics!
     let cache = crate::store::load_all_wof_cache(&db);
-    let warm = inspect_with_cache(&root, &[], None, cache.get(&gid), false, 4, None);
+    let warm = inspect_with_cache(
+        &root,
+        &[],
+        None,
+        cache.get(&gid),
+        None,
+        "XPRESS8K",
+        false,
+        4,
+        None,
+    );
     assert_eq!(warm.game.wof, 60);
     assert_eq!(warm.game.saved, cold.game.saved);
     assert_eq!(warm.game.allocated, cold.game.allocated);
@@ -1234,10 +1375,121 @@ fn os_wof_single_handle_and_cache() {
             .unwrap();
         crate::engine::apply_wof_handle(&fh, None).unwrap();
     }
-    let after = inspect_with_cache(&root, &[], None, cache.get(&gid), false, 4, None);
+    let after = inspect_with_cache(
+        &root,
+        &[],
+        None,
+        cache.get(&gid),
+        None,
+        "XPRESS8K",
+        false,
+        4,
+        None,
+    );
     assert_eq!(after.game.wof, 59);
     assert_eq!(after.game.candidates, 1);
     assert_eq!(after.stats.wof_cache_hits, 59);
     assert_eq!(after.stats.wof_cache_misses, 0);
     assert_eq!(after.wof_delta.stale_fids.len(), 1);
+}
+
+#[test]
+fn ds_game_with_partial_flag_remains_overridable() {
+    let g = Game {
+        title: "Forza Horizon 5".into(),
+        path: PathBuf::from(r"C:\XboxGames\Forza Horizon 5"),
+        candidates: 42,
+        incomplete: true,
+        hints: vec![r"Content\dstorage.dll".into()],
+        ..Default::default()
+    };
+    assert!(
+        !g.ready(),
+        "DS/partial game must stay out of auto safe-all batch"
+    );
+    assert!(
+        g.ready_ignoring_ds(),
+        "DS game with candidates must stay manually compressible via 2-tap override"
+    );
+    let blocked = Game {
+        block_reason: Some("Overlap".into()),
+        ..g
+    };
+    assert!(!blocked.ready_ignoring_ds());
+}
+
+#[test]
+fn non_ds_partial_game_not_misdiagnosed_as_ds() {
+    let g = Game {
+        title: "Normal Steam Game".into(),
+        path: PathBuf::from(r"D:\SteamLibrary\steamapps\common\NormalGame"),
+        candidates: 120,
+        incomplete: true,
+        hints: Vec::new(),
+        ..Default::default()
+    };
+    assert!(!g.is_direct_storage());
+    assert!(g.ready());
+    assert!(g.ready_ignoring_ds());
+    assert!(!(g.ready_ignoring_ds() && g.is_direct_storage()));
+}
+
+#[test]
+fn wof_skipped_excludes_incompressible_until_modified() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let p = root.join("dense.pak");
+    fs::write(&p, vec![99u8; 80_000]).unwrap();
+    let (vol, _) = dir_volume_and_id(&root).unwrap();
+    let mut buf = vec![0u64; 1024];
+    let DirReadOutcome::Entries(entries) = read_dir_fast(&root, &mut buf) else {
+        panic!("expected NTFS directory enumeration");
+    };
+    let e = &entries[0];
+    let fid = format_fid(vol, e.file_id);
+    let mut skipped = HashMap::new();
+    skipped.insert(
+        (vol, e.file_id),
+        crate::store::WofSkippedEntry {
+            fid: fid.clone(),
+            logical: e.eof as i64,
+            mtime: e.mtime,
+            method: "LZX",
+            recorded_at: 1_700_000_000,
+        },
+    );
+
+    // Unchanged dense file is excluded from candidates
+    let out1 = inspect_with_cache(
+        &root,
+        &[],
+        None,
+        None,
+        Some(&skipped),
+        "LZX",
+        false,
+        1,
+        None,
+    );
+    assert_eq!(out1.game.candidates, 0);
+    assert_eq!(out1.game.skipped_incompressible, 1);
+    assert!(out1.wof_skipped_delta.stale_fids.is_empty());
+
+    // Modifying the file (size/mtime change) immediately invalidates the skip & surfaces candidate
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    fs::write(&p, vec![42u8; 90_000]).unwrap();
+    let out2 = inspect_with_cache(
+        &root,
+        &[],
+        None,
+        None,
+        Some(&skipped),
+        "LZX",
+        false,
+        1,
+        None,
+    );
+    assert_eq!(out2.game.candidates, 1);
+    assert_eq!(out2.game.skipped_incompressible, 0);
+    assert_eq!(out2.wof_skipped_delta.stale_fids, vec![fid]);
 }

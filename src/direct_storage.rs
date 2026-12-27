@@ -1,4 +1,56 @@
 use rusqlite::{Connection, OptionalExtension, params};
+use std::path::Path;
+
+const NON_RUNTIME_DS_DIRS: [&str; 22] = [
+    "_commonredist",
+    "commonredist",
+    "redist",
+    "redistributables",
+    "directx",
+    "vcredist",
+    "tools",
+    "modtools",
+    "sdk",
+    "extras",
+    "support",
+    "crashreporter",
+    "crashreport",
+    "backup",
+    "backups",
+    "installer",
+    "installers",
+    "__installer",
+    "thirdparty",
+    "samples",
+    "docs",
+    "plugins_optional",
+];
+
+/// Returns true only when `file_name` is `dstorage.dll` or `dstoragecore.dll` located inside
+/// a runtime game directory (ignoring redistributables, tools, SDKs, mods, caches, and backups).
+pub fn is_runtime_ds_path(rel_dir: &Path, file_name: &str) -> bool {
+    if !file_name.eq_ignore_ascii_case("dstorage.dll")
+        && !file_name.eq_ignore_ascii_case("dstoragecore.dll")
+    {
+        return false;
+    }
+    for comp in rel_dir.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            continue;
+        };
+        if crate::engine::segment_excluded(seg) {
+            return false;
+        }
+        if let Some(s) = seg.to_str()
+            && NON_RUNTIME_DS_DIRS
+                .iter()
+                .any(|d| s.eq_ignore_ascii_case(d))
+        {
+            return false;
+        }
+    }
+    true
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Confidence {
@@ -239,5 +291,32 @@ mod tests {
         save_evidence(&db, "g1", 2, true, &[]).unwrap();
         let (_, _, files2) = load_evidence(&db, "g1").unwrap().unwrap();
         assert!(files2.is_empty());
+    }
+
+    #[test]
+    fn ignores_non_runtime_redist_and_mod_ds_dll() {
+        assert!(is_runtime_ds_path(Path::new(""), "dstorage.dll"));
+        assert!(is_runtime_ds_path(Path::new("BIN"), "DStorage.dll"));
+        assert!(is_runtime_ds_path(
+            Path::new(r"Game\Binaries\Win64"),
+            "dstoragecore.dll"
+        ));
+        assert!(!is_runtime_ds_path(Path::new("BIN"), "dstorage.dll.bak"));
+        for bad in [
+            r"_CommonRedist\DirectStorage",
+            r"Redist\x64",
+            r"DirectX\Extras",
+            r"Engine\Binaries\ThirdParty\DirectStorage",
+            r"Tools\ModKit",
+            r"Mods\CustomPack",
+            r"Backup\OldBin",
+            r"CrashReporter",
+            r"SDK\Bin",
+        ] {
+            assert!(
+                !is_runtime_ds_path(Path::new(bad), "dstorage.dll"),
+                "should ignore non-runtime dir {bad}"
+            );
+        }
     }
 }

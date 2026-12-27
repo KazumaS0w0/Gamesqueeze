@@ -1,1 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><rect width="40" height="40" rx="12" fill="#a7b4ff"/><path d="M14 9H8v22h6M26 9h6v22h-6M13 15h14M15 20h10M17 25h6" fill="none" stroke="#101529" stroke-width="2.5"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="gsDarkGrad" x1="8" y1="20" x2="56" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e4ff85"/>
+      <stop offset="100%" stop-color="#bff238"/>
+    </linearGradient>
+  </defs>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="15" fill="#0e1319" stroke="#2c3a22" stroke-width="3"/>
+  <path d="M10 14l4 3M15 9l2 4.5M7 20l4.5.8M54 14l-4 3M49 9l-2 4.5M57 20l-4.5.8" stroke="#d5fc65" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M32 25.5C36.8 25.5 40.5 21 45.8 21C51.6 21 55.5 25.4 55.8 32.8C56.1 39.2 53 43.2 48.6 43.2C44.8 43.2 42.5 39.6 39.6 38.4C37.2 37.4 34.8 37.2 32 37.2C29.2 37.2 26.8 37.4 24.4 38.4C21.5 39.6 19.2 43.2 15.4 43.2C11 43.2 7.9 39.2 8.2 32.8C8.5 25.4 12.4 21 18.2 21C23.5 21 27.2 25.5 32 25.5Z" fill="url(#gsDarkGrad)"/>
+  <rect x="16.4" y="27" width="2.7" height="8" rx="1" fill="#0e1319"/>
+  <rect x="13.7" y="29.7" width="8" height="2.7" rx="1" fill="#0e1319"/>
+  <circle cx="48.4" cy="28.6" r="2.1" fill="#0e1319"/>
+  <circle cx="44.2" cy="32.8" r="2.1" fill="#0e1319"/>
+  <g fill="#eef3f8" stroke="#0e1319" stroke-width="2" stroke-linejoin="round">
+    <rect x="21.5" y="13.5" width="5.8" height="14.5" rx="2.9"/>
+    <rect x="27.3" y="12" width="5.8" height="16" rx="2.9"/>
+    <rect x="33.1" y="13" width="5.8" height="15" rx="2.9"/>
+    <rect x="38.9" y="15.5" width="5.4" height="12.5" rx="2.7"/>
+    <path d="M23.5 41.5c0-3 2.5-5 6.5-5h7.5c4.2 0 6.5 2.4 6.5 6.5v13.5c0 1.4-1.1 2.5-2.5 2.5H26c-1.4 0-2.5-1.1-2.5-2.5V41.5Z"/>
+    <path d="M21 37.5c0-2.4 2-4.2 4.6-4.2h10.2c2.5 0 4.4 1.8 4.4 4.1 0 2.3-1.9 4.1-4.4 4.1H25.6c-2.6 0-4.6-1.7-4.6-4Z"/>
+  </g>
+</svg>

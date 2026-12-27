@@ -8,8 +8,10 @@ mod discovery;
 mod engine;
 mod estimate;
 mod export;
+mod game_detect;
 mod health;
 mod i18n;
+mod icons;
 mod metrics;
 mod monitor;
 mod performance;
@@ -17,6 +19,7 @@ mod power;
 mod queue;
 mod recommend;
 mod schedule;
+mod self_update;
 mod storage;
 mod store;
 mod telemetry_local;
@@ -82,6 +85,603 @@ fn wire_commands(ui: &AppWindow, data: Rc<RefCell<Vec<Game>>>) {
         u.set_commands(Rc::new(VecModel::from(menus.chain(entries).collect::<Vec<_>>())).into());
     });
 }
+type IconRgbaPayload = (u32, u32, Vec<u8>);
+
+fn raw_icon_to_slint_and_rgba(
+    raw: icons::RawIcon,
+) -> Option<(slint::Image, Option<IconRgbaPayload>)> {
+    match raw {
+        icons::RawIcon::File(p) => {
+            let img = slint::Image::load_from_path(&p).ok()?;
+            if let Some(rgba) = img.to_rgba8() {
+                let norm = icons::normalize_rgba_icon(
+                    rgba.as_bytes(),
+                    rgba.width(),
+                    rgba.height(),
+                    icons::NORMALIZED_ICON_SIZE,
+                    icons::NORMALIZED_ICON_RADIUS,
+                );
+                let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                    &norm,
+                    icons::NORMALIZED_ICON_SIZE,
+                    icons::NORMALIZED_ICON_SIZE,
+                );
+                Some((
+                    slint::Image::from_rgba8(buf),
+                    Some((
+                        icons::NORMALIZED_ICON_SIZE,
+                        icons::NORMALIZED_ICON_SIZE,
+                        norm,
+                    )),
+                ))
+            } else {
+                Some((img, None))
+            }
+        }
+        icons::RawIcon::Rgba {
+            width,
+            height,
+            data,
+        } => {
+            let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                &data, width, height,
+            );
+            Some((slint::Image::from_rgba8(buf), Some((width, height, data))))
+        }
+    }
+}
+
+fn short_gib_badge(bytes: u128) -> String {
+    if bytes == 0 {
+        return "0G".into();
+    }
+    const GIB: f64 = 1_073_741_824.0;
+    const MIB: f64 = 1_048_576.0;
+    let gib = bytes as f64 / GIB;
+    if gib >= 0.95 {
+        format!("{}G", gib.round() as u64)
+    } else {
+        format!("{}M", (bytes as f64 / MIB).round().max(1.0) as u64)
+    }
+}
+
+fn is_non_launcher_platform(platform: &str) -> bool {
+    matches!(
+        platform.trim().to_ascii_lowercase().as_str(),
+        "" | "non-launcher" | "non-steam" | "manual" | "local" | "standalone"
+    )
+}
+
+fn display_platform(platform: &str) -> &str {
+    if platform.eq_ignore_ascii_case("Non-Steam") {
+        "Non-Launcher"
+    } else {
+        platform
+    }
+}
+
+fn detect_manual_platform(path: &Path) -> String {
+    if path.join(".egstore").is_dir()
+        || path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("epic games"))
+    {
+        return "Epic".into();
+    }
+    if path.join("MicrosoftGame.config").is_file()
+        || path.join("Content").join("MicrosoftGame.config").is_file()
+    {
+        return "Xbox".into();
+    }
+    if path.join("uplay_install.state").is_file() {
+        return "Ubisoft".into();
+    }
+    if std::fs::read_dir(path).ok().is_some_and(|rd| {
+        rd.flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            n.starts_with("goggame-") && n.ends_with(".info")
+        })
+    }) {
+        return "GOG".into();
+    }
+    "Non-Launcher".into()
+}
+
+fn format_queue_method_badge(method: Option<&str>, en: bool) -> String {
+    match method {
+        Some("LZX") => "LZX ★".into(),
+        Some("XPRESS16K") => "16K".into(),
+        Some("XPRESS8K") => "8K".into(),
+        Some("XPRESS4K") => "4K".into(),
+        Some("SMART") => "Smart".into(),
+        Some(m) => m.into(),
+        None => if en { "Decompress" } else { "Dekompresi" }.into(),
+    }
+}
+
+fn sync_live_queue_ui_state(
+    u: &AppWindow,
+    lq: &queue::LiveQueue,
+    icon_cache: &std::collections::HashMap<String, slint::Image>,
+) {
+    let en = metrics::is_english();
+    let snap = lq.snapshot();
+    let active_cnt = lq.active_count() as i32;
+    let finished_cnt = lq.finished_count() as i32;
+    let deferred_cnt = snap
+        .iter()
+        .filter(|j| j.state == queue::LiveJobState::Deferred)
+        .count() as i32;
+    let waiting_cnt = snap
+        .iter()
+        .filter(|j| {
+            matches!(
+                j.state,
+                queue::LiveJobState::Pending | queue::LiveJobState::Deferred
+            )
+        })
+        .count() as i32;
+    let active_idx = snap
+        .iter()
+        .position(|j| {
+            matches!(
+                j.state,
+                queue::LiveJobState::Running | queue::LiveJobState::Preparing
+            )
+        })
+        .or_else(|| {
+            snap.iter().position(|j| {
+                matches!(
+                    j.state,
+                    queue::LiveJobState::Pending | queue::LiveJobState::Deferred
+                )
+            })
+        })
+        .unwrap_or(0);
+    let qrows: Vec<Row> = snap
+        .iter()
+        .enumerate()
+        .map(|(i, j)| {
+            let key_str = j.root.to_string_lossy().into_owned();
+            let (mono_str, mono_tone) = icons::monogram(&j.title);
+            let cached_icon = icon_cache.get(&key_str).cloned();
+            let has_icon = cached_icon.is_some();
+            let meta = if !j.note.is_empty() {
+                j.note.clone()
+            } else {
+                match j.state {
+                    queue::LiveJobState::Preparing => if en {
+                        "Preparing files…"
+                    } else {
+                        "Menyiapkan berkas…"
+                    }
+                    .into(),
+                    queue::LiveJobState::Running => if en {
+                        "Compressing & verifying SHA-256…"
+                    } else {
+                        "Mengompres & verifikasi SHA-256…"
+                    }
+                    .into(),
+                    queue::LiveJobState::Pending => if en {
+                        "Waiting in queue"
+                    } else {
+                        "Menunggu giliran"
+                    }
+                    .into(),
+                    queue::LiveJobState::Deferred => {
+                        if en {
+                            format!("Deferred · {} busy (gaming)", j.drive)
+                        } else {
+                            format!("Tunda · {} sibuk (gaming)", j.drive)
+                        }
+                    }
+                    queue::LiveJobState::Done => if en {
+                        "Completed · Integrity verified ✓"
+                    } else {
+                        "Selesai · Integritas terverifikasi ✓"
+                    }
+                    .into(),
+                    queue::LiveJobState::Failed => if en { "Stopped" } else { "Terhenti" }.into(),
+                }
+            };
+            Row {
+                key: key_str.as_str().into(),
+                name: j.title.as_str().into(),
+                meta: meta.into(),
+                drive_label: j.drive.as_str().into(),
+                platform_label: format_queue_method_badge(j.method, en).into(),
+                icon: cached_icon.unwrap_or_default(),
+                has_icon,
+                monogram: mono_str.into(),
+                monogram_tone: mono_tone,
+                job_state: match j.state {
+                    queue::LiveJobState::Preparing => 1,
+                    queue::LiveJobState::Running => 2,
+                    queue::LiveJobState::Pending => 3,
+                    queue::LiveJobState::Deferred => 4,
+                    queue::LiveJobState::Done => 6,
+                    queue::LiveJobState::Failed => 7,
+                },
+                job_progress: j.progress,
+                can: lq.can_shift(i, -1),
+                can_override: lq.can_shift(i, 1),
+                restore: matches!(
+                    j.state,
+                    queue::LiveJobState::Pending
+                        | queue::LiveJobState::Deferred
+                        | queue::LiveJobState::Preparing
+                        | queue::LiveJobState::Running
+                ),
+                ..Default::default()
+            }
+        })
+        .collect();
+    u.set_live_queue_count(active_cnt);
+    u.set_waiting_queue_count(waiting_cnt);
+    u.set_finished_queue_count(finished_cnt);
+    u.set_deferred_count(deferred_cnt);
+    u.set_queue(rows(qrows));
+    u.set_current(active_idx as i32);
+    if let Some(cur) = snap.get(active_idx) {
+        u.set_active_job_name(cur.title.as_str().into());
+    } else {
+        u.set_active_job_name("".into());
+    }
+    if u.get_drawer_open() {
+        let mut gd = u.get_game_detail();
+        if gd.active && !gd.key.is_empty() {
+            let (js, jp, jlbl) = live_job_status_for_key(gd.key.as_str(), "", &snap, en);
+            if gd.job_state != js
+                || (gd.job_progress - jp).abs() > 0.001
+                || gd.job_status_label.as_str() != jlbl
+            {
+                gd.job_state = js;
+                gd.job_progress = jp;
+                gd.job_status_label = jlbl.into();
+                u.set_game_detail(gd);
+            }
+        }
+    }
+}
+
+fn live_job_status_for_key(
+    key: &str,
+    game_id: &str,
+    live_jobs: &[queue::LiveJob],
+    en: bool,
+) -> (i32, f32, String) {
+    let matched = live_jobs.iter().find(|j| {
+        !matches!(
+            j.state,
+            queue::LiveJobState::Done | queue::LiveJobState::Failed
+        ) && ((!game_id.is_empty() && j.game_id == game_id)
+            || j.root.to_string_lossy().as_ref() == key)
+    });
+    match matched {
+        Some(j) => {
+            let state = match j.state {
+                queue::LiveJobState::Preparing => 1,
+                queue::LiveJobState::Running => 2,
+                queue::LiveJobState::Pending => 3,
+                queue::LiveJobState::Deferred => 4,
+                queue::LiveJobState::Done | queue::LiveJobState::Failed => 0,
+            };
+            let label = if !j.note.is_empty() {
+                j.note.clone()
+            } else {
+                let badge = format_queue_method_badge(j.method, en);
+                match j.state {
+                    queue::LiveJobState::Preparing => {
+                        if en {
+                            format!("Preparing files ({badge})…")
+                        } else {
+                            format!("Menyiapkan berkas ({badge})…")
+                        }
+                    }
+                    queue::LiveJobState::Running => {
+                        let pct = (j.progress * 100.0).round() as u32;
+                        if en {
+                            format!("Compressing ({badge}) · {pct}% · SHA-256 verification active")
+                        } else {
+                            format!("Mengompres ({badge}) · {pct}% · verifikasi SHA-256 aktif")
+                        }
+                    }
+                    queue::LiveJobState::Pending => {
+                        if en {
+                            format!("Waiting in queue ({badge})")
+                        } else {
+                            format!("Menunggu giliran di antrean ({badge})")
+                        }
+                    }
+                    queue::LiveJobState::Deferred => {
+                        if en {
+                            format!("Deferred · {} busy (gaming)", j.drive)
+                        } else {
+                            format!("Ditunda · {} sibuk (gaming)", j.drive)
+                        }
+                    }
+                    queue::LiveJobState::Done | queue::LiveJobState::Failed => String::new(),
+                }
+            };
+            (state, j.progress, label)
+        }
+        None => (0, 0.0, String::new()),
+    }
+}
+
+fn build_game_detail(
+    g: &Game,
+    icon_cache: &std::collections::HashMap<String, slint::Image>,
+    live_jobs: &[queue::LiveJob],
+    en: bool,
+) -> GameDetail {
+    let key_str = g.path.to_string_lossy().into_owned();
+    let clean_path = key_str.trim_start_matches(r"\\?\").to_owned();
+    let (mono_str, mono_tone) = icons::monogram(&g.title);
+    let cached_icon = icon_cache.get(&key_str).cloned();
+    let has_icon = cached_icon.is_some();
+
+    let health_enum = g.health();
+    let health_label = health_enum.label_localized(en);
+    let health_tone = match health_enum {
+        health::Health::Optimized => 1,
+        health::Health::Partial | health::Health::NeedsRecompress => 2,
+        health::Health::Failed | health::Health::Unavailable => 3,
+        health::Health::Available => 0,
+    };
+
+    let has_saved = !g.offline && g.saved > 0;
+    let saved_label = if g.offline {
+        "—".into()
+    } else {
+        iec(g.saved)
+    };
+    let saved_pct_label = if !g.offline && g.size > 0 && g.saved > 0 {
+        let pct = (g.saved as f64 / g.size as f64 * 100.0).round() as u32;
+        format!("{pct}%")
+    } else {
+        String::new()
+    };
+    let potential_label = g
+        .estimate
+        .map(|n| format!("≈ {}", iec(n)))
+        .unwrap_or_else(|| "—".into());
+    let logical_label = if g.offline { "—".into() } else { iec(g.size) };
+    let allocated_label = if g.offline {
+        "—".into()
+    } else {
+        iec(g.allocated)
+    };
+
+    let total_elig = g.wof_logical.saturating_add(g.eligible);
+    let coverage_ratio = if total_elig > 0 {
+        (g.wof_logical as f64 / total_elig as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let coverage_label = health::coverage_label(g.wof_logical, total_elig);
+
+    let candidates_label = if en {
+        format!(
+            "{} file{}",
+            g.candidates,
+            if g.candidates == 1 { "" } else { "s" }
+        )
+    } else {
+        format!("{} file", g.candidates)
+    };
+    let candidates_size_label = iec(g.eligible);
+    let dense_note = if g.skipped_incompressible > 0 {
+        if en {
+            format!("{} dense", g.skipped_incompressible)
+        } else {
+            format!("{} padat", g.skipped_incompressible)
+        }
+    } else {
+        String::new()
+    };
+    let wof_label = if en {
+        format!("{} file{}", g.wof, if g.wof == 1 { "" } else { "s" })
+    } else {
+        format!("{} file", g.wof)
+    };
+
+    let drive_free_bytes = if !g.offline && !g.drive.is_empty() {
+        storage::capacity(&format!("{}\\", g.drive)).map(|(_, f)| u128::from(f))
+    } else {
+        None
+    };
+    let drive_free_label = drive_free_bytes.map(iec).unwrap_or_else(|| "—".into());
+
+    let (restore_need_label, restore_low_space) = if g.restore && g.wof_logical > 0 {
+        let need = g.wof_logical.saturating_add(512 << 20);
+        let low = drive_free_bytes.is_some_and(|free| free < need);
+        let txt = if en {
+            format!("Restore requires ~{} free space on {}", iec(need), g.drive)
+        } else {
+            format!("Pemulihan butuh ~{} ruang kosong di {}", iec(need), g.drive)
+        };
+        (txt, low)
+    } else {
+        (String::new(), false)
+    };
+
+    let ds_level = match g.ds.confidence {
+        direct_storage::Confidence::Unknown => 0,
+        direct_storage::Confidence::Indicated => 1,
+        direct_storage::Confidence::Documented => 2,
+    };
+    let ds_badge = if ds_level == 0 {
+        if en {
+            "Not detected"
+        } else {
+            "Tidak terdeteksi"
+        }
+    } else {
+        g.ds.confidence.badge_localized(en)
+    };
+    let ds_evidence = if let Some(doc) = &g.ds.doc {
+        if en {
+            format!(
+                "Documented by {} (checked {}).",
+                doc.publisher, doc.checked_at
+            )
+        } else {
+            format!(
+                "Terdokumentasi oleh {} (diperiksa {}).",
+                doc.publisher, doc.checked_at
+            )
+        }
+    } else if !g.hints.is_empty() {
+        let joined = g
+            .hints
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if en {
+            format!("Detected locally: {joined}")
+        } else {
+            format!("Terdeteksi lokal: {joined}")
+        }
+    } else if en {
+        "No local dstorage.dll found in this game folder.".into()
+    } else {
+        "Tidak ditemukan dstorage.dll lokal di folder game ini.".into()
+    };
+    let ds_url =
+        g.ds.doc
+            .as_ref()
+            .map(|d| d.https_url.clone())
+            .unwrap_or_else(|| "https://github.com/microsoft/DirectStorage".into());
+
+    let update_summary = if g.update_info.has_candidates() {
+        if en {
+            format!(
+                "{} new/changed file{} after launcher update",
+                g.update_info.changed_files,
+                if g.update_info.changed_files == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            )
+        } else {
+            format!(
+                "{} file baru/berubah setelah pembaruan launcher",
+                g.update_info.changed_files
+            )
+        }
+    } else {
+        String::new()
+    };
+    let update_build = match (&g.update_info.old_build, &g.update_info.new_build) {
+        (Some(old), Some(new)) if old != new => format!("Build {old} → {new}"),
+        _ => String::new(),
+    };
+
+    let issues_text = if g.issues.is_empty() {
+        String::new()
+    } else {
+        let mut lines: Vec<String> = g.issues.iter().map(|s| format!("• {s}")).collect();
+        let extra = g.issue_count.saturating_sub(g.issues.len());
+        if extra > 0 {
+            lines.push(if en {
+                format!("… and {extra} more (see Logs page)")
+            } else {
+                format!("… dan {extra} lainnya (lihat halaman Log)")
+            });
+        }
+        lines.join("\n")
+    };
+
+    let recent_jobs: ModelRc<slint::SharedString> = Rc::new(VecModel::from(
+        g.recent_jobs
+            .iter()
+            .map(|s| slint::SharedString::from(s.as_str()))
+            .collect::<Vec<_>>(),
+    ))
+    .into();
+
+    let (job_state, job_progress, job_status_label) =
+        live_job_status_for_key(&key_str, &g.id, live_jobs, en);
+
+    GameDetail {
+        active: true,
+        key: key_str.into(),
+        title: g.title.as_str().into(),
+        icon: cached_icon.unwrap_or_default(),
+        has_icon,
+        monogram: mono_str.into(),
+        monogram_tone: mono_tone,
+        platform: display_platform(&g.platform).into(),
+        drive: g.drive.as_str().into(),
+        engine: g.engine_hint.as_str().into(),
+        clean_path: clean_path.into(),
+        health_label: health_label.into(),
+        health_tone,
+        has_saved,
+        saved_label: saved_label.into(),
+        saved_pct_label: saved_pct_label.into(),
+        potential_label: potential_label.into(),
+        logical_label: logical_label.into(),
+        allocated_label: allocated_label.into(),
+        coverage_ratio,
+        coverage_label: coverage_label.into(),
+        candidates_label: candidates_label.into(),
+        candidates_size_label: candidates_size_label.into(),
+        dense_note: dense_note.into(),
+        wof_count: g.wof as i32,
+        wof_label: wof_label.into(),
+        drive_free_label: drive_free_label.into(),
+        restore_need_label: restore_need_label.into(),
+        restore_low_space,
+        ds_level,
+        ds_badge: ds_badge.into(),
+        ds_evidence: ds_evidence.into(),
+        ds_url: ds_url.into(),
+        update_summary: update_summary.into(),
+        update_build: update_build.into(),
+        block_reason: g.block_reason.clone().unwrap_or_default().into(),
+        offline: g.offline,
+        issue_count: g.issue_count as i32,
+        issues_text: issues_text.into(),
+        recent_jobs,
+        can: g.ready(),
+        can_override: g.ready_ignoring_ds() && g.is_direct_storage(),
+        restore: g.restore,
+        job_state,
+        job_progress,
+        job_status_label: job_status_label.into(),
+    }
+}
+
+fn sync_open_game_detail(
+    ui: &AppWindow,
+    data: &[Game],
+    icon_cache: &std::collections::HashMap<String, slint::Image>,
+    live_jobs: &[queue::LiveJob],
+    en: bool,
+) {
+    if !ui.get_drawer_open() {
+        return;
+    }
+    let cur = ui.get_game_detail();
+    if !cur.active || cur.key.is_empty() {
+        return;
+    }
+    if let Some(g) = data
+        .iter()
+        .find(|g| g.path.to_string_lossy().as_ref() == cur.key.as_str())
+    {
+        ui.set_game_detail(build_game_detail(g, icon_cache, live_jobs, en));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render(
     ui: &AppWindow,
     data: &[Game],
@@ -89,6 +689,8 @@ fn render(
     scope: &str,
     ds: bool,
     selected: &std::collections::HashSet<String>,
+    icon_cache: &std::collections::HashMap<String, slint::Image>,
+    live_jobs: &[queue::LiveJob],
 ) {
     let active_data: Vec<&Game> = data.iter().filter(|g| !g.offline).collect();
     let map = totals(active_data.iter().map(|g| (g.drive.as_str(), g.size)));
@@ -115,6 +717,44 @@ fn render(
         .collect();
     let pot = metrics::summarize_potential(&ready_estimates);
     let saved = summary.total_saved;
+    let scoped_logical: u128 = active_data
+        .iter()
+        .filter(|g| scope.is_empty() || g.drive.eq_ignore_ascii_case(scope))
+        .map(|g| g.size)
+        .sum();
+    let pot_bytes: u128 = ready_estimates.iter().filter_map(|v| *v).sum();
+    let denom = scoped_logical.max(1) as f32;
+    let saved_pct = if scoped_logical > 0 {
+        ((saved as f64 / scoped_logical as f64) * 100.0).round() as i32
+    } else {
+        0
+    };
+    let scoped_games: Vec<&Game> = active_data
+        .iter()
+        .copied()
+        .filter(|g| scope.is_empty() || g.drive.eq_ignore_ascii_case(scope))
+        .collect();
+    let compressed_count = scoped_games
+        .iter()
+        .filter(|g| g.saved > 0 || g.wof > 0)
+        .count() as i32;
+    let uncompressed_count = scoped_games
+        .iter()
+        .filter(|g| g.ready_ignoring_ds() && g.saved == 0 && g.wof == 0)
+        .count() as i32;
+    let nonsteam_count = scoped_games
+        .iter()
+        .filter(|g| is_non_launcher_platform(&g.platform))
+        .count() as i32;
+    let total_saved_all: u128 = active_data.iter().map(|g| g.saved).sum();
+
+    ui.set_saved_ratio((saved as f32 / denom).clamp(0.0, 1.0));
+    ui.set_potential_ratio((pot_bytes as f32 / denom).clamp(0.0, 1.0));
+    ui.set_saved_pct(saved_pct);
+    ui.set_compressed_count(compressed_count);
+    ui.set_uncompressed_count(uncompressed_count);
+    ui.set_nonsteam_count(nonsteam_count);
+    ui.set_total_saved_all(iec(total_saved_all).into());
     ui.set_savings(
         if active_data.iter().any(|g| g.incomplete) {
             format!("{} *", iec(saved))
@@ -126,19 +766,20 @@ fn render(
     ui.set_potential(pot.display.into());
     ui.set_coverage(pot.coverage_label.into());
     ui.set_available(ready_estimates.len() as i32);
-    ui.set_total(metrics::iec_opt(Some(map.values().sum())).into());
+    ui.set_total(metrics::iec_opt(Some(scoped_logical)).into());
     ui.set_count(summary.active_count as i32);
-    ui.set_ds(active_data.iter().filter(|g| !g.hints.is_empty()).count() as i32);
+    ui.set_ds(active_data.iter().filter(|g| g.is_direct_storage()).count() as i32);
     ui.set_updates_count(
         active_data
             .iter()
-            .filter(|g| g.ready() && (g.update_info.has_candidates() || g.managed))
+            .filter(|g| g.ready_ignoring_ds() && g.update_info.has_candidates())
             .count() as i32,
     );
     let en = metrics::is_english();
     ui.set_drives(rows(
         map.into_iter()
-            .map(|(name, n)| {
+            .enumerate()
+            .map(|(idx, (name, n))| {
                 let drv_saved: u128 = active_data
                     .iter()
                     .filter(|g| g.drive == name)
@@ -164,21 +805,28 @@ fn render(
                 } else {
                     "Belum dianalisis".into()
                 };
+                let accent_kind = if drv_saved == 0 {
+                    0
+                } else if name.eq_ignore_ascii_case("D:") || idx == 1 {
+                    1
+                } else {
+                    2
+                };
                 Row {
                     name: name.into(),
                     meta: if en {
                         format!(
-                            "Saved {}   ·   {}",
+                            "Saved {} · {}",
                             iec(drv_saved),
                             if drv_has_pot {
                                 format!("≈ {} more", iec(drv_pot))
                             } else {
-                                "Not analyzed yet".into()
+                                "Not analyzed".into()
                             }
                         )
                     } else {
                         format!(
-                            "Hemat {}   ·   {}",
+                            "Hemat {} · {}",
                             iec(drv_saved),
                             if drv_has_pot {
                                 format!("≈ {} lagi", iec(drv_pot))
@@ -188,6 +836,9 @@ fn render(
                         )
                     }
                     .into(),
+                    saved_label: iec(drv_saved).into(),
+                    drive_short_saved: short_gib_badge(drv_saved).into(),
+                    accent_kind,
                     saving: drv_saved as f32 / max,
                     potential_ratio: drv_pot as f32 / max,
                     tooltip: if en {
@@ -226,12 +877,12 @@ fn render(
             let plat_ok = match plat_filter {
                 1 => g.platform.contains("Steam"),
                 2 => g.platform.contains("Epic"),
-                3 => g.platform.contains("Manual"),
+                3 => is_non_launcher_platform(&g.platform),
                 _ => true,
             };
             let st_ok = match status_filter {
-                1 => g.ready(),
-                2 => g.health() == health::Health::Optimized,
+                1 => g.ready_ignoring_ds() && g.saved == 0 && g.wof == 0,
+                2 => g.saved > 0 || g.wof > 0,
                 3 => g.health() == health::Health::NeedsRecompress,
                 4 => g.health() == health::Health::Unavailable || g.offline,
                 _ => true,
@@ -247,9 +898,7 @@ fn render(
             plat_ok
                 && st_ok
                 && ds_ok
-                && (page != 7
-                    || (g.ready() && (g.update_info.has_candidates() || g.managed))
-                    || g.update_info.build_only)
+                && (page != 7 || (g.ready_ignoring_ds() && g.update_info.has_candidates()))
                 && (page != 8 || g.restore || g.wof > 0)
                 && (scope.is_empty() || g.drive == scope)
                 && g.title.to_lowercase().contains(&query)
@@ -287,28 +936,36 @@ fn render(
             let key_str = g.path.to_string_lossy().into_owned();
             let health_lbl = g.health().label_localized(en);
             let cov_lbl = health::coverage_label(g.wof_logical, g.wof_logical + g.eligible);
-            let status = if g.offline {
-                "Offline"
+            let status: std::borrow::Cow<'_, str> = if g.offline {
+                "Offline".into()
             } else if let Some(reason) = &g.block_reason {
-                reason.as_str()
+                reason.as_str().into()
             } else if page == 8 && !g.restore && g.wof > 0 {
                 if en {
                     "Managed outside app"
                 } else {
                     "Dikelola di luar aplikasi"
                 }
-            } else if page == 7 && g.update_info.build_only {
-                if en {
-                    "Build changed · no candidates"
-                } else {
-                    "Build berubah · tidak ada kandidat"
-                }
+                .into()
             } else if page == 7 && g.update_info.has_candidates() {
-                if en { "Files changed" } else { "File berubah" }
+                if en {
+                    format!(
+                        "{} file{} changed",
+                        g.update_info.changed_files,
+                        if g.update_info.changed_files == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    )
+                } else {
+                    format!("{} file berubah", g.update_info.changed_files)
+                }
+                .into()
             } else if g.ds.confidence != direct_storage::Confidence::Unknown {
-                g.ds.confidence.badge_localized(en)
+                g.ds.confidence.badge_localized(en).into()
             } else {
-                ""
+                "".into()
             };
             let build_note = match (&g.update_info.old_build, &g.update_info.new_build) {
                 (Some(old), Some(new)) if old != new => format!("   /   Build {old} → {new}"),
@@ -319,9 +976,10 @@ fn render(
             } else {
                 format!("   /   {status}")
             };
+            let disp_plat = display_platform(&g.platform);
             let meta = format!(
                 "{}   /   {}   /   {}{status_part}{build_note}{}",
-                g.platform,
+                disp_plat,
                 g.drive,
                 health_lbl,
                 if g.incomplete {
@@ -418,9 +1076,18 @@ fn render(
                     )
                 }
             };
+            let dense_note = if g.skipped_incompressible > 0 {
+                if en {
+                    format!(" ({} already dense)", g.skipped_incompressible)
+                } else {
+                    format!(" ({} sudah padat)", g.skipped_incompressible)
+                }
+            } else {
+                String::new()
+            };
             let detail_text = if en {
                 format!(
-                    "{full_meta}\n\n{}\n\nHealth: {health_lbl} · Compression coverage: {cov_lbl}\nLogical size: {} · Allocated: {} · {} WOF files\nCandidates: {} files / {}\n\nDirectStorage ({})\n{evidence}\nRuntime usage: Unverified\nDLL presence does not prove DirectStorage is used at runtime or GPU decompression is active.\nReference: https://github.com/microsoft/DirectStorage{issues_block}\n\nRecent activity\n{recent}",
+                    "{full_meta}\n\n{}\n\nHealth: {health_lbl} · Compression coverage: {cov_lbl}\nLogical size: {} · Allocated: {} · {} WOF files\nCandidates: {} files / {}{dense_note}\n\nDirectStorage ({})\n{evidence}\nRuntime usage: Unverified\nDLL presence does not prove DirectStorage is used at runtime or GPU decompression is active.\nReference: https://github.com/microsoft/DirectStorage{issues_block}\n\nRecent activity\n{recent}",
                     g.path.display(),
                     iec(g.size),
                     iec(g.allocated),
@@ -431,7 +1098,7 @@ fn render(
                 )
             } else {
                 format!(
-                    "{full_meta}\n\n{}\n\nKesehatan: {health_lbl} · Cakupan kompresi: {cov_lbl}\nUkuran logis: {} · Alokasi: {} · {} file WOF\nKandidat: {} file / {}\n\nDirectStorage ({})\n{evidence}\nPenggunaan saat bermain: Belum diverifikasi\nKeberadaan DLL tidak membuktikan penggunaan DirectStorage saat bermain atau dekompresi GPU aktif.\nReferensi: https://github.com/microsoft/DirectStorage{issues_block}\n\nAktivitas terakhir\n{recent}",
+                    "{full_meta}\n\n{}\n\nKesehatan: {health_lbl} · Cakupan kompresi: {cov_lbl}\nUkuran logis: {} · Alokasi: {} · {} file WOF\nKandidat: {} file / {}{dense_note}\n\nDirectStorage ({})\n{evidence}\nPenggunaan saat bermain: Belum diverifikasi\nKeberadaan DLL tidak membuktikan penggunaan DirectStorage saat bermain atau dekompresi GPU aktif.\nReferensi: https://github.com/microsoft/DirectStorage{issues_block}\n\nAktivitas terakhir\n{recent}",
                     g.path.display(),
                     iec(g.size),
                     iec(g.allocated),
@@ -441,13 +1108,47 @@ fn render(
                     g.ds.confidence.badge_localized(false)
                 )
             };
+            let (mono_str, mono_tone) = icons::monogram(&g.title);
+            let cached_icon = icon_cache.get(&key_str).cloned();
+            let has_icon = cached_icon.is_some();
+            let live_match = live_jobs
+                .iter()
+                .find(|j| {
+                    !matches!(
+                        j.state,
+                        queue::LiveJobState::Done | queue::LiveJobState::Failed
+                    ) && (j.game_id == g.id || j.root == g.path)
+                });
+            let (job_state, job_progress, job_action) = match live_match {
+                Some(j) => (
+                    match j.state {
+                        queue::LiveJobState::Preparing => 1,
+                        queue::LiveJobState::Running => 2,
+                        queue::LiveJobState::Pending => 3,
+                        queue::LiveJobState::Deferred => 4,
+                        queue::LiveJobState::Done | queue::LiveJobState::Failed => 0,
+                    },
+                    j.progress,
+                    if j.method.is_some() { 1 } else { 2 },
+                ),
+                None => (0, 0.0, 0),
+            };
+            let pct_num = if g.size > 0 && g.saved > 0 {
+                (g.saved as f64 / g.size as f64 * 100.0).round() as u32
+            } else {
+                0
+            };
             Row {
                 key: key_str.as_str().into(),
-                saving: g.saved as f32 / largest,
+                saving: if g.size > 0 {
+                    (g.saved as f32 / g.size as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
                 potential_ratio: g.estimate.unwrap_or(0) as f32 / largest,
                 tooltip: restore_tip.into(),
                 can: g.ready(),
-                can_override: g.ready_ignoring_ds() && !g.ready(),
+                can_override: g.ready_ignoring_ds() && g.is_direct_storage(),
                 restore: g.restore,
                 selected: selected.contains(&key_str),
                 name: g.title.as_str().into(),
@@ -457,9 +1158,105 @@ fn render(
                 meta: meta.into(),
                 saved_label: if g.offline { "—".into() } else { iec(g.saved).into() },
                 estimate_label: estimate.into(),
+                icon: cached_icon.unwrap_or_default(),
+                has_icon,
+                monogram: mono_str.into(),
+                monogram_tone: mono_tone,
+                platform_label: disp_plat.into(),
+                drive_label: g.drive.as_str().into(),
+                engine_label: g.engine_hint.as_str().into(),
+                job_state,
+                job_progress,
+                job_action,
+                ds_confirm: false,
+                pct_label: format!("{pct_num}%").into(),
+                before_label: iec(g.size).into(),
+                after_label: iec(g.allocated).into(),
+                ..Default::default()
             }
         })
         .collect();
+    // Populate Dashboard Bento models: Quick Compress (Top 3 by highest potential) & Top Compressed Games (Top 4)
+    if page == 0 {
+        let mut quick_pool: Vec<&Row> = list
+            .iter()
+            .filter(|r| {
+                (r.can || r.job_state > 0) && (scope.is_empty() || r.drive_label.as_str() == scope)
+            })
+            .collect();
+        quick_pool.sort_by(|a, b| {
+            // Prioritize active jobs, then uncompressed games, then highest potential savings
+            b.job_state
+                .cmp(&a.job_state)
+                .then_with(|| (a.saving <= 0.001).cmp(&(b.saving <= 0.001)).reverse())
+                .then_with(|| {
+                    b.potential_ratio
+                        .partial_cmp(&a.potential_ratio)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| {
+                    b.ratio
+                        .partial_cmp(&a.ratio)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        if quick_pool.len() < 3 {
+            let mut ds_pool: Vec<&Row> = list
+                .iter()
+                .filter(|r| {
+                    r.can_override
+                        && !quick_pool.iter().any(|x| x.key == r.key)
+                        && (scope.is_empty() || r.drive_label.as_str() == scope)
+                })
+                .collect();
+            ds_pool.sort_by(|a, b| {
+                b.potential_ratio
+                    .partial_cmp(&a.potential_ratio)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            quick_pool.extend(ds_pool);
+        }
+        quick_pool.truncate(3);
+        ui.set_quick_games(rows(quick_pool.into_iter().cloned().collect()));
+
+        let top_pct = ui.get_top_pct();
+        let mut compressed_games: Vec<&Game> = active_data
+            .iter()
+            .copied()
+            .filter(|g| g.saved > 0 && (scope.is_empty() || g.drive.eq_ignore_ascii_case(scope)))
+            .collect();
+        if top_pct {
+            compressed_games.sort_by(|a, b| {
+                let pa = if a.size > 0 {
+                    a.saved as f64 / a.size as f64
+                } else {
+                    0.0
+                };
+                let pb = if b.size > 0 {
+                    b.saved as f64 / b.size as f64
+                } else {
+                    0.0
+                };
+                pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        } else {
+            compressed_games.sort_by_key(|a| std::cmp::Reverse(a.saved));
+        }
+        compressed_games.truncate(4);
+        let max_saved = compressed_games.first().map_or(1u128, |g| g.saved.max(1)) as f32;
+        let top_rows: Vec<Row> = compressed_games
+            .into_iter()
+            .filter_map(|g| {
+                let mut row = list
+                    .iter()
+                    .find(|r| r.key.as_str() == g.path.to_string_lossy().as_ref())?
+                    .clone();
+                row.ratio = (g.saved as f32 / max_saved).clamp(0.05, 1.0);
+                Some(row)
+            })
+            .collect();
+        ui.set_top_compressed(rows(top_rows));
+    }
     let sel_games: Vec<&Game> = filtered
         .iter()
         .copied()
@@ -566,7 +1363,7 @@ fn render(
             let rest = games.iter().skip(20).map(|g| g.allocated).sum();
             weights.push(rest);
             tiles.push(Row {
-                name: "Lainnya".into(),
+                name: if en { "Other" } else { "Lainnya" }.into(),
                 size: iec(rest).into(),
                 ..Default::default()
             })
@@ -589,6 +1386,7 @@ fn render(
         );
     }
     ui.set_games(rows(list));
+    sync_open_game_detail(ui, data, icon_cache, live_jobs, en);
 }
 fn trend_bars(slice: &[store::TrendDay]) -> ModelRc<Row> {
     let en = metrics::is_english();
@@ -665,6 +1463,7 @@ enum UiMsg {
     Cached {
         games: Vec<Game>,
         stamp: String,
+        icons: Vec<(String, icons::RawIcon)>,
     },
     ScanPartial {
         gen_id: u64,
@@ -685,6 +1484,20 @@ enum UiMsg {
         updates: Vec<(String, estimate::EstimateResult)>,
         note: String,
     },
+    IconsLoaded {
+        items: Vec<(String, String, icons::RawIcon)>,
+        done_keys: Vec<String>,
+        persist: bool,
+    },
+    GameUpdated {
+        game: Box<Game>,
+    },
+    QueueSync,
+    LiveTelemetryReset {
+        total_bytes: u128,
+        drive: String,
+    },
+    LiveBytes(u128),
 }
 
 fn drive_letter_of(path: &Path) -> String {
@@ -754,31 +1567,58 @@ fn run_profile_scan() {
     let _ = store::cleanup_corrupt_games(&db);
     let method_idx: usize = db
         .query_row(
-            "SELECT coalesce((SELECT value FROM settings WHERE key='default_method'),'2')",
+            "SELECT coalesce((SELECT value FROM settings WHERE key='default_method'),'1')",
             [],
             |r| r.get::<_, String>(0),
         )
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(2);
-    let method = compact::MODES
-        .get(method_idx)
-        .copied()
-        .unwrap_or("XPRESS8K");
-    let excluded = engine::load_exclusions(&db);
+        .unwrap_or(1);
+    let method = compact::MODES.get(method_idx).copied().unwrap_or("LZX");
+    let excluded = engine::effective_exclusions(&db);
     let ds_sources = direct_storage::bundled_sources();
 
     let t_disc = Instant::now();
     let mut entries = discovery::discover();
+    let strict = store::bool_setting(&db, "detect_strict", false);
+    let forced = store::forced_games(&db);
+    let ignored = store::ignored_folders(&db);
+    let mut known_keys: std::collections::HashSet<String> = entries
+        .iter()
+        .map(|g| discovery::norm_path_key(&g.path))
+        .collect();
+    if store::bool_setting(&db, "auto_scan_non_launcher", true) {
+        let (nl_games, _) =
+            discovery::discover_non_launcher(strict, &forced, &ignored, &known_keys);
+        for g in nl_games {
+            let k = discovery::norm_path_key(&g.path);
+            if known_keys.insert(k) {
+                entries.push(g);
+            }
+        }
+    }
+    let custom_roots = store::custom_scan_roots(&db);
+    if !custom_roots.is_empty() {
+        let (custom_games, _) =
+            discovery::discover_custom_roots(&custom_roots, strict, &forced, &ignored);
+        for g in custom_games {
+            let k = discovery::norm_path_key(&g.path);
+            if known_keys.insert(k) {
+                entries.push(g);
+            }
+        }
+    }
     if let Ok(paths) = store::manual_folders(&mut db, None) {
         for path in paths {
             if let Some(name) = path.file_name() {
                 entries.push(discovery::DiscoveredGame {
                     path: path.clone(),
                     title: name.to_string_lossy().into_owned(),
-                    platform: "Manual".into(),
+                    platform: detect_manual_platform(&path),
                     app_id: String::new(),
                     build: None,
+                    launch_exe: None,
+                    engine_hint: String::new(),
                 });
             }
         }
@@ -805,6 +1645,8 @@ fn run_profile_scan() {
 
     let t_cache_load = Instant::now();
     let all_wof_cache = store::load_all_wof_cache(&db);
+    let all_wof_skipped = store::load_all_wof_skipped(&db);
+    let all_last_methods = store::load_all_last_methods(&db);
     let cache_load_ms = t_cache_load.elapsed().as_millis();
 
     let drives: Vec<String> = unique_groups
@@ -819,6 +1661,7 @@ fn run_profile_scan() {
     let mut per_game_timings: Vec<(u128, String, String, bool, catalog::WalkStats)> = Vec::new();
     let mut games: Vec<Game> = Vec::new();
     let mut wof_deltas: Vec<(String, store::WofCacheDelta)> = Vec::new();
+    let mut wof_skipped_deltas: Vec<(String, store::WofSkippedDelta)> = Vec::new();
     let mut total_stats = catalog::WalkStats::default();
 
     {
@@ -848,6 +1691,8 @@ fn run_profile_scan() {
         let excluded_ref = &excluded;
         let validator_ref = &validator;
         let wof_cache_ref = &all_wof_cache;
+        let wof_skipped_ref = &all_wof_skipped;
+        let last_methods_ref = &all_last_methods;
         let state_ref = &state;
         let cv_ref = &cv;
 
@@ -894,11 +1739,18 @@ fn run_profile_scan() {
                         let canon = &groups_ref[idx].0;
                         let gid = catalog::dir_volume_and_id(canon).map(|(_, id)| id);
                         let gcache = gid.as_deref().and_then(|id| wof_cache_ref.get(id));
+                        let gskipped = gid.as_deref().and_then(|id| wof_skipped_ref.get(id));
+                        let skip_m = gid
+                            .as_deref()
+                            .and_then(|id| last_methods_ref.get(id).copied())
+                            .unwrap_or(method);
                         let outcome = catalog::inspect_with_cache(
                             canon,
                             excluded_ref,
                             Some(validator_ref),
                             gcache,
+                            gskipped,
+                            skip_m,
                             is_hdd,
                             intra_threads,
                             None,
@@ -943,6 +1795,11 @@ fn run_profile_scan() {
                 {
                     wof_deltas.push((base.id.clone(), outcome.wof_delta));
                 }
+                if !outcome.wof_skipped_delta.upserts.is_empty()
+                    || !outcome.wof_skipped_delta.stale_fids.is_empty()
+                {
+                    wof_skipped_deltas.push((base.id.clone(), outcome.wof_skipped_delta));
+                }
                 for entry in &unique_groups[idx].1 {
                     let mut g = base.clone();
                     let doc = direct_storage::match_source(
@@ -961,6 +1818,12 @@ fn run_profile_scan() {
                     g.platform = entry.platform.clone();
                     g.app_id = (!entry.app_id.is_empty()).then_some(entry.app_id.clone());
                     g.build = entry.build.clone();
+                    if g.launch_exe.is_none() {
+                        g.launch_exe = entry.launch_exe.clone();
+                    }
+                    if g.engine_hint.is_empty() && !entry.engine_hint.is_empty() {
+                        g.engine_hint = entry.engine_hint.clone();
+                    }
                     if g.ready() && !g.id.is_empty() {
                         let fp = estimate::fingerprint(&g.candidate_list);
                         match estimate::load_cache_status(&db, &g.id, &fp, method) {
@@ -983,7 +1846,7 @@ fn run_profile_scan() {
     let walk_ms = t_walk.elapsed().as_millis();
 
     let t_db = Instant::now();
-    let _ = store::save_scan_batch(&mut db, &games, &wof_deltas, 1, false);
+    let _ = store::save_scan_batch(&mut db, &games, &wof_deltas, &wof_skipped_deltas, 1, false);
     let db_ms = t_db.elapsed().as_millis();
 
     let t_ana = Instant::now();
@@ -1264,6 +2127,7 @@ fn main() -> Result<(), slint::PlatformError> {
             env!("CARGO_PKG_VERSION")
         ),
     );
+    self_update::cleanup_old_binary();
     compact::cleanup_stale_scratch();
     if let Err(e) = store::load(None) {
         applog::error(
@@ -1317,6 +2181,32 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     }
     let ui = AppWindow::new()?;
+    ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+    if let Ok(db) = store::connect() {
+        let dismissed = store::bool_setting(&db, "tutorial_dismissed", false);
+        ui.set_tutorial_dismissed(dismissed);
+        if !dismissed && !silent {
+            ui.set_tutorial_open(true);
+            ui.set_tutorial_step(0);
+        }
+        let croots = store::custom_scan_roots(&db);
+        ui.set_custom_folder_count(croots.len() as i32);
+        let init_folders: Vec<CustomFolderRow> = croots
+            .iter()
+            .map(|r| CustomFolderRow {
+                path: r.display().to_string().into(),
+                label: r
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| r.display().to_string())
+                    .into(),
+                games_count: 0,
+                skipped_count: 0,
+            })
+            .collect();
+        ui.set_custom_folders(Rc::new(VecModel::from(init_folders)).into());
+        ui.set_auto_scan_non_launcher(store::bool_setting(&db, "auto_scan_non_launcher", true));
+    }
     if let Some(dir) = applog::current_dir() {
         ui.set_log_dir(dir.display().to_string().into());
     }
@@ -1487,6 +2377,31 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
+    {
+        let weak_cp = ui.as_weak();
+        ui.on_copy_path(move |path_text| {
+            let Some(u) = weak_cp.upgrade() else { return };
+            let en = metrics::is_english();
+            match applog::copy_to_clipboard(path_text.as_str()) {
+                Ok(()) => u.set_notice(
+                    if en {
+                        "Folder path copied to clipboard."
+                    } else {
+                        "Path folder disalin ke clipboard."
+                    }
+                    .into(),
+                ),
+                Err(e) => u.set_notice(
+                    if en {
+                        format!("Copy failed: {e}")
+                    } else {
+                        format!("Gagal menyalin: {e}")
+                    }
+                    .into(),
+                ),
+            }
+        });
+    }
     if portable_moved {
         ui.set_notice(
             "Mode portable dibuka di mesin baru: otorisasi jadwal direset untuk validasi ulang."
@@ -1496,15 +2411,32 @@ fn main() -> Result<(), slint::PlatformError> {
     let worker = Rc::new(worker::Worker::spawn());
     let data = Rc::new(RefCell::new(Vec::<Game>::new()));
     let selected = Rc::new(RefCell::new(std::collections::HashSet::<String>::new()));
+    let icon_cache: Rc<RefCell<std::collections::HashMap<String, slint::Image>>> =
+        Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let live_queue = queue::LiveQueue::new();
+    let live_worker_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stats = Rc::new(RefCell::new(monitor::Live::default()));
     let weak = ui.as_weak();
     wire_commands(&ui, data.clone());
     let cache = data.clone();
     let sel_filter = selected.clone();
+    let icons_filter = icon_cache.clone();
+    let lq_filter = live_queue.clone();
     let last_trend_scope: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let trend_scope_filter = last_trend_scope.clone();
     ui.on_filter(move |q, scope, ds| {
         if let Some(u) = weak.upgrade() {
-            render(&u, &cache.borrow(), &q, &scope, ds, &sel_filter.borrow());
+            let live_snap = lq_filter.snapshot();
+            render(
+                &u,
+                &cache.borrow(),
+                &q,
+                &scope,
+                ds,
+                &sel_filter.borrow(),
+                &icons_filter.borrow(),
+                &live_snap,
+            );
             if u.get_page() == 0 || u.get_page() == 1 {
                 let s = scope.to_string();
                 let changed = trend_scope_filter.borrow().as_deref() != Some(s.as_str());
@@ -1515,6 +2447,26 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
+    {
+        let weak_insp = ui.as_weak();
+        let data_insp = data.clone();
+        let icons_insp = icon_cache.clone();
+        let lq_insp = live_queue.clone();
+        ui.on_inspect_game(move |key| {
+            let Some(u) = weak_insp.upgrade() else { return };
+            let en = metrics::is_english();
+            let live_snap = lq_insp.snapshot();
+            let guard = data_insp.borrow();
+            if let Some(g) = guard
+                .iter()
+                .find(|g| g.path.to_string_lossy().as_ref() == key.as_str())
+            {
+                u.set_game_detail(build_game_detail(g, &icons_insp.borrow(), &live_snap, en));
+            } else {
+                u.set_game_detail(GameDetail::default());
+            }
+        });
+    }
     let weak = ui.as_weak();
     let sel_toggle = selected.clone();
     ui.on_toggle_select(move |key| {
@@ -1593,11 +2545,17 @@ fn main() -> Result<(), slint::PlatformError> {
             worker_cache.send(move |db| {
                 if let Some(conn) = db {
                     let (cached, stamp) = store::load_cached_snapshot(conn);
+                    let cached_icons = if cached.is_empty() {
+                        Vec::new()
+                    } else {
+                        store::load_cached_icons(conn)
+                    };
                     if !cached.is_empty()
                         && tx
                             .send(UiMsg::Cached {
                                 games: cached,
                                 stamp,
+                                icons: cached_icons,
                             })
                             .is_ok()
                     {
@@ -1608,17 +2566,18 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     let analysis_tx = tx.clone();
+    let ui_msg_tx = tx.clone();
     let scan_gen_for_scan = scan_gen.clone();
     let worker_scan = worker.clone();
     let scan = Rc::new(move |added: Option<PathBuf>| {
         let Some(u) = weak.upgrade() else { return };
-        if u.get_busy() && !u.get_analyzing() {
+        if u.get_scanning() {
             if added.is_some() {
                 u.set_notice(
                     if metrics::is_english() {
-                        "Wait for the active task to finish before dropping another folder."
+                        "Wait for the active scan to finish before dropping another folder."
                     } else {
-                        "Tunggu proses selesai lalu seret satu folder lagi."
+                        "Tunggu pemindaian selesai lalu seret satu folder lagi."
                     }
                     .into(),
                 );
@@ -1634,8 +2593,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let active_method = compact::MODES
             .get(u.get_method() as usize)
             .copied()
-            .unwrap_or("XPRESS8K");
-        u.set_busy(true);
+            .unwrap_or("LZX");
+        u.set_scanning(true);
+        u.set_scan_fraction(0.08);
         u.set_analyzing(false);
         u.set_notice("".into());
         u.set_scan_progress(
@@ -1651,6 +2611,119 @@ fn main() -> Result<(), slint::PlatformError> {
         worker_scan.send(move |worker_db| {
             let en = metrics::is_english();
             let mut entries = discovery::discover();
+            // Include Auto-Scan Non-Launcher + Custom Scan Roots + Non-Steam Classifier results
+            if let Some(db) = worker_db.as_ref() {
+                let croots = store::custom_scan_roots(db);
+                let strict = store::bool_setting(db, "detect_strict", false);
+                let auto_nl = store::bool_setting(db, "auto_scan_non_launcher", true);
+                let forced = store::forced_games(db);
+                let ignored = store::ignored_folders(db);
+
+                let mut known_keys: std::collections::HashSet<String> = entries
+                    .iter()
+                    .map(|g| discovery::norm_path_key(&g.path))
+                    .collect();
+                let mut known_canon_paths: Vec<PathBuf> = entries
+                    .iter()
+                    .filter_map(|g| g.path.canonicalize().ok())
+                    .collect();
+
+                let mut all_reports: Vec<(bool, game_detect::CustomScanReport)> = Vec::new();
+                if auto_nl {
+                    let (nl_games, nl_reports) =
+                        discovery::discover_non_launcher(strict, &forced, &ignored, &known_keys);
+                    for g in nl_games {
+                        let k = discovery::norm_path_key(&g.path);
+                        let cpath = g.path.canonicalize().unwrap_or_else(|_| g.path.clone());
+                        let overlaps_existing = known_canon_paths
+                            .iter()
+                            .any(|p| p != &cpath && (p.starts_with(&cpath) || cpath.starts_with(p)));
+                        if !overlaps_existing && known_keys.insert(k) {
+                            known_canon_paths.push(cpath);
+                            entries.push(g);
+                        }
+                    }
+                    for rep in nl_reports {
+                        all_reports.push((false, rep));
+                    }
+                }
+
+                let (custom_games, custom_reports) =
+                    discovery::discover_custom_roots(&croots, strict, &forced, &ignored);
+                for g in custom_games {
+                    let k = discovery::norm_path_key(&g.path);
+                    let cpath = g.path.canonicalize().unwrap_or_else(|_| g.path.clone());
+                    let overlaps_existing = known_canon_paths
+                        .iter()
+                        .any(|p| p != &cpath && (p.starts_with(&cpath) || cpath.starts_with(p)));
+                    if !overlaps_existing && known_keys.insert(k) {
+                        known_canon_paths.push(cpath);
+                        entries.push(g);
+                    }
+                }
+                for rep in custom_reports {
+                    all_reports.push((true, rep));
+                }
+
+                // Build plain Send tuples first (Slint structs with SharedString are Send, VecModel is not)
+                let folder_rows: Vec<CustomFolderRow> = all_reports
+                    .iter()
+                    .map(|(removable, rep)| CustomFolderRow {
+                        path: rep.root.display().to_string().into(),
+                        // Non-empty label enables the 'Hapus' button only for user-added custom roots
+                        label: if *removable {
+                            rep.root
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| rep.root.display().to_string())
+                        } else {
+                            String::new()
+                        }
+                        .into(),
+                        games_count: rep.games.len() as i32,
+                        skipped_count: (rep.review.len() + rep.skipped.len()) as i32,
+                    })
+                    .collect();
+                let mut seen_det = std::collections::HashSet::new();
+                let mut det_rows: Vec<DetectItemRow> = Vec::new();
+                let mut review_total = 0i32;
+                for (_, rep) in &all_reports {
+                    for c in rep.games.iter().chain(&rep.review).chain(&rep.skipped) {
+                        let dk = discovery::norm_path_key(&c.path);
+                        if !seen_det.insert(dk) {
+                            continue;
+                        }
+                        if c.verdict == game_detect::Verdict::NeedsReview {
+                            review_total += 1;
+                        }
+                        let (kind_loc, reason) = game_detect::localize_classification(c, en);
+                        det_rows.push(DetectItemRow {
+                            path: c.path.display().to_string().into(),
+                            name: c.name.as_str().into(),
+                            kind: kind_loc.into(),
+                            engine: c.engine.as_str().into(),
+                            platform: c.platform.as_str().into(),
+                            score: c.score,
+                            size_label: if c.approx_bytes > 0 {
+                                iec(u128::from(c.approx_bytes)).into()
+                            } else {
+                                "".into()
+                            },
+                            reason: reason.into(),
+                            is_game: c.verdict == game_detect::Verdict::Game,
+                            needs_review: c.verdict == game_detect::Verdict::NeedsReview,
+                            forced: c.signals.iter().any(|s| s.contains("Override")),
+                        });
+                    }
+                }
+                let fcount = croots.len() as i32;
+                let _ = weak.upgrade_in_event_loop(move |u| {
+                    u.set_custom_folder_count(fcount);
+                    u.set_review_count(review_total);
+                    u.set_custom_folders(Rc::new(VecModel::from(folder_rows)).into());
+                    u.set_detect_items(Rc::new(VecModel::from(det_rows)).into());
+                });
+            }
             let mut notice = String::new();
             let added = if let Some(path) = added {
                 let manual_list = worker_db
@@ -1671,7 +2744,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     Ok(dir) => Some(dir),
                     Err(reason) => {
                         let _ = weak.upgrade_in_event_loop(move |u| {
-                            u.set_busy(false);
+                            u.set_scanning(false);
+                            u.set_scan_fraction(0.0);
+                            u.set_scan_progress("".into());
                             u.set_notice(reason.into());
                         });
                         return;
@@ -1692,15 +2767,19 @@ fn main() -> Result<(), slint::PlatformError> {
                     };
                     added.into_iter().collect()
                 });
-            let manual_rows: Vec<Row> = paths
+            let manual_pairs: Vec<(String, String)> = paths
                 .iter()
-                .map(|p| Row {
-                    name: p.display().to_string().into(),
-                    key: p.to_string_lossy().as_ref().into(),
-                    ..Default::default()
-                })
+                .map(|p| (p.display().to_string(), p.to_string_lossy().into_owned()))
                 .collect();
             let _ = weak.upgrade_in_event_loop(move |u| {
+                let manual_rows: Vec<Row> = manual_pairs
+                    .into_iter()
+                    .map(|(name, key)| Row {
+                        name: name.into(),
+                        key: key.into(),
+                        ..Default::default()
+                    })
+                    .collect();
                 u.set_manual_folders(rows(manual_rows));
             });
             for path in paths {
@@ -1708,9 +2787,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     entries.push(discovery::DiscoveredGame {
                         path: path.clone(),
                         title: name.to_string_lossy().into_owned(),
-                        platform: "Manual".into(),
+                        platform: detect_manual_platform(&path),
                         app_id: String::new(),
                         build: None,
+                        launch_exe: None,
+                        engine_hint: String::new(),
                     });
                 }
             }
@@ -1724,6 +2805,18 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 if let Ok(history) = store::history(db) {
                     let _ = weak.upgrade_in_event_loop(move |u| {
+                        let recent_rows: Vec<Row> = history
+                            .iter()
+                            .take(4)
+                            .map(|h| Row {
+                                key: h.id.to_string().into(),
+                                name: h.title.as_str().into(),
+                                meta: h.summary.as_str().into(),
+                                can: h.state == "Selesai",
+                                ..Default::default()
+                            })
+                            .collect();
+                        u.set_recent_activities(rows(recent_rows));
                         let flt = u.get_history_filter();
                         u.set_history(rows(
                             history
@@ -1747,7 +2840,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             let excluded = worker_db
                 .as_ref()
-                .map(engine::load_exclusions)
+                .map(engine::effective_exclusions)
                 .unwrap_or_default();
             let ds_sources = direct_storage::bundled_sources();
 
@@ -1789,6 +2882,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 .as_ref()
                 .map(store::load_all_wof_cache)
                 .unwrap_or_default();
+            let all_wof_skipped = worker_db
+                .as_ref()
+                .map(store::load_all_wof_skipped)
+                .unwrap_or_default();
+            let all_last_methods = worker_db
+                .as_ref()
+                .map(store::load_all_last_methods)
+                .unwrap_or_default();
             let drives: Vec<String> = unique_groups
                 .iter()
                 .map(|(p, _)| drive_letter_of(p))
@@ -1812,6 +2913,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
             let mut games: Vec<Game> = Vec::with_capacity(total_unique);
             let mut wof_deltas: Vec<(String, store::WofCacheDelta)> = Vec::new();
+            let mut wof_skipped_deltas: Vec<(String, store::WofSkippedDelta)> = Vec::new();
             let mut scan_stats = catalog::WalkStats::default();
             {
                 use std::collections::HashMap;
@@ -1842,6 +2944,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 let excluded_ref = &excluded;
                 let validator_ref = &validator;
                 let wof_cache_ref = &all_wof_cache;
+                let wof_skipped_ref = &all_wof_skipped;
+                let last_methods_ref = &all_last_methods;
                 let state_ref = &state;
                 let cv_ref = &cv;
 
@@ -1894,11 +2998,19 @@ fn main() -> Result<(), slint::PlatformError> {
                                 let canon = &groups_ref[idx].0;
                                 let gid = catalog::dir_volume_and_id(canon).map(|(_, id)| id);
                                 let gcache = gid.as_deref().and_then(|id| wof_cache_ref.get(id));
+                                let gskipped =
+                                    gid.as_deref().and_then(|id| wof_skipped_ref.get(id));
+                                let skip_m = gid
+                                    .as_deref()
+                                    .and_then(|id| last_methods_ref.get(id).copied())
+                                    .unwrap_or(active_method);
                                 let outcome = catalog::inspect_with_cache(
                                     canon,
                                     excluded_ref,
                                     Some(validator_ref),
                                     gcache,
+                                    gskipped,
+                                    skip_m,
                                     is_hdd,
                                     intra_threads,
                                     None,
@@ -1944,6 +3056,12 @@ fn main() -> Result<(), slint::PlatformError> {
                         {
                             wof_deltas.push((base_game.id.clone(), outcome.wof_delta));
                         }
+                        if !outcome.wof_skipped_delta.upserts.is_empty()
+                            || !outcome.wof_skipped_delta.stale_fids.is_empty()
+                        {
+                            wof_skipped_deltas
+                                .push((base_game.id.clone(), outcome.wof_skipped_delta));
+                        }
                         let mut title_for_ui = String::new();
                         for entry in &unique_groups[idx].1 {
                             if title_for_ui.is_empty() {
@@ -1973,6 +3091,12 @@ fn main() -> Result<(), slint::PlatformError> {
                             g.platform = entry.platform.clone();
                             g.app_id = (!entry.app_id.is_empty()).then_some(entry.app_id.clone());
                             g.build = entry.build.clone();
+                            if g.launch_exe.is_none() {
+                                g.launch_exe = entry.launch_exe.clone();
+                            }
+                            if g.engine_hint.is_empty() && !entry.engine_hint.is_empty() {
+                                g.engine_hint = entry.engine_hint.clone();
+                            }
                             if g.ready()
                                 && !g.id.is_empty()
                                 && let Some(db) = worker_db.as_ref()
@@ -1995,13 +3119,16 @@ fn main() -> Result<(), slint::PlatformError> {
 
                         if done_now == total_unique || last_ui.elapsed().as_millis() >= 100 {
                             last_ui = std::time::Instant::now();
+                            let frac = done_now as f32 / total_unique.max(1) as f32;
                             let label = if en {
                                 format!("Scanning {done_now}/{total_unique} · {title_for_ui}…")
                             } else {
                                 format!("Memindai {done_now}/{total_unique} · {title_for_ui}…")
                             };
-                            let _ = weak
-                                .upgrade_in_event_loop(move |u| u.set_scan_progress(label.into()));
+                            let _ = weak.upgrade_in_event_loop(move |u| {
+                                u.set_scan_fraction(frac);
+                                u.set_scan_progress(label.into());
+                            });
                         }
 
                         if done_now < total_unique && last_partial.elapsed().as_millis() >= 200 {
@@ -2031,7 +3158,14 @@ fn main() -> Result<(), slint::PlatformError> {
                         |r| r.get::<_, bool>(0),
                     )
                     .unwrap_or(false);
-                match store::save_scan_batch(db, &games, &wof_deltas, gen_id as i64, alert_opt_in) {
+                match store::save_scan_batch(
+                    db,
+                    &games,
+                    &wof_deltas,
+                    &wof_skipped_deltas,
+                    gen_id as i64,
+                    alert_opt_in,
+                ) {
                     Ok(Some(alert_title)) => {
                         applog::info(
                             applog::Category::Scan,
@@ -2055,6 +3189,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         None,
                     ),
                 }
+                let _ = store::prune_stale_undiscovered_games(db, &active_ids);
                 let mut offline = store::cached_offline_games(db, &active_ids);
                 for g in &mut offline {
                     if let Ok(Some((complete, checked_at, files))) =
@@ -2154,6 +3289,14 @@ fn main() -> Result<(), slint::PlatformError> {
                     g.incomplete = true;
                     g.size = 0;
                     g.saved = 0;
+                    g.block_reason = Some(
+                        if en {
+                            "Overlapping folder"
+                        } else {
+                            "Folder tumpang tindih"
+                        }
+                        .into(),
+                    );
                     applog::warn(
                         applog::Category::Scan,
                         Some("ROOT_OVERLAP"),
@@ -2292,7 +3435,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let method = compact::MODES
             .get(u.get_method() as usize)
             .copied()
-            .unwrap_or("XPRESS8K");
+            .unwrap_or("LZX");
         let expected_gen = scan_gen_for_analyze.load(std::sync::atomic::Ordering::Acquire);
         struct AnalyzeTarget {
             gid: String,
@@ -2595,15 +3738,76 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     let scan_gen_ready = scan_gen.clone();
     let trend_scope_ready = last_trend_scope.clone();
+    let icon_cache_ready = icon_cache.clone();
+    let icon_pending_ready: Rc<RefCell<std::collections::HashSet<String>>> =
+        Rc::new(RefCell::new(std::collections::HashSet::new()));
+    let icon_tx_ready = ui_msg_tx.clone();
+    let worker_icons_ready = worker.clone();
+    let lq_ready = live_queue.clone();
+    let stats_ready = stats.clone();
     ui.on_ready(move || {
         let Some(u) = weak.upgrade() else { return };
         let current_gen = scan_gen_ready.load(std::sync::atomic::Ordering::Acquire);
         let mut need_refresh = false;
         let mut trigger_analyze = false;
+        type IconReq = (
+            String,
+            String,
+            String,
+            Option<String>,
+            PathBuf,
+            Option<PathBuf>,
+            Option<PathBuf>,
+        );
+        let mut load_icons_for: Vec<IconReq> = Vec::new();
+        let queue_missing_icons = |games: &[Game],
+                                   ic: &std::collections::HashMap<String, slint::Image>,
+                                   pending: &mut std::collections::HashSet<String>,
+                                   out: &mut Vec<IconReq>| {
+            for g in games {
+                if g.offline {
+                    continue;
+                }
+                let k = g.path.to_string_lossy().into_owned();
+                if !ic.contains_key(&k) && pending.insert(k.clone()) {
+                    out.push((
+                        k,
+                        g.id.clone(),
+                        g.platform.clone(),
+                        g.app_id.clone(),
+                        g.path.clone(),
+                        g.launch_exe.clone(),
+                        g.icon_exe.clone(),
+                    ));
+                }
+            }
+        };
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                UiMsg::Cached { games, stamp } => {
+                UiMsg::Cached {
+                    games,
+                    stamp,
+                    icons,
+                } => {
+                    if !icons.is_empty() {
+                        let mut ic = icon_cache_ready.borrow_mut();
+                        let mut pend = icon_pending_ready.borrow_mut();
+                        for (k, raw) in icons {
+                            if !ic.contains_key(&k)
+                                && let Some((img, _)) = raw_icon_to_slint_and_rgba(raw)
+                            {
+                                pend.remove(&k);
+                                ic.insert(k, img);
+                            }
+                        }
+                        need_refresh = true;
+                    }
                     if data.borrow().is_empty() {
+                        {
+                            let ic = icon_cache_ready.borrow();
+                            let mut pend = icon_pending_ready.borrow_mut();
+                            queue_missing_icons(&games, &ic, &mut pend, &mut load_icons_for);
+                        }
                         data.replace(games);
                         if !stamp.is_empty() {
                             u.set_scanned_at(stamp.into());
@@ -2613,6 +3817,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 UiMsg::ScanPartial { gen_id, games } => {
                     if gen_id == current_gen {
+                        {
+                            let ic = icon_cache_ready.borrow();
+                            let mut pend = icon_pending_ready.borrow_mut();
+                            queue_missing_icons(&games, &ic, &mut pend, &mut load_icons_for);
+                        }
                         data.replace(games);
                         need_refresh = true;
                     }
@@ -2633,13 +3842,19 @@ fn main() -> Result<(), slint::PlatformError> {
                             && g.estimate.is_none()
                             && estimate::has_sampleable_candidate(&g.candidate_list)
                     });
+                    {
+                        let ic = icon_cache_ready.borrow();
+                        let mut pend = icon_pending_ready.borrow_mut();
+                        queue_missing_icons(&games, &ic, &mut pend, &mut load_icons_for);
+                    }
                     data.replace(games);
                     if !stamp.is_empty() {
                         u.set_scanned_at(stamp.into());
                     }
                     u.set_notice(notice.into());
                     u.set_scan_progress("".into());
-                    u.set_busy(false);
+                    u.set_scanning(false);
+                    u.set_scan_fraction(0.0);
                     *trend_scope_ready.borrow_mut() = None;
                     need_refresh = true;
                     trigger_analyze = has_uncached
@@ -2687,7 +3902,129 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     need_refresh = true;
                 }
+                UiMsg::IconsLoaded {
+                    items,
+                    done_keys,
+                    persist,
+                } => {
+                    {
+                        let mut pend = icon_pending_ready.borrow_mut();
+                        for k in done_keys {
+                            pend.remove(&k);
+                        }
+                    }
+                    let mut to_persist: Vec<(String, u32, u32, Vec<u8>)> = Vec::new();
+                    let mut inserted_any = false;
+                    {
+                        let mut ic = icon_cache_ready.borrow_mut();
+                        for (k, gid, raw) in items {
+                            if let Some((img, rgba_opt)) = raw_icon_to_slint_and_rgba(raw) {
+                                ic.insert(k, img);
+                                inserted_any = true;
+                                if persist
+                                    && !gid.is_empty()
+                                    && let Some((w, h, bytes)) = rgba_opt
+                                {
+                                    to_persist.push((gid, w, h, bytes));
+                                }
+                            }
+                        }
+                    }
+                    if !to_persist.is_empty() {
+                        worker_icons_ready.send(move |db| {
+                            if let Some(conn) = db {
+                                let _ = store::save_icon_cache_batch(conn, &to_persist);
+                            }
+                        });
+                    }
+                    if inserted_any {
+                        sync_live_queue_ui_state(&u, &lq_ready, &icon_cache_ready.borrow());
+                        need_refresh = true;
+                    }
+                }
+                UiMsg::GameUpdated { game } => {
+                    let mut list = data.borrow_mut();
+                    if let Some(existing) = list
+                        .iter_mut()
+                        .find(|g| g.id == game.id || g.path == game.path)
+                    {
+                        *existing = *game;
+                    }
+                    need_refresh = true;
+                }
+                UiMsg::QueueSync => {
+                    sync_live_queue_ui_state(&u, &lq_ready, &icon_cache_ready.borrow());
+                    need_refresh = true;
+                }
+                UiMsg::LiveTelemetryReset { total_bytes, drive } => {
+                    *stats_ready.borrow_mut() =
+                        monitor::Live::new_for_drive(total_bytes, drive.clone());
+                    u.set_active_job_drive(drive.into());
+                    u.set_rate("—".into());
+                    u.set_eta("—".into());
+                    u.set_elapsed("00:00".into());
+                    u.set_peak_rate("—".into());
+                    u.set_chart(rows(vec![]));
+                    u.set_bytes(format!("0 B / {}", iec(total_bytes)).into());
+                    u.set_verified_saved("0 B".into());
+                    sync_live_queue_ui_state(&u, &lq_ready, &icon_cache_ready.borrow());
+                    need_refresh = true;
+                }
+                UiMsg::LiveBytes(bytes_done) => {
+                    stats_ready.borrow_mut().done = bytes_done;
+                }
             }
+        }
+        if !load_icons_for.is_empty() {
+            let tx_ic = icon_tx_ready.clone();
+            let weak_ic = u.as_weak();
+            std::thread::spawn(move || {
+                const CHUNK_SIZE: usize = 4;
+                let steam_r = discovery::steam_root();
+                let mut batch = Vec::with_capacity(CHUNK_SIZE);
+                let mut done_keys = Vec::with_capacity(CHUNK_SIZE);
+                for (key, gid, plat, app_id, path, launch_exe, icon_exe) in load_icons_for {
+                    let sr = plat
+                        .contains("Steam")
+                        .then_some(steam_r.as_deref())
+                        .flatten();
+                    if let Some(raw) = icons::resolve_game_icon(
+                        sr,
+                        app_id.as_deref(),
+                        launch_exe.as_deref(),
+                        icon_exe.as_deref(),
+                        &path,
+                    ) {
+                        batch.push((key.clone(), gid, raw));
+                    }
+                    done_keys.push(key);
+                    if batch.len() >= CHUNK_SIZE || done_keys.len() >= CHUNK_SIZE * 2 {
+                        let send_items = std::mem::take(&mut batch);
+                        let send_done = std::mem::take(&mut done_keys);
+                        if tx_ic
+                            .send(UiMsg::IconsLoaded {
+                                items: send_items,
+                                done_keys: send_done,
+                                persist: true,
+                            })
+                            .is_ok()
+                        {
+                            let _ = weak_ic.upgrade_in_event_loop(|u| u.invoke_ready());
+                        }
+                    }
+                }
+                if (!batch.is_empty() || !done_keys.is_empty())
+                    && tx_ic
+                        .send(UiMsg::IconsLoaded {
+                            items: batch,
+                            done_keys,
+                            persist: true,
+                        })
+                        .is_ok()
+                {
+                    let _ = weak_ic.upgrade_in_event_loop(|u| u.invoke_ready());
+                }
+            });
         }
         if need_refresh {
             u.invoke_refresh();
@@ -2995,6 +4332,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .into(),
             );
             u.set_chosen(Row::default());
+            u.set_game_detail(GameDetail::default());
             u.set_is_log_detail(false);
             u.set_active_job_id(id_str);
             u.set_active_job_failed(info.failed_count as i32);
@@ -3071,37 +4409,8 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         });
     });
-    let slot_qr = pending.clone();
-    let weak_qr = ui.as_weak();
-    let worker_qr = worker.clone();
-    ui.on_quick_restore(move |key| {
-        let Some(u) = weak_qr.upgrade() else { return };
-        if u.get_busy() || u.get_running() {
-            return;
-        }
-        worker_qr.cancel_idle_analysis();
-        let path = PathBuf::from(key.as_str());
-        let slot = slot_qr.clone();
-        let weak = u.as_weak();
-        u.set_busy(true);
-        worker_qr.send(move |worker_db| {
-            let res = worker_db
-                .as_ref()
-                .ok_or_else(|| "Database tidak tersedia".to_owned())
-                .and_then(|db| engine::prepare(db, &path, None).map_err(|e| e.to_string()));
-            let _ = weak.upgrade_in_event_loop(move |u| {
-                u.set_busy(false);
-                match res {
-                    Ok(plan) => {
-                        *slot.lock().unwrap() = Some(vec![plan]);
-                        u.set_reviewing(true);
-                        u.invoke_start();
-                    }
-                    Err(e) => u.set_notice(e.into()),
-                }
-            });
-        });
-    });
+    // Legacy quick_restore placeholder replaced below by LiveQueue 1-click handler
+    let _ = (&pending, &worker);
     let weak_exp = ui.as_weak();
     ui.on_export_history(move || {
         let Some(u) = weak_exp.upgrade() else { return };
@@ -3282,7 +4591,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let method = if index == -1 {
                 None
             } else if smart {
-                Some("XPRESS8K")
+                Some("LZX")
             } else {
                 let Some(m) = compact::MODES.get(index as usize) else {
                     return;
@@ -3297,7 +4606,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let has_drive_prefix = drive_prefix.is_some();
             let in_scope = |g: &Game| -> bool {
                 if updates_only {
-                    g.update_info.has_candidates() || g.managed
+                    g.update_info.has_candidates()
                 } else if let Some(drv) = drive_prefix {
                     g.drive.eq_ignore_ascii_case(drv)
                 } else if all {
@@ -3310,7 +4619,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let en = metrics::is_english();
             let ds_rows: Vec<Row> = if method.is_some() {
                 data.iter()
-                    .filter(|g| in_scope(g) && g.ready_ignoring_ds() && !g.ready())
+                    .filter(|g| in_scope(g) && g.ready_ignoring_ds() && g.is_direct_storage())
                     .map(|g| {
                         let k = g.path.to_string_lossy().into_owned();
                         Row {
@@ -3342,8 +4651,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 })
                 .map(|g| {
                     let k = g.path.to_string_lossy();
-                    let allow_ds =
-                        !g.ready() && (include_all_ds || per_game_ds.contains(k.as_ref()));
+                    let allow_ds = g.is_direct_storage()
+                        && (include_all_ds || per_game_ds.contains(k.as_ref()));
                     (
                         g.title.clone(),
                         g.path.clone(),
@@ -3390,7 +4699,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                         continue;
                                     }
                                     Some(recommend::Advice::Use(m)) => Some(m),
-                                    _ => Some("XPRESS8K"),
+                                    _ => Some("LZX"),
                                 }
                             } else if updates_only {
                                 last_m
@@ -3569,7 +4878,6 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     telemetry_local::bind(&ui);
-    let stats = Rc::new(RefCell::new(monitor::Live::default()));
     let watch = stats.clone();
     let weak = ui.as_weak();
     ui.on_tick(move || {
@@ -3660,7 +4968,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let method = compact::MODES
                         .get(u.get_method() as usize)
                         .copied()
-                        .unwrap_or("XPRESS8K");
+                        .unwrap_or("LZX");
                     worker_sc.cancel_idle_analysis();
                     u.set_busy(true);
                     u.set_notice(
@@ -3726,6 +5034,9 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     let quit_after_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let signal = Arc::new(AtomicU8::new(0));
+    let live_qflag = quit_after_stop.clone();
+    let live_signal = signal.clone();
+    let live_data = library.clone();
     let ctrl = signal.clone();
     ui.on_control(move |value| ctrl.store(value as u8, Ordering::Release));
     {
@@ -3781,6 +5092,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 })
                 .collect(),
         ));
+        let first_drive = plan.first().map(engine::Plan::drive).unwrap_or_default();
         let (order, plan) = queue::schedule(plan);
         bind_order(&u, order);
         u.set_current(0);
@@ -3800,7 +5112,8 @@ fn main() -> Result<(), slint::PlatformError> {
             .into(),
         );
         u.set_message("".into());
-        *stats.borrow_mut() = monitor::Live::new(volume);
+        u.set_active_job_drive(first_drive.as_str().into());
+        *stats.borrow_mut() = monitor::Live::new_for_drive(volume, first_drive);
         let live = stats.clone();
         let (tx, rx) = std::sync::mpsc::channel::<u128>();
         u.on_record(move || {
@@ -3960,6 +5273,1108 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         });
     });
+    // =========================================================================
+    // v2.1: 1-CLICK LIVE QUEUE, DISK-AWARE DEFERRAL, CUSTOM FOLDERS & AUTO-UPDATE
+    // =========================================================================
+    let sync_live_queue_ui = {
+        let lq = live_queue.clone();
+        let icons_q = icon_cache.clone();
+        Rc::new(move |u: &AppWindow| {
+            sync_live_queue_ui_state(u, &lq, &icons_q.borrow());
+            u.invoke_refresh();
+        })
+    };
+
+    {
+        let weak_cfq = ui.as_weak();
+        let lq_cfq = live_queue.clone();
+        let sync_cfq = sync_live_queue_ui.clone();
+        ui.on_clear_finished_queue(move || {
+            if lq_cfq.clear_finished() > 0
+                && let Some(u) = weak_cfq.upgrade()
+            {
+                sync_cfq(&u);
+            }
+        });
+    }
+    {
+        let weak_caq = ui.as_weak();
+        let lq_caq = live_queue.clone();
+        let sig_caq = live_signal.clone();
+        let sync_caq = sync_live_queue_ui.clone();
+        ui.on_cancel_all_queue(move || {
+            let Some(u) = weak_caq.upgrade() else { return };
+            u.set_paused(false);
+            u.set_stopping(true);
+            lq_caq.clear_waiting();
+            sig_caq.store(2, Ordering::Release);
+            sync_caq(&u);
+        });
+    }
+
+    let kick_live_worker: Rc<dyn Fn(&AppWindow)> = {
+        let lq = live_queue.clone();
+        let active_flag = live_worker_running.clone();
+        let sig = live_signal.clone();
+        let data_all = live_data.clone();
+        let tx_upd = ui_msg_tx.clone();
+        let qflag = live_qflag.clone();
+        let worker_idle_cancel = worker.clone();
+        let sync_fn = sync_live_queue_ui.clone();
+        Rc::new(move |u: &AppWindow| {
+            sync_fn(u);
+            if active_flag
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return;
+            }
+            worker_idle_cancel.cancel_idle_analysis();
+            sig.store(0, Ordering::Release);
+            let all_roots: Vec<PathBuf> = data_all
+                .borrow()
+                .iter()
+                .filter(|g| !g.offline)
+                .map(|g| g.path.clone())
+                .collect();
+            type GameMetaTuple = (
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<PathBuf>,
+                String,
+            );
+            let game_meta: std::collections::HashMap<String, GameMetaTuple> = data_all
+                .borrow()
+                .iter()
+                .map(|g| {
+                    (
+                        g.id.clone(),
+                        (
+                            g.title.clone(),
+                            g.platform.clone(),
+                            g.app_id.clone(),
+                            g.build.clone(),
+                            g.launch_exe.clone(),
+                            g.engine_hint.clone(),
+                        ),
+                    )
+                })
+                .collect();
+            let mode = u.get_worker_mode();
+            let defer_ssd = u.get_defer_busy_ssd();
+            let verify_full = u.get_verify_full();
+            let notify_done = u.get_notify_done();
+            let weak = u.as_weak();
+            let lq_bg = lq.clone();
+            let active_bg = active_flag.clone();
+            let sig_bg = sig.clone();
+            let tx_bg = tx_upd.clone();
+            let qflag_bg = qflag.clone();
+
+            // Bind LiveQueue reorder callback while active
+            {
+                let lq_re = lq.clone();
+                let sync_re = sync_fn.clone();
+                let w_re = u.as_weak();
+                u.on_reorder(move |idx, delta| {
+                    if let Ok(i) = usize::try_from(idx)
+                        && lq_re.shift(i, delta)
+                        && let Some(u) = w_re.upgrade()
+                    {
+                        sync_re(&u);
+                    }
+                });
+            }
+
+            std::thread::spawn(move || {
+                let _ = performance::apply(mode);
+                let mut db = match store::connect() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        active_bg.store(false, std::sync::atomic::Ordering::Release);
+                        let msg = e.to_string();
+                        let _ = weak.upgrade_in_event_loop(move |u| {
+                            u.set_running(false);
+                            u.set_notice(msg.into());
+                        });
+                        return;
+                    }
+                };
+                let _ = db.busy_timeout(std::time::Duration::from_millis(500));
+
+                loop {
+                    if sig_bg.load(Ordering::Acquire) == 2 {
+                        lq_bg.clear_waiting();
+                        break;
+                    }
+                    let busy_disks = engine::active_gaming_disks(&all_roots);
+                    let Some(job) = lq_bg.next_runnable(&busy_disks, defer_ssd) else {
+                        break;
+                    };
+
+                    let _ = tx_bg.send(UiMsg::QueueSync);
+                    let _ = weak.upgrade_in_event_loop({
+                        let title = job.title.clone();
+                        let drv = job.drive.clone();
+                        move |u| {
+                            u.set_running(true);
+                            u.set_stopping(false);
+                            u.set_paused(false);
+                            u.set_gaming_wait(false);
+                            u.set_progress(0.0);
+                            u.set_active_job_name(title.into());
+                            u.set_active_job_drive(drv.into());
+                            u.set_job_text(
+                                if metrics::is_english() {
+                                    "Preparing files…"
+                                } else {
+                                    "Menyiapkan berkas…"
+                                }
+                                .into(),
+                            );
+                            u.invoke_ready();
+                        }
+                    });
+
+                    // Resolve Smart method on the fly if requested
+                    let effective_method = match job.method {
+                        Some("SMART") => {
+                            let sample_path = fs_first_large_sample(&job.root);
+                            match sample_path
+                                .as_deref()
+                                .and_then(|sf| compact::samples(sf, &compact::MODES).ok())
+                                .map(|ms| recommend::choose(&ms))
+                            {
+                                Some(recommend::Advice::Use(m)) => Some(m),
+                                _ => Some("LZX"),
+                            }
+                        }
+                        other => other,
+                    };
+
+                    let prep =
+                        engine::prepare_with_ds(&db, &job.root, effective_method, job.allow_ds);
+                    match prep {
+                        Ok(plan) => {
+                            lq_bg.mark_running(&job.game_id);
+                            let total_files = plan.count().max(1);
+                            let total_bytes = plan.total();
+                            let _ = tx_bg.send(UiMsg::LiveTelemetryReset {
+                                total_bytes,
+                                drive: job.drive.clone(),
+                            });
+                            let _ = weak.upgrade_in_event_loop(|u| u.invoke_ready());
+                            let game_id_prog = job.game_id.clone();
+                            let lq_prog = lq_bg.clone();
+                            let weak_prog = weak.clone();
+                            let tx_prog = tx_bg.clone();
+                            let last_ui = std::cell::Cell::new(
+                                std::time::Instant::now() - std::time::Duration::from_millis(200),
+                            );
+                            let acc_saved = std::cell::Cell::new(0i128);
+                            let last_disk_chk = std::cell::Cell::new(std::time::Instant::now());
+                            let job_disk = job.disk_key.clone();
+                            let job_hdd = job.is_hdd;
+                            let all_roots_gate = all_roots.clone();
+                            let sig_gate = sig_bg.clone();
+                            let weak_gate = weak.clone();
+
+                            let mut gate = || -> Result<(), Box<dyn std::error::Error>> {
+                                if mode == 3 {
+                                    engine::wait_for_games(
+                                        &sig_gate,
+                                        &all_roots_gate,
+                                        &mut |waiting| {
+                                            let _ = weak_gate.upgrade_in_event_loop(move |u| {
+                                                u.set_gaming_wait(waiting);
+                                            });
+                                        },
+                                    )?;
+                                }
+                                // Physical disk deferral check every 2s during active file loop
+                                if (job_hdd || defer_ssd)
+                                    && !job_disk.is_empty()
+                                    && last_disk_chk.get().elapsed().as_secs() >= 2
+                                {
+                                    last_disk_chk.set(std::time::Instant::now());
+                                    let now_busy = engine::active_gaming_disks(&all_roots_gate);
+                                    if now_busy.contains(&job_disk) {
+                                        return Err("DISK_BUSY_DEFER".into());
+                                    }
+                                }
+                                Ok(())
+                            };
+
+                            let run_res = engine::run_prepared(
+                                &mut db,
+                                plan,
+                                &sig_bg,
+                                verify_full,
+                                &mut gate,
+                                |done, total, bytes_done, delta| {
+                                    acc_saved.set(acc_saved.get() + i128::from(delta));
+                                    let frac = if total_bytes > 0 {
+                                        (bytes_done as f32 / total_bytes as f32).clamp(0.0, 1.0)
+                                    } else {
+                                        done as f32 / total.max(1) as f32
+                                    };
+                                    lq_prog.update_progress(
+                                        &game_id_prog,
+                                        frac,
+                                        if metrics::is_english() {
+                                            format!("{done} / {total} files")
+                                        } else {
+                                            format!("{done} / {total} file")
+                                        },
+                                    );
+                                    let _ = tx_prog.send(UiMsg::LiveBytes(bytes_done));
+                                    if done == total || last_ui.get().elapsed().as_millis() >= 120 {
+                                        last_ui.set(std::time::Instant::now());
+                                        let saved_s = if acc_saved.get() > 0 {
+                                            format!("−{}", iec(acc_saved.get() as u128))
+                                        } else if acc_saved.get() < 0 {
+                                            format!("+{}", iec(acc_saved.get().unsigned_abs()))
+                                        } else {
+                                            "0 B".into()
+                                        };
+                                        let _ = tx_prog.send(UiMsg::QueueSync);
+                                        let _ = weak_prog.upgrade_in_event_loop(move |u| {
+                                            u.set_progress(frac);
+                                            u.set_bytes(
+                                                format!(
+                                                    "{} / {}",
+                                                    iec(bytes_done),
+                                                    iec(total_bytes)
+                                                )
+                                                .into(),
+                                            );
+                                            u.set_verified_saved(saved_s.into());
+                                            u.set_job_text(
+                                                if metrics::is_english() {
+                                                    format!("{done} / {total} files verified")
+                                                } else {
+                                                    format!("{done} / {total} file terverifikasi")
+                                                }
+                                                .into(),
+                                            );
+                                            u.invoke_ready();
+                                        });
+                                    }
+                                },
+                            );
+
+                            match run_res {
+                                Ok(sum) => {
+                                    let en = metrics::is_english();
+                                    let saved_u = sum.before_bytes.saturating_sub(sum.after_bytes);
+                                    let pct = if sum.before_bytes > 0 {
+                                        (saved_u as f64 / sum.before_bytes as f64 * 100.0).round()
+                                            as u32
+                                    } else {
+                                        0
+                                    };
+                                    let is_comp = effective_method.is_some();
+                                    let m_lbl = effective_method.unwrap_or("WOF");
+                                    let row_summary = if is_comp
+                                        && sum.verified == 0
+                                        && sum.skipped > 0
+                                    {
+                                        if en {
+                                            format!("Already dense · {} files skipped", sum.skipped)
+                                        } else {
+                                            format!("Sudah padat · {} file dilewati", sum.skipped)
+                                        }
+                                    } else if is_comp {
+                                        if en {
+                                            format!(
+                                                "Saved {} ({pct}%) · SHA-256 ✓",
+                                                iec(u128::from(saved_u))
+                                            )
+                                        } else {
+                                            format!(
+                                                "Hemat {} ({pct}%) · SHA-256 ✓",
+                                                iec(u128::from(saved_u))
+                                            )
+                                        }
+                                    } else if en {
+                                        format!("Decompressed {} files · SHA-256 ✓", sum.verified)
+                                    } else {
+                                        format!("Dekompresi {} file · SHA-256 ✓", sum.verified)
+                                    };
+                                    lq_bg.mark_done(&job.game_id, row_summary);
+                                    let notif_title = if en {
+                                        format!("GameSqueeze · {} finished", job.title)
+                                    } else {
+                                        format!("GameSqueeze · {} selesai", job.title)
+                                    };
+                                    let skip_suffix = if sum.skipped > 0 {
+                                        if en {
+                                            format!(" · {} already dense", sum.skipped)
+                                        } else {
+                                            format!(" · {} sudah padat", sum.skipped)
+                                        }
+                                    } else {
+                                        String::new()
+                                    };
+                                    let notif_body = if is_comp
+                                        && sum.verified == 0
+                                        && sum.skipped > 0
+                                    {
+                                        if en {
+                                            format!(
+                                                "Already dense · {} files skipped ({m_lbl}) — cannot be reduced further",
+                                                sum.skipped
+                                            )
+                                        } else {
+                                            format!(
+                                                "Sudah padat · {} file dilewati ({m_lbl}) — tidak bisa diperkecil lagi",
+                                                sum.skipped
+                                            )
+                                        }
+                                    } else if is_comp {
+                                        if en {
+                                            format!(
+                                                "Saved {} ({pct}%) · {} → {} · {m_lbl}{skip_suffix} · Integrity verified ✓",
+                                                iec(u128::from(saved_u)),
+                                                iec(u128::from(sum.before_bytes)),
+                                                iec(u128::from(sum.after_bytes))
+                                            )
+                                        } else {
+                                            format!(
+                                                "Hemat {} ({pct}%) · {} → {} · {m_lbl}{skip_suffix} · Integritas terverifikasi ✓",
+                                                iec(u128::from(saved_u)),
+                                                iec(u128::from(sum.before_bytes)),
+                                                iec(u128::from(sum.after_bytes))
+                                            )
+                                        }
+                                    } else if en {
+                                        format!(
+                                            "Decompressed {} files · {} → {} · Integrity verified ✓",
+                                            sum.verified,
+                                            iec(u128::from(sum.before_bytes)),
+                                            iec(u128::from(sum.after_bytes))
+                                        )
+                                    } else {
+                                        format!(
+                                            "Dekompresi {} file · {} → {} · Integritas terverifikasi ✓",
+                                            sum.verified,
+                                            iec(u128::from(sum.before_bytes)),
+                                            iec(u128::from(sum.after_bytes))
+                                        )
+                                    };
+                                    if desktop::should_notify(notify_done, mode) {
+                                        desktop::notify_balloon(&notif_title, &notif_body);
+                                    }
+                                    // Fast single-game re-inspect so row, Hero Gauge, and Top Compressed update live!
+                                    let excluded = engine::effective_exclusions(&db);
+                                    let gskipped =
+                                        store::load_game_wof_skipped_by_fid(&db, &job.game_id);
+                                    let skip_m = effective_method
+                                        .or_else(|| updates::last_method(&db, &job.game_id))
+                                        .unwrap_or("LZX");
+                                    let outcome = catalog::inspect_with_cache(
+                                        &job.root,
+                                        &excluded,
+                                        None,
+                                        None,
+                                        Some(&gskipped),
+                                        skip_m,
+                                        job.is_hdd,
+                                        if job.is_hdd { 1 } else { 4 },
+                                        None,
+                                    );
+                                    let mut updated_g = outcome.game;
+                                    if let Ok((m, r)) = engine::managed_from_walk(
+                                        &db,
+                                        &updated_g.id,
+                                        &updated_g.wof_files,
+                                    ) {
+                                        updated_g.managed = m;
+                                        updated_g.restore = r;
+                                    }
+                                    updated_g.wof_files.clear();
+                                    if let Some((t, p, aid, bld, lex, eh)) =
+                                        game_meta.get(&job.game_id)
+                                    {
+                                        updated_g.title = t.clone();
+                                        updated_g.platform = p.clone();
+                                        updated_g.app_id = aid.clone();
+                                        updated_g.build = bld.clone();
+                                        updated_g.launch_exe = lex.clone();
+                                        updated_g.engine_hint = eh.clone();
+                                    } else {
+                                        updated_g.title = job.title.clone();
+                                    }
+                                    if let Ok(info) = updates::detect(
+                                        &db,
+                                        &updated_g.id,
+                                        updated_g.build.as_deref(),
+                                        updated_g.candidates,
+                                    ) {
+                                        updated_g.update_info = info;
+                                    }
+                                    let ds_sources = direct_storage::bundled_sources();
+                                    let doc = direct_storage::match_source(
+                                        &ds_sources,
+                                        &updated_g.platform,
+                                        updated_g.app_id.as_deref(),
+                                        updated_g.build.as_deref(),
+                                    );
+                                    updated_g.ds = direct_storage::classify(
+                                        updated_g.hints.clone(),
+                                        doc,
+                                        !updated_g.incomplete,
+                                        None,
+                                    );
+                                    updated_g.recent_jobs =
+                                        store::recent_game_jobs(&db, &updated_g.id, 3);
+                                    let _ = store::save_scan_batch(
+                                        &mut db,
+                                        std::slice::from_ref(&updated_g),
+                                        &[(updated_g.id.clone(), outcome.wof_delta)],
+                                        &[(updated_g.id.clone(), outcome.wof_skipped_delta)],
+                                        1,
+                                        false,
+                                    );
+                                    let recent_opt = store::history(&db).ok();
+                                    let _ = tx_bg.send(UiMsg::GameUpdated {
+                                        game: Box::new(updated_g),
+                                    });
+                                    let _ = tx_bg.send(UiMsg::QueueSync);
+                                    let _ = weak.upgrade_in_event_loop(move |u| {
+                                        u.set_notice(notif_body.into());
+                                        if let Some(hist) = recent_opt {
+                                            let r4: Vec<Row> = hist
+                                                .iter()
+                                                .take(4)
+                                                .map(|h| Row {
+                                                    key: h.id.to_string().into(),
+                                                    name: h.title.as_str().into(),
+                                                    meta: h.summary.as_str().into(),
+                                                    can: h.state == "Selesai",
+                                                    ..Default::default()
+                                                })
+                                                .collect();
+                                            u.set_recent_activities(rows(r4));
+                                            u.set_history(rows(
+                                                hist.into_iter()
+                                                    .map(|h| Row {
+                                                        key: h.id.to_string().into(),
+                                                        name: h.title.into(),
+                                                        meta: h.summary.into(),
+                                                        ..Default::default()
+                                                    })
+                                                    .collect(),
+                                            ));
+                                        }
+                                        u.invoke_ready();
+                                    });
+                                }
+                                Err(e) if e.to_string().contains("DISK_BUSY_DEFER") => {
+                                    // Physical disk became busy mid-run -> defer cleanly & jump to other drives!
+                                    lq_bg.defer_job(
+                                        &job.game_id,
+                                        if metrics::is_english() {
+                                            format!("Deferred · {} busy (gaming)", job.drive)
+                                        } else {
+                                            format!("Tunda · {} sibuk (gaming)", job.drive)
+                                        },
+                                    );
+                                    let _ = tx_bg.send(UiMsg::QueueSync);
+                                    let msg = if metrics::is_english() {
+                                        format!(
+                                            "{} deferred (game running on {}); switching to other drives…",
+                                            job.title, job.drive
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} ditunda otomatis (sedang main di {}); lanjut ke drive lain…",
+                                            job.title, job.drive
+                                        )
+                                    };
+                                    let _ = weak.upgrade_in_event_loop(move |u| {
+                                        u.set_notice(msg.into());
+                                        u.invoke_ready();
+                                    });
+                                }
+                                Err(e) => {
+                                    lq_bg.mark_failed(&job.game_id, e.to_string());
+                                    let _ = tx_bg.send(UiMsg::QueueSync);
+                                    let msg = format!("{}: {e}", job.title);
+                                    let _ = weak.upgrade_in_event_loop(move |u| {
+                                        u.set_notice(msg.into());
+                                        u.invoke_ready();
+                                    });
+                                    let _ = total_files;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            lq_bg.mark_failed(&job.game_id, e.to_string());
+                            let _ = tx_bg.send(UiMsg::QueueSync);
+                            let msg = format!("{}: {e}", job.title);
+                            let _ = weak.upgrade_in_event_loop(move |u| {
+                                u.set_notice(msg.into());
+                                u.invoke_ready();
+                            });
+                        }
+                    }
+
+                    // Reset single-item skip signal (3) after finishing/skipping active item
+                    if sig_bg.load(Ordering::Acquire) == 3 {
+                        sig_bg.store(0, Ordering::Release);
+                    }
+                }
+
+                let _ = performance::apply(2);
+                active_bg.store(false, std::sync::atomic::Ordering::Release);
+                let def_left = lq_bg
+                    .snapshot()
+                    .iter()
+                    .filter(|j| j.state == queue::LiveJobState::Deferred)
+                    .count() as i32;
+                let _ = tx_bg.send(UiMsg::QueueSync);
+                let _ = weak.upgrade_in_event_loop(move |u| {
+                    u.set_running(false);
+                    u.set_stopping(false);
+                    u.set_paused(false);
+                    u.set_gaming_wait(false);
+                    u.set_active_job_drive("".into());
+                    u.set_eta("—".into());
+                    u.set_rate("—".into());
+                    if def_left > 0 {
+                        u.set_notice(
+                            if metrics::is_english() {
+                                format!(
+                                    "{def_left} job(s) deferred while gaming — will auto-resume when game closes."
+                                )
+                            } else {
+                                format!(
+                                    "{def_left} antrean ditunda karena disk sibuk (gaming) — lanjut otomatis setelah game ditutup."
+                                )
+                            }
+                            .into(),
+                        );
+                    }
+                    u.invoke_ready();
+                    if qflag_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = slint::quit_event_loop();
+                    }
+                });
+            });
+        })
+    };
+
+    let enqueue_by_key = {
+        let data_eq = library.clone();
+        let lq_eq = live_queue.clone();
+        let kick_eq = kick_live_worker.clone();
+        Rc::new(
+            move |u: &AppWindow, key: &str, method_opt: Option<&'static str>, allow_ds: bool| {
+                let maybe_game = data_eq
+                    .borrow()
+                    .iter()
+                    .find(|g| g.path.to_string_lossy() == key)
+                    .cloned();
+                let Some(g) = maybe_game else { return };
+                let topo = storage::drive_topology(&g.drive);
+                let job = queue::LiveJob {
+                    game_id: if g.id.is_empty() {
+                        key.to_owned()
+                    } else {
+                        g.id.clone()
+                    },
+                    title: g.title.clone(),
+                    root: g.path.clone(),
+                    drive: g.drive.clone(),
+                    disk_key: topo.disk_key,
+                    is_hdd: topo.is_hdd,
+                    method: method_opt,
+                    allow_ds,
+                    state: queue::LiveJobState::Pending,
+                    progress: 0.0,
+                    note: String::new(),
+                };
+                if lq_eq.enqueue(job) {
+                    kick_eq(u);
+                }
+            },
+        )
+    };
+
+    {
+        let weak_qc = ui.as_weak();
+        let enq = enqueue_by_key.clone();
+        ui.on_quick_compress(move |key, allow_ds| {
+            let Some(u) = weak_qc.upgrade() else { return };
+            let m_idx = u.get_method();
+            let method = if m_idx == 4 {
+                Some("SMART")
+            } else {
+                Some(compact::MODES.get(m_idx as usize).copied().unwrap_or("LZX"))
+            };
+            enq(&u, key.as_str(), method, allow_ds);
+        });
+    }
+    {
+        let weak_qrc = ui.as_weak();
+        let data_qrc = library.clone();
+        let enq = enqueue_by_key.clone();
+        ui.on_quick_recompress(move |key| {
+            let Some(u) = weak_qrc.upgrade() else { return };
+            let (last_m, is_ds) = data_qrc
+                .borrow()
+                .iter()
+                .find(|g| g.path.to_string_lossy() == key.as_str())
+                .map(|g| {
+                    (
+                        g.update_info.last_method.clone(),
+                        !g.hints.is_empty() || g.ds.doc.is_some(),
+                    )
+                })
+                .unwrap_or((None, false));
+            let method = last_m
+                .as_deref()
+                .and_then(|lm| compact::MODES.iter().copied().find(|m| *m == lm))
+                .or_else(|| compact::MODES.get(u.get_method() as usize).copied())
+                .unwrap_or("LZX");
+            enq(&u, key.as_str(), Some(method), is_ds);
+        });
+    }
+    {
+        let weak_qr = ui.as_weak();
+        let enq = enqueue_by_key.clone();
+        ui.on_quick_restore(move |key| {
+            if let Some(u) = weak_qr.upgrade() {
+                enq(&u, key.as_str(), None, true);
+            }
+        });
+    }
+    {
+        let weak_cg = ui.as_weak();
+        let lq_cg = live_queue.clone();
+        let data_cg = library.clone();
+        let sig_cg = live_signal.clone();
+        let sync_cg = sync_live_queue_ui.clone();
+        ui.on_cancel_game(move |key| {
+            let Some(u) = weak_cg.upgrade() else { return };
+            let gid = data_cg
+                .borrow()
+                .iter()
+                .find(|g| g.path.to_string_lossy() == key.as_str())
+                .map(|g| {
+                    if g.id.is_empty() {
+                        key.to_string()
+                    } else {
+                        g.id.clone()
+                    }
+                })
+                .unwrap_or_else(|| key.to_string());
+            if lq_cg.remove_waiting(&gid) {
+                sync_cg(&u);
+            } else if lq_cg.is_active(&gid) {
+                // Gracefully stop current game after active file finishes
+                sig_cg.store(3, Ordering::Release);
+                u.set_stopping(true);
+            }
+        });
+    }
+    {
+        let weak_all = ui.as_weak();
+        let data_all = library.clone();
+        let enq = enqueue_by_key.clone();
+        ui.on_compress_safe_all(move || {
+            let Some(u) = weak_all.upgrade() else { return };
+            let scope = u.get_scope().to_string();
+            let m_idx = u.get_method();
+            let method = if m_idx == 4 {
+                Some("SMART")
+            } else {
+                Some(compact::MODES.get(m_idx as usize).copied().unwrap_or("LZX"))
+            };
+            let keys: Vec<String> = data_all
+                .borrow()
+                .iter()
+                .filter(|g| g.ready() && (scope.is_empty() || g.drive.eq_ignore_ascii_case(&scope)))
+                .map(|g| g.path.to_string_lossy().into_owned())
+                .collect();
+            for k in keys {
+                enq(&u, &k, method, false);
+            }
+        });
+    }
+    {
+        let weak_m = ui.as_weak();
+        ui.on_set_method(move |idx| {
+            if let Some(u) = weak_m.upgrade() {
+                let pref_id = if idx == 4 { 28 } else { 12 + idx };
+                u.invoke_preference(pref_id);
+            }
+        });
+    }
+    {
+        let weak_pd = ui.as_weak();
+        let lq_pd = live_queue.clone();
+        let data_pd = library.clone();
+        let kick_pd = kick_live_worker.clone();
+        ui.on_poll_deferred(move || {
+            let Some(u) = weak_pd.upgrade() else { return };
+            if !lq_pd.has_deferred() || u.get_running() {
+                return;
+            }
+            let roots: Vec<PathBuf> = data_pd
+                .borrow()
+                .iter()
+                .filter(|g| !g.offline)
+                .map(|g| g.path.clone())
+                .collect();
+            let busy = engine::active_gaming_disks(&roots);
+            let defer_ssd = u.get_defer_busy_ssd();
+            let can_resume = lq_pd.snapshot().iter().any(|j| {
+                j.state == queue::LiveJobState::Deferred
+                    && (!busy.contains(&j.disk_key) || (!j.is_hdd && !defer_ssd))
+            });
+            if can_resume {
+                kick_pd(&u);
+            }
+        });
+    }
+
+    // Custom Scan Folders & Non-Launcher Detector Callbacks
+    {
+        let weak_cf = ui.as_weak();
+        ui.on_add_custom_folder(move || {
+            let Some(u) = weak_cf.upgrade() else { return };
+            let en = metrics::is_english();
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_title(if en {
+                    "Select custom game folder or collection root"
+                } else {
+                    "Pilih folder game atau koleksi game Non-Launcher"
+                })
+                .pick_folder()
+                && let Ok(db) = store::connect()
+                && let Ok(list) = store::add_custom_scan_root(&db, &dir)
+            {
+                u.set_custom_folder_count(list.len() as i32);
+                u.invoke_scan(false);
+            }
+        });
+    }
+    {
+        let weak_rm = ui.as_weak();
+        ui.on_remove_custom_folder(move |path_s| {
+            let Some(u) = weak_rm.upgrade() else { return };
+            if let Ok(db) = store::connect()
+                && let Ok(list) = store::remove_custom_scan_root(&db, Path::new(path_s.as_str()))
+            {
+                u.set_custom_folder_count(list.len() as i32);
+                u.invoke_scan(false);
+            }
+        });
+    }
+    {
+        let weak_rs = ui.as_weak();
+        ui.on_rescan_custom(move || {
+            if let Some(u) = weak_rs.upgrade() {
+                u.invoke_scan(false);
+            }
+        });
+    }
+    {
+        let weak_fg = ui.as_weak();
+        ui.on_force_game(move |path_s| {
+            let Some(u) = weak_fg.upgrade() else { return };
+            if let Ok(db) = store::connect()
+                && store::add_forced_game(&db, Path::new(path_s.as_str())).is_ok()
+            {
+                u.invoke_scan(false);
+            }
+        });
+    }
+    {
+        let weak_ig = ui.as_weak();
+        ui.on_ignore_folder(move |path_s| {
+            let Some(u) = weak_ig.upgrade() else { return };
+            if let Ok(db) = store::connect()
+                && store::add_ignored_folder(&db, Path::new(path_s.as_str())).is_ok()
+            {
+                u.invoke_scan(false);
+            }
+        });
+    }
+
+    // External GitHub links (KazumaS0w0/Gamesqueeze)
+    ui.on_open_url(move |url| {
+        let _ = desktop::open_external_url(url.as_str());
+    });
+
+    // Live Locale Refresh (re-translates History, Recent Activity, Trends, Logs, Queue, Game recent_jobs instantly on ID <-> EN switch!)
+    {
+        let weak_loc = ui.as_weak();
+        let data_loc = library.clone();
+        let sync_loc = sync_live_queue_ui.clone();
+        ui.on_refresh_locale(move || {
+            let Some(u) = weak_loc.upgrade() else { return };
+            if let Ok(db) = store::connect() {
+                if let Ok(hist) = store::history(&db) {
+                    let r4: Vec<Row> = hist
+                        .iter()
+                        .take(4)
+                        .map(|h| Row {
+                            key: h.id.to_string().into(),
+                            name: h.title.as_str().into(),
+                            meta: h.summary.as_str().into(),
+                            can: h.state == "Selesai",
+                            ..Default::default()
+                        })
+                        .collect();
+                    u.set_recent_activities(rows(r4));
+                    let flt = u.get_history_filter();
+                    u.set_history(rows(
+                        hist.into_iter()
+                            .filter(|h| match flt {
+                                1 => h.state == "Selesai",
+                                2 => h.state == "Parsial",
+                                3 => h.state == "Terhenti" || h.state == "Terputus",
+                                _ => true,
+                            })
+                            .map(|h| Row {
+                                key: h.id.to_string().into(),
+                                name: h.title.into(),
+                                meta: h.summary.into(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    ));
+                }
+                for g in data_loc.borrow_mut().iter_mut() {
+                    if !g.id.is_empty() {
+                        g.recent_jobs = store::recent_game_jobs(&db, &g.id, 3);
+                    }
+                    if g.offline {
+                        g.block_reason = Some(
+                            if metrics::is_english() {
+                                "Offline drive or folder unreachable"
+                            } else {
+                                "Drive offline atau folder tidak terjangkau"
+                            }
+                            .into(),
+                        );
+                    }
+                }
+            }
+            let scope = u.get_scope().to_string();
+            refresh_trends(&u, &scope);
+            sync_logs_ui(&u, true);
+            sync_loc(&u);
+            u.set_notice("".into());
+            u.set_update_status("".into());
+            u.invoke_refresh();
+        });
+    }
+
+    // One-time Tutorial dismiss persistence (always saved on first close/skip/finish)
+    {
+        let weak_tut = ui.as_weak();
+        ui.on_dismiss_tutorial(move |_| {
+            if let Some(u) = weak_tut.upgrade() {
+                u.invoke_preference(34);
+            }
+        });
+    }
+
+    // GitHub Auto-Update callbacks
+    let latest_release: Arc<Mutex<Option<self_update::ReleaseInfo>>> = Arc::new(Mutex::new(None));
+    let staged_exe: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    {
+        let weak_cu = ui.as_weak();
+        let rel_slot = latest_release.clone();
+        ui.on_check_update(move || {
+            let Some(u) = weak_cu.upgrade() else { return };
+            u.set_update_stage(1);
+            u.set_update_status(
+                if metrics::is_english() {
+                    "Checking GitHub Releases (KazumaS0w0/Gamesqueeze)…"
+                } else {
+                    "Memeriksa rilis terbaru di GitHub (KazumaS0w0/Gamesqueeze)…"
+                }
+                .into(),
+            );
+            let weak = u.as_weak();
+            let rel_rc = rel_slot.clone();
+            let (tx_u, rx_u) =
+                std::sync::mpsc::channel::<Result<Option<self_update::ReleaseInfo>, String>>();
+            std::thread::spawn(move || {
+                let res = self_update::check_latest(env!("CARGO_PKG_VERSION"));
+                let _ = tx_u.send(res);
+                let _ = weak.upgrade_in_event_loop(move |u| {
+                    let en = metrics::is_english();
+                    match rx_u.recv() {
+                        Ok(Ok(Some(info))) => {
+                            let ver = info.version.clone();
+                            let notes: String =
+                                info.notes.lines().take(3).collect::<Vec<_>>().join(" · ");
+                            *rel_rc.lock().unwrap() = Some(info);
+                            u.set_update_stage(2);
+                            u.set_update_available_ver(ver.as_str().into());
+                            u.set_update_notes(notes.into());
+                            u.set_update_status(
+                                if en {
+                                    format!("New version v{ver} is available!")
+                                } else {
+                                    format!("Versi baru v{ver} tersedia untuk diunduh!")
+                                }
+                                .into(),
+                            );
+                        }
+                        Ok(Ok(None)) => {
+                            u.set_update_stage(5);
+                            u.set_update_status(
+                                if en {
+                                    format!(
+                                        "Up to date (v{} is the latest version).",
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                } else {
+                                    format!("Sudah versi terbaru (v{}).", env!("CARGO_PKG_VERSION"))
+                                }
+                                .into(),
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            u.set_update_stage(6);
+                            u.set_update_status(e.into());
+                        }
+                        Err(_) => {
+                            u.set_update_stage(6);
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let weak_du = ui.as_weak();
+        let rel_slot = latest_release.clone();
+        let staged_slot = staged_exe.clone();
+        ui.on_download_update(move || {
+            let Some(u) = weak_du.upgrade() else { return };
+            let Some(info) = rel_slot.lock().unwrap().clone() else {
+                return;
+            };
+            u.set_update_stage(3);
+            u.set_update_progress(0.05);
+            u.set_update_status(
+                if metrics::is_english() {
+                    format!("Downloading v{}…", info.version)
+                } else {
+                    format!("Mengunduh v{}…", info.version)
+                }
+                .into(),
+            );
+            let weak = u.as_weak();
+            let staged_rc = staged_slot.clone();
+            let (tx_d, rx_d) = std::sync::mpsc::channel::<Result<PathBuf, String>>();
+            std::thread::spawn(move || {
+                let dest = std::env::temp_dir().join("GameSqueeze-update");
+                let w_p = weak.clone();
+                let res = self_update::download_update(&info, &dest, |dl, tot| {
+                    if tot > 0 {
+                        let frac = dl as f32 / tot as f32;
+                        let _ = w_p.upgrade_in_event_loop(move |u| u.set_update_progress(frac));
+                    }
+                });
+                let _ = tx_d.send(res);
+                let _ = weak.upgrade_in_event_loop(move |u| {
+                    let en = metrics::is_english();
+                    match rx_d.recv() {
+                        Ok(Ok(path)) => {
+                            *staged_rc.lock().unwrap() = Some(path);
+                            u.set_update_stage(4);
+                            u.set_update_progress(1.0);
+                            u.set_update_status(
+                                if en {
+                                    "Update downloaded & verified ✓ Ready to install and restart."
+                                } else {
+                                    "Pembaruan diunduh & terverifikasi ✓ Siap dipasang dan restart."
+                                }
+                                .into(),
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            u.set_update_stage(6);
+                            u.set_update_status(e.into());
+                        }
+                        Err(_) => {
+                            u.set_update_stage(6);
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let weak_au = ui.as_weak();
+        let staged_slot = staged_exe.clone();
+        ui.on_apply_update(move || {
+            let Some(u) = weak_au.upgrade() else { return };
+            let Some(path) = staged_slot.lock().unwrap().clone() else {
+                return;
+            };
+            match self_update::apply_update_and_relaunch(&path, u.get_running()) {
+                Ok(()) => {
+                    let _ = slint::quit_event_loop();
+                }
+                Err(e) => {
+                    u.set_update_stage(6);
+                    u.set_update_status(e.into());
+                }
+            }
+        });
+    }
+
+    // Non-blocking startup auto-update check (max once per 24h)
+    if let Ok(db) = store::connect()
+        && store::bool_setting(&db, "auto_update", true)
+    {
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let last_chk = store::get_setting(&db, "last_update_check")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if now_s.saturating_sub(last_chk) >= 86_400 {
+            let _ = store::set_setting(&db, "last_update_check", &now_s.to_string());
+            let weak_bg = ui.as_weak();
+            std::thread::spawn(move || {
+                if let Ok(Some(info)) = self_update::check_latest(env!("CARGO_PKG_VERSION")) {
+                    let ver = info.version;
+                    let _ = weak_bg.upgrade_in_event_loop(move |u| {
+                        u.set_update_available_ver(ver.as_str().into());
+                        u.set_update_stage(2);
+                        u.set_update_status(
+                            if metrics::is_english() {
+                                format!("New version v{ver} available on GitHub!")
+                            } else {
+                                format!("Versi baru v{ver} tersedia di GitHub!")
+                            }
+                            .into(),
+                        );
+                    });
+                }
+            });
+        }
+    }
+
     let res = desktop::run(&ui, instance, silent);
     applog::clear_ui_notifier();
     applog::info(
@@ -3998,6 +6413,44 @@ fn e06_perf() {
         model.row_data(42).unwrap().meta.as_str(),
         "50 / 100 file terverifikasi"
     );
+}
+
+fn fs_first_large_sample(root: &Path) -> Option<PathBuf> {
+    let mut stack = vec![root.to_owned()];
+    let mut best: Option<(u64, PathBuf)> = None;
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > 1500 {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if !engine::segment_excluded(&entry.file_name()) {
+                    stack.push(entry.path());
+                }
+            } else if ft.is_file() {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if len >= (1 << 20)
+                    && engine::eligible(
+                        entry.path().strip_prefix(root).unwrap_or(Path::new("")),
+                        len,
+                    )
+                    && best.as_ref().is_none_or(|(b, _)| len > *b)
+                {
+                    best = Some((len, entry.path()));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 #[test]
@@ -4105,12 +6558,14 @@ fn os_queue_view() {
                 window.unwrap().set_theme(i - 7);
             }
         });
-        click(90., 656.);
+        click(80., 736.);
         assert_eq!(app.get_page(), 5);
-        click(710., 420.);
+        click(668., 456.);
         assert_eq!(choice.get(), 6);
+        click(622., 80.);
+        assert_eq!(app.get_settings_tab(), 2);
         for i in 0..5 {
-            click(305. + 110. * i as f32, 555.);
+            click(311. + 114. * i as f32, 255.);
             assert_eq!(choice.get(), 7 + i);
             assert_eq!(app.get_theme(), i);
             let image = app.window().take_snapshot().unwrap();
@@ -4122,13 +6577,13 @@ fn os_queue_view() {
             };
             if i < 4 {
                 assert_eq!(
-                    pixel(220, 12),
-                    [[13, 16, 21], [25, 26, 29], [0, 0, 0], [244, 246, 251]][i as usize]
+                    pixel(225, 56),
+                    [[10, 13, 18], [11, 15, 23], [0, 0, 0], [243, 246, 250]][i as usize]
                 );
             }
-            let background = pixel(14, 108);
+            let background = pixel(14, 105);
             assert!(
-                (99..121).any(|y| (18..40).any(|x| pixel(x, y) != background)),
+                (94..118).any(|y| (18..40).any(|x| pixel(x, y) != background)),
                 "Dashboard icon missing"
             );
         }
@@ -4143,23 +6598,28 @@ fn os_queue_view() {
         assert_eq!(jobs.next(), Some(0));
         telemetry_local::bind(&app);
         app.set_running(true);
-        click(90., 360.);
+        // Click Antrean sidebar item (WORKSPACE list)
+        click(110., 250.);
         assert_eq!(app.get_page(), 9);
-        click(1125., 450.);
+        app.set_page(0);
+        // Click Top Bar Status Pill (1180px window; shifted left of 120px frameless window caption controls)
+        click(994., 26.);
+        assert_eq!(app.get_page(), 9);
+        click(1088., 552.);
         assert_eq!(app.get_queue().row_data(1).unwrap().name, "Gamma");
-        click(1080., 450.);
+        click(1046., 552.);
         assert_eq!(app.get_queue().row_data(0).unwrap().name, "Test");
-        click(1080., 502.);
+        click(1046., 604.);
         assert_eq!(app.get_queue().row_data(1).unwrap().name, "Beta");
         assert_eq!(jobs.next(), Some(1));
-        click(1125., 450.);
+        click(1088., 552.);
         assert_eq!(app.get_queue().row_data(1).unwrap().name, "Beta");
         assert_eq!(jobs.next(), Some(2));
         let mut live = monitor::Live::new(4194304);
         live.done = 1048576;
         live.refresh(&app);
         assert_eq!(app.get_chart().row_count(), 1);
-        assert_eq!(app.get_eta(), "0:03");
+        assert_eq!(app.get_eta(), "00:03");
         app.invoke_sample_load(false);
         app.invoke_sample_load(true);
         assert_eq!(app.get_cpu_value(), "—");
@@ -4167,17 +6627,15 @@ fn os_queue_view() {
         assert_eq!(app.get_cpu_chart().row_count(), 1);
         assert_eq!(app.get_write_chart().row_count(), 1);
         assert_eq!(app.get_read_chart().row_count(), 1);
-        for (x, id) in [(380., 1), (470., 2), (564., 3), (286., 0)] {
-            click(x, 245.);
+        for (x, id) in [(358., 1), (427., 2), (496., 3), (289., 0)] {
+            click(x, 275.);
             assert_eq!(app.get_metric(), id);
         }
-        click(820., 326.);
+        click(1016., 147.);
         assert!(app.get_paused());
-        click(820., 326.);
+        click(1016., 147.);
         assert!(!app.get_paused());
-        click(90., 154.);
-        assert_eq!(app.get_page(), 1);
-        click(1100., 120.);
+        app.set_page(1);
         let sample = Game {
             title: "Fixture".into(),
             platform: "Steam".into(),
@@ -4188,15 +6646,25 @@ fn os_queue_view() {
             ..Default::default()
         };
         let empty_sel = std::collections::HashSet::new();
-        render(&app, &[sample], "", "", false, &empty_sel);
+        let empty_icons = std::collections::HashMap::new();
+        render(
+            &app,
+            &[sample],
+            "",
+            "",
+            false,
+            &empty_sel,
+            &empty_icons,
+            &[],
+        );
         let row = app.get_games().row_data(0).unwrap();
         assert_eq!(row.saved_label, "0 B");
         assert_eq!(row.estimate_label, "—");
         assert!(row.meta.contains("Steam"));
-        click(420., 334.);
+        click(420., 344.);
         assert_eq!(app.get_view(), 1);
         assert_eq!(app.get_tiles().row_count(), 1);
-        click(540., 334.);
+        click(534., 344.);
         assert_eq!(app.get_view(), 2);
         app.set_volumes(rows(vec![Row {
             name: "D:".into(),
@@ -4204,9 +6672,9 @@ fn os_queue_view() {
             ratio: 0.6,
             ..Default::default()
         }]));
-        click(425., 400.);
+        click(425., 402.);
         assert_eq!(app.get_page(), 2);
-        click(1020., 43.);
+        click(994., 26.);
         assert_eq!(app.get_page(), 9);
         let weak = app.as_weak();
         slint::Timer::single_shot(std::time::Duration::from_millis(1450), move || {
@@ -4228,6 +6696,8 @@ fn os_queue_view() {
                 "",
                 false,
                 &std::collections::HashSet::new(),
+                &std::collections::HashMap::new(),
+                &[],
             );
             assert_eq!(app.get_savings(), "1,0 MiB");
             assert_eq!(app.get_games().row_data(0).unwrap().saved_label, "1,0 MiB");
@@ -4341,37 +6811,77 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
     let sample_games = vec![
         Game {
             id: "v1:1".into(),
-            title: "Cyber Frontier 2099".into(),
+            title: "Cyberpunk 2077".into(),
             platform: "Steam".into(),
+            engine_hint: "REDengine".into(),
             drive: "D:".into(),
-            path: PathBuf::from(r"D:\SteamLibrary\steamapps\common\CyberFrontier"),
-            size: 68 << 30,
-            allocated: 48 << 30,
-            saved: 20 << 30,
-            eligible: 14 << 30,
-            wof: 42,
-            wof_logical: 54 << 30,
-            candidates: 12,
+            path: PathBuf::from(r"D:\SteamLibrary\steamapps\common\Cyberpunk 2077"),
+            size: 92 << 30,
+            allocated: 62 << 30,
+            saved: 30 << 30,
+            eligible: 0,
+            wof: 420,
+            wof_logical: 86 << 30,
+            candidates: 0,
+            estimate: None,
+            managed: true,
+            restore: true,
+            ..Default::default()
+        },
+        Game {
+            id: "v3:2".into(),
+            title: "Baldur's Gate 3".into(),
+            platform: "GOG".into(),
+            engine_hint: "Divinity 4.0".into(),
+            drive: "E:".into(),
+            path: PathBuf::from(r"E:\GOG Games\Baldurs Gate 3"),
+            size: 138 << 30,
+            allocated: 112 << 30,
+            saved: 26 << 30,
+            eligible: 0,
+            wof: 310,
+            wof_logical: 130 << 30,
+            candidates: 0,
+            estimate: None,
+            managed: true,
+            restore: true,
+            ..Default::default()
+        },
+        Game {
+            id: "v3:3".into(),
+            title: "Red Dead Redemption 2".into(),
+            platform: "Rockstar".into(),
+            engine_hint: "RAGE Engine".into(),
+            drive: "E:".into(),
+            path: PathBuf::from(r"E:\Games\Red Dead Redemption 2"),
+            size: 118 << 30,
+            allocated: 94 << 30,
+            saved: 24 << 30,
+            eligible: 12 << 30,
+            wof: 280,
+            wof_logical: 102 << 30,
+            candidates: 8,
             estimate: Some(4 << 30),
             managed: true,
             restore: true,
             ..Default::default()
         },
         Game {
-            id: "v2:2".into(),
-            title: "Starlight Odyssey".into(),
-            platform: "Epic".into(),
+            id: "v2:4".into(),
+            title: "Forza Horizon 5".into(),
+            platform: "Xbox".into(),
+            engine_hint: "ForzaTech".into(),
             drive: "C:".into(),
-            path: PathBuf::from(r"C:\EpicGames\StarlightOdyssey"),
-            size: 42 << 30,
-            allocated: 42 << 30,
+            path: PathBuf::from(r"C:\XboxGames\Forza Horizon 5"),
+            size: 112 << 30,
+            allocated: 112 << 30,
             saved: 0,
-            eligible: 36 << 30,
-            candidates: 24,
-            estimate: Some(11 << 30),
-            hints: vec![r"Engine\Binaries\dstorage.dll".into()],
+            eligible: 96 << 30,
+            candidates: 38,
+            estimate: Some(34 << 30),
+            hints: vec![r"Content\dstorage.dll".into()],
             ds: direct_storage::classify(
-                vec![r"Engine\Binaries\dstorage.dll".into()],
+                vec![r"Content\dstorage.dll".into()],
                 None,
                 true,
                 Some(1_700_000_000),
@@ -4379,21 +6889,115 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
             ..Default::default()
         },
         Game {
-            id: "v1:3".into(),
-            title: "Alpine Rally Pro".into(),
-            platform: "Manual".into(),
+            id: "v1:5".into(),
+            title: "Elden Ring".into(),
+            platform: "Epic".into(),
+            engine_hint: "FromSoftware".into(),
             drive: "D:".into(),
-            path: PathBuf::from(r"D:\Games\AlpineRally"),
-            size: 18 << 30,
-            allocated: 12 << 30,
-            saved: 6 << 30,
-            wof: 18,
-            wof_logical: 18 << 30,
-            managed: true,
-            restore: true,
+            path: PathBuf::from(r"D:\Epic Games\Elden Ring"),
+            size: 62 << 30,
+            allocated: 62 << 30,
+            saved: 0,
+            eligible: 54 << 30,
+            candidates: 24,
+            estimate: Some(22 << 30),
+            ..Default::default()
+        },
+        Game {
+            id: "v1:6".into(),
+            title: "Hollow Knight".into(),
+            platform: "Non-Launcher".into(),
+            engine_hint: "Unity".into(),
+            drive: "D:".into(),
+            path: PathBuf::from(r"D:\Games\Hollow Knight"),
+            size: 34 << 30,
+            allocated: 34 << 30,
+            saved: 0,
+            eligible: 30 << 30,
+            candidates: 16,
+            estimate: Some(18 << 30),
             ..Default::default()
         },
     ];
+    // Synthetic normalized RGBA game icons (testing opaque full-bleed rounded-tile AND centered transparent silhouette!)
+    let mut qa_icons = std::collections::HashMap::new();
+    let make_opaque_tile = |r0: u8, g0: u8, b0: u8, r1: u8, g1: u8, b1: u8| -> slint::Image {
+        let mut raw = vec![0u8; 64 * 64 * 4];
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let t = (x + y) as f32 / 126.0;
+                let idx = ((y * 64 + x) * 4) as usize;
+                raw[idx] = (f32::from(r0) * (1.0 - t) + f32::from(r1) * t) as u8;
+                raw[idx + 1] = (f32::from(g0) * (1.0 - t) + f32::from(g1) * t) as u8;
+                raw[idx + 2] = (f32::from(b0) * (1.0 - t) + f32::from(b1) * t) as u8;
+                raw[idx + 3] = 255;
+            }
+        }
+        let norm = icons::normalize_rgba_icon(
+            &raw,
+            64,
+            64,
+            icons::NORMALIZED_ICON_SIZE,
+            icons::NORMALIZED_ICON_RADIUS,
+        );
+        slint::Image::from_rgba8(
+            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                &norm,
+                icons::NORMALIZED_ICON_SIZE,
+                icons::NORMALIZED_ICON_SIZE,
+            ),
+        )
+    };
+    let make_silhouette = |r: u8, g: u8, b: u8| -> slint::Image {
+        // Off-center diamond emblem on transparent 64x64 canvas -> normalizer must center it cleanly!
+        let mut raw = vec![0u8; 64 * 64 * 4];
+        for y in 4..44i32 {
+            for x in 6..46i32 {
+                if (x - 26).abs() + (y - 24).abs() <= 16 {
+                    let idx = ((y as u32 * 64 + x as u32) * 4) as usize;
+                    raw[idx] = r;
+                    raw[idx + 1] = g;
+                    raw[idx + 2] = b;
+                    raw[idx + 3] = 255;
+                }
+            }
+        }
+        let norm = icons::normalize_rgba_icon(
+            &raw,
+            64,
+            64,
+            icons::NORMALIZED_ICON_SIZE,
+            icons::NORMALIZED_ICON_RADIUS,
+        );
+        slint::Image::from_rgba8(
+            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                &norm,
+                icons::NORMALIZED_ICON_SIZE,
+                icons::NORMALIZED_ICON_SIZE,
+            ),
+        )
+    };
+    qa_icons.insert(
+        r"D:\SteamLibrary\steamapps\common\Cyberpunk 2077".to_owned(),
+        make_opaque_tile(245, 224, 30, 220, 48, 92),
+    );
+    qa_icons.insert(
+        r"E:\GOG Games\Baldurs Gate 3".to_owned(),
+        make_opaque_tile(156, 39, 176, 56, 189, 248),
+    );
+    qa_icons.insert(
+        r"E:\Games\Red Dead Redemption 2".to_owned(),
+        make_opaque_tile(214, 42, 42, 46, 18, 18),
+    );
+    qa_icons.insert(
+        r"D:\Epic Games\Elden Ring".to_owned(),
+        make_silhouette(246, 204, 131),
+    );
+    qa_icons.insert(
+        r"C:\XboxGames\Forza Horizon 5".to_owned(),
+        make_silhouette(123, 224, 244),
+    );
+    // Leave Hollow Knight without image to verify tactical monogram fallback alongside real icons!
     let trend = vec![
         store::TrendDay {
             date: "2026-12-20".into(),
@@ -4404,9 +7008,9 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
         },
         store::TrendDay {
             date: "2026-12-21".into(),
-            saved: 6 << 30,
+            saved: 24 << 30,
             restored: 0,
-            net: Some(6 << 30),
+            net: Some(24 << 30),
             has_jobs: true,
         },
         store::TrendDay {
@@ -4418,16 +7022,16 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
         },
         store::TrendDay {
             date: "2026-12-23".into(),
-            saved: 14 << 30,
+            saved: 26 << 30,
             restored: 0,
-            net: Some(14 << 30),
+            net: Some(26 << 30),
             has_jobs: true,
         },
         store::TrendDay {
             date: "2026-12-24".into(),
-            saved: 8 << 30,
-            restored: 2 << 30,
-            net: Some(6 << 30),
+            saved: 30 << 30,
+            restored: 0,
+            net: Some(30 << 30),
             has_jobs: true,
         },
     ];
@@ -4435,6 +7039,26 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
     app.set_has_history(true);
     app.set_week(trend_bars(&trend));
     app.set_month(trend_bars(&trend));
+    app.set_recent_activities(rows(vec![
+        Row {
+            name: "Cyberpunk 2077".into(),
+            meta: "LZX · −30,0 GiB · Selesai".into(),
+            can: true,
+            ..Default::default()
+        },
+        Row {
+            name: "Baldur's Gate 3".into(),
+            meta: "LZX · −26,0 GiB · Selesai".into(),
+            can: true,
+            ..Default::default()
+        },
+        Row {
+            name: "Red Dead Redemption 2".into(),
+            meta: "LZX · −24,0 GiB · Selesai".into(),
+            can: true,
+            ..Default::default()
+        },
+    ]));
     render(
         &app,
         &sample_games,
@@ -4442,6 +7066,8 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
         "",
         false,
         &std::collections::HashSet::new(),
+        &qa_icons,
+        &[],
     );
     app.window().set_size(slint::LogicalSize::new(1240., 800.));
 
@@ -4470,8 +7096,10 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
             "",
             false,
             &std::collections::HashSet::new(),
+            &qa_icons,
+            &[],
         );
-        app.window().set_size(slint::LogicalSize::new(1040., 700.));
+        app.window().set_size(slint::LogicalSize::new(1240., 800.));
         let w2 = app.as_weak();
         slint::Timer::single_shot(std::time::Duration::from_millis(200), move || {
             capture("u08-library-1040x700-compact-rail.png");
@@ -4489,6 +7117,8 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
                 "",
                 false,
                 &std::collections::HashSet::new(),
+                &qa_icons,
+                &[],
             );
             app.window().set_size(slint::LogicalSize::new(800., 540.));
             let w3 = app.as_weak();
@@ -4503,7 +7133,7 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
                 applog::info(
                     applog::Category::App,
                     Some("Startup"),
-                    "GameSqueeze v2.0.0 dimulai (portable=false, tray=false)",
+                    "GameSqueeze v1.0.0 dimulai (portable=false, tray=false)",
                 );
                 applog::ok(
                     applog::Category::Scan,
@@ -4537,11 +7167,311 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
                 slint::Timer::single_shot(std::time::Duration::from_millis(200), move || {
                     capture("k07-logs-1240x800-id.png");
                     let app = w4.unwrap();
-                    app.set_page(9);
-                    app.hide().unwrap();
-                    slint::quit_event_loop().unwrap();
+                    app.set_page(5);
+                    app.set_settings_tab(3);
+                    let w5 = app.as_weak();
+                    slint::Timer::single_shot(std::time::Duration::from_millis(160), move || {
+                        capture("v21-settings-about-1240x800.png");
+                        let app = w5.unwrap();
+                        app.set_page(0);
+                        render(
+                            &app,
+                            &sample_games,
+                            "",
+                            "",
+                            false,
+                            &std::collections::HashSet::new(),
+                            &qa_icons,
+                            &[],
+                        );
+                        app.set_tutorial_step(3);
+                        app.set_tutorial_open(true);
+                        let w6 = app.as_weak();
+                        slint::Timer::single_shot(
+                            std::time::Duration::from_millis(160),
+                            move || {
+                                capture("v21-tutorial-spotlight-1240x800.png");
+                                let app = w6.unwrap();
+                                app.set_tutorial_open(false);
+                                // Capture new dynamic Queue & live telemetry graph screenshot
+                                let q_chart: Vec<Row> = (0..60)
+                                    .map(|i| {
+                                        let v = 185.0
+                                            + (i as f32 * 0.25).sin() * 52.0
+                                            + (i as f32 * 0.6).cos() * 24.0
+                                            + if i > 46 { 28.0 } else { 0.0 };
+                                        Row {
+                                            can: true,
+                                            ratio: (v / 320.0).clamp(0.06, 1.0),
+                                            meta: format!("−{} dtk · {:.1} MiB/s", 59 - i, v)
+                                                .replace('.', ",")
+                                                .into(),
+                                            ..Default::default()
+                                        }
+                                    })
+                                    .collect();
+                                let q_items = vec![
+                                    Row {
+                                        key: r"D:\Epic Games\Elden Ring".into(),
+                                        name: "Elden Ring".into(),
+                                        meta: "142 / 318 file terverifikasi · SHA-256 aktif".into(),
+                                        drive_label: "D:".into(),
+                                        platform_label: "LZX ★".into(),
+                                        icon: qa_icons
+                                            .get(r"D:\Epic Games\Elden Ring")
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                        has_icon: true,
+                                        monogram: "ER".into(),
+                                        job_state: 2,
+                                        job_progress: 0.46,
+                                        restore: true,
+                                        ..Default::default()
+                                    },
+                                    Row {
+                                        key: r"D:\Games\Hollow Knight".into(),
+                                        name: "Hollow Knight".into(),
+                                        meta: "Menunggu giliran".into(),
+                                        drive_label: "D:".into(),
+                                        platform_label: "LZX ★".into(),
+                                        monogram: "HK".into(),
+                                        job_state: 3,
+                                        can_override: true,
+                                        restore: true,
+                                        ..Default::default()
+                                    },
+                                    Row {
+                                        key: r"C:\XboxGames\Forza Horizon 5".into(),
+                                        name: "Forza Horizon 5".into(),
+                                        meta: "Tunda · C: sibuk (gaming)".into(),
+                                        drive_label: "C:".into(),
+                                        platform_label: "LZX ★".into(),
+                                        icon: qa_icons
+                                            .get(r"C:\XboxGames\Forza Horizon 5")
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                        has_icon: true,
+                                        monogram: "FH".into(),
+                                        job_state: 4,
+                                        can: true,
+                                        restore: true,
+                                        ..Default::default()
+                                    },
+                                    Row {
+                                        key: r"D:\SteamLibrary\steamapps\common\Cyberpunk 2077"
+                                            .into(),
+                                        name: "Cyberpunk 2077".into(),
+                                        meta: "Hemat 30,0 GiB (33%) · SHA-256 ✓".into(),
+                                        drive_label: "D:".into(),
+                                        platform_label: "LZX ★".into(),
+                                        icon: qa_icons
+                                            .get(r"D:\SteamLibrary\steamapps\common\Cyberpunk 2077")
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                        has_icon: true,
+                                        monogram: "C2".into(),
+                                        job_state: 6,
+                                        job_progress: 1.0,
+                                        ..Default::default()
+                                    },
+                                ];
+                                app.set_page(9);
+                                app.set_running(true);
+                                app.set_paused(false);
+                                app.set_gaming_wait(false);
+                                app.set_current(0);
+                                app.set_live_queue_count(3);
+                                app.set_waiting_queue_count(2);
+                                app.set_deferred_count(1);
+                                app.set_finished_queue_count(1);
+                                app.set_progress(0.46);
+                                app.set_rate("248,4 MiB/s".into());
+                                app.set_peak_rate("312,0 MiB/s".into());
+                                app.set_eta("02:18".into());
+                                app.set_elapsed("01:04".into());
+                                app.set_bytes("28,5 / 62,0 GiB".into());
+                                app.set_verified_saved("−9,8 GiB".into());
+                                app.set_job_text("142 / 318 file terverifikasi".into());
+                                app.set_chart_peak("320 MiB/s".into());
+                                app.set_chart(rows(q_chart));
+                                app.set_queue(rows(q_items));
+                                app.window().set_size(slint::LogicalSize::new(1240., 800.));
+                                let w7 = app.as_weak();
+                                slint::Timer::single_shot(
+                                    std::time::Duration::from_millis(180),
+                                    move || {
+                                        capture("v21-queue-1240x800.png");
+                                        let app = w7.unwrap();
+                                        app.set_running(false);
+                                        // Capture redesigned Game Detail Inspector (normal game, 1240x800 Obsidian ID)
+                                        app.set_page(2);
+                                        app.set_theme(0);
+                                        let _ = slint::select_bundled_translation("id");
+                                        metrics::set_english_locale(false);
+                                        render(
+                                            &app,
+                                            &sample_games,
+                                            "",
+                                            "",
+                                            false,
+                                            &std::collections::HashSet::new(),
+                                            &qa_icons,
+                                            &[],
+                                        );
+                                        let gd_normal = build_game_detail(
+                                            &sample_games[4],
+                                            &qa_icons,
+                                            &[],
+                                            false,
+                                        );
+                                        app.set_heading(gd_normal.title.clone());
+                                        app.set_game_detail(gd_normal);
+                                        app.set_detail("open".into());
+                                        app.window().set_size(slint::LogicalSize::new(1240., 800.));
+                                        let w8 = app.as_weak();
+                                        slint::Timer::single_shot(
+                                            std::time::Duration::from_millis(320),
+                                            move || {
+                                                capture("v21-game-detail-1240x800-id.png");
+                                                let app = w8.unwrap();
+                                                // Capture DirectStorage Game Detail at minimum 800x540 Light EN
+                                                app.set_theme(3);
+                                                let _ = slint::select_bundled_translation("en");
+                                                metrics::set_english_locale(true);
+                                                let gd_ds = build_game_detail(
+                                                    &sample_games[3],
+                                                    &qa_icons,
+                                                    &[],
+                                                    true,
+                                                );
+                                                app.set_heading(gd_ds.title.clone());
+                                                app.set_game_detail(gd_ds);
+                                                app.set_detail("open".into());
+                                                app.window()
+                                                    .set_size(slint::LogicalSize::new(800., 540.));
+                                                let w9 = app.as_weak();
+                                                slint::Timer::single_shot(
+                                                    std::time::Duration::from_millis(220),
+                                                    move || {
+                                                        capture(
+                                                            "v21-game-detail-ds-800x540-light-en.png",
+                                                        );
+                                                        let app = w9.unwrap();
+                                                        app.set_detail("".into());
+                                                        app.set_page(9);
+                                                        app.hide().unwrap();
+                                                        slint::quit_event_loop().unwrap();
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                    });
                 });
             });
         });
     });
+}
+
+#[test]
+fn game_detail_builder_structures_fields_and_cleans_path() {
+    use slint::Model;
+    let icons = std::collections::HashMap::new();
+
+    // 1. Uncompressed non-DS game with verbatim \\?\ prefix
+    let g_plain = Game {
+        id: "vol:1".into(),
+        title: "Assassin's Creed Valhalla".into(),
+        platform: "Ubisoft".into(),
+        drive: "E:".into(),
+        path: PathBuf::from(r"\\?\E:\Games\Assassin's Creed Valhalla"),
+        size: 153 << 30,
+        allocated: 153 << 30,
+        saved: 0,
+        eligible: 150 << 30,
+        candidates: 399,
+        estimate: Some(675 << 20),
+        ..Default::default()
+    };
+    let gd = build_game_detail(&g_plain, &icons, &[], false);
+    assert!(gd.active);
+    assert_eq!(
+        gd.clean_path.as_str(),
+        r"E:\Games\Assassin's Creed Valhalla"
+    );
+    assert_eq!(gd.key.as_str(), r"\\?\E:\Games\Assassin's Creed Valhalla");
+    assert!(!gd.has_saved);
+    assert_eq!(gd.coverage_ratio, 0.0);
+    assert_eq!(gd.coverage_label.as_str(), "0%");
+    assert_eq!(gd.ds_level, 0);
+    assert_eq!(gd.ds_badge.as_str(), "Tidak terdeteksi");
+    assert_eq!(
+        gd.ds_url.as_str(),
+        "https://github.com/microsoft/DirectStorage"
+    );
+    assert!(gd.can);
+    assert!(!gd.can_override);
+    assert!(!gd.restore);
+    assert_eq!(gd.recent_jobs.row_count(), 0);
+
+    // 2. DirectStorage indicated + partial scan issues + update + recent jobs (English)
+    let g_ds = Game {
+        id: "vol:2".into(),
+        title: "Monster Hunter Wilds".into(),
+        platform: "Steam".into(),
+        engine_hint: "RE Engine".into(),
+        drive: "D:".into(),
+        path: PathBuf::from(r"\\?\D:\SteamLibrary\steamapps\common\MonsterHunterWilds"),
+        size: 80 << 30,
+        allocated: 60 << 30,
+        saved: 20 << 30,
+        wof_logical: 40 << 30,
+        wof: 120,
+        eligible: 40 << 30,
+        candidates: 15,
+        skipped_incompressible: 4,
+        restore: true,
+        hints: vec![r"dstorage.dll".into()],
+        ds: direct_storage::classify(vec![r"dstorage.dll".into()], None, true, Some(1)),
+        update_info: updates::UpdateInfo {
+            changed_files: 3,
+            old_build: Some("100".into()),
+            new_build: Some("101".into()),
+            ..Default::default()
+        },
+        issues: vec!["locked.pak".into()],
+        issue_count: 2,
+        recent_jobs: vec!["Dec 24 · LZX · Saved 20.0 GiB".into()],
+        ..Default::default()
+    };
+    let gd_en = build_game_detail(&g_ds, &icons, &[], true);
+    assert!(gd_en.has_saved);
+    assert_eq!(gd_en.saved_pct_label.as_str(), "25%");
+    assert!((gd_en.coverage_ratio - 0.5).abs() < 0.01);
+    assert_eq!(gd_en.coverage_label.as_str(), "50%");
+    assert_eq!(gd_en.ds_level, 1);
+    assert!(gd_en.ds_evidence.as_str().contains("dstorage.dll"));
+    assert_eq!(gd_en.update_build.as_str(), "Build 100 → 101");
+    assert!(
+        gd_en
+            .update_summary
+            .as_str()
+            .contains("3 new/changed files")
+    );
+    assert_eq!(gd_en.issue_count, 2);
+    assert!(gd_en.issues_text.as_str().contains("• locked.pak"));
+    assert!(gd_en.issues_text.as_str().contains("1 more"));
+    assert_eq!(gd_en.recent_jobs.row_count(), 1);
+    assert!(!gd_en.can);
+    assert!(gd_en.can_override);
+    assert!(gd_en.restore);
+    assert!(
+        gd_en
+            .restore_need_label
+            .as_str()
+            .contains("Restore requires")
+    );
 }
