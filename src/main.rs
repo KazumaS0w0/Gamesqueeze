@@ -34,6 +34,78 @@ slint::include_modules!();
 fn rows(v: Vec<Row>) -> ModelRc<Row> {
     Rc::new(VecModel::from(v)).into()
 }
+fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn wait_unpoison<'a, T>(
+    cv: &std::sync::Condvar,
+    guard: std::sync::MutexGuard<'a, T>,
+) -> std::sync::MutexGuard<'a, T> {
+    cv.wait(guard).unwrap_or_else(|e| e.into_inner())
+}
+fn apply_history_ui(u: &AppWindow, history: Vec<store::HistoryEntry>) {
+    let recent_rows: Vec<Row> = history
+        .iter()
+        .take(4)
+        .map(|h| Row {
+            key: h.id.to_string().into(),
+            name: h.title.as_str().into(),
+            meta: h.summary.as_str().into(),
+            can: h.state == "Selesai",
+            ..Default::default()
+        })
+        .collect();
+    u.set_recent_activities(rows(recent_rows));
+    let flt = u.get_history_filter();
+    let date_str = u.get_history_date().to_string();
+    u.set_history(rows(
+        history
+            .into_iter()
+            .filter(|h| {
+                let st_ok = match flt {
+                    1 => h.state == "Selesai",
+                    2 => h.state == "Parsial",
+                    3 => h.state == "Terhenti" || h.state == "Terputus",
+                    _ => true,
+                };
+                let date_ok = date_str.is_empty() || h.summary.starts_with(&date_str);
+                st_ok && date_ok
+            })
+            .map(|h| Row {
+                key: h.id.to_string().into(),
+                name: h.title.into(),
+                meta: h.summary.into(),
+                ..Default::default()
+            })
+            .collect(),
+    ));
+}
+fn apply_trends_ui(u: &AppWindow, has_any: bool, days: &[store::TrendDay]) {
+    u.set_has_history(has_any);
+    u.set_week(trend_bars(&days[days.len().saturating_sub(7)..]));
+    u.set_month(trend_bars(days));
+}
+fn update_row_progress_in_model(
+    model: &ModelRc<Row>,
+    root_key: &str,
+    progress: f32,
+    note_opt: Option<&str>,
+) {
+    use slint::Model;
+    for i in 0..model.row_count() {
+        if let Some(mut r) = model.row_data(i)
+            && r.key.as_str() == root_key
+        {
+            r.job_state = 2;
+            r.job_progress = progress;
+            if let Some(n) = note_opt {
+                r.meta = n.into();
+            }
+            model.set_row_data(i, r);
+            break;
+        }
+    }
+}
 fn bind_order(ui: &AppWindow, order: queue::Order) {
     use slint::Model;
     let weak = ui.as_weak();
@@ -72,6 +144,7 @@ fn wire_commands(ui: &AppWindow, data: Rc<RefCell<Vec<Game>>>) {
                 title: name,
                 subtitle: "Menu".into(),
                 page: i as i32,
+                is_menu: true,
             });
         let games = data.borrow();
         let entries = games
@@ -79,8 +152,9 @@ fn wire_commands(ui: &AppWindow, data: Rc<RefCell<Vec<Game>>>) {
             .filter(|g| g.title.to_lowercase().contains(&query))
             .map(|g| CommandRow {
                 title: g.title.as_str().into(),
-                subtitle: format!("{} · {}", g.platform, g.drive).into(),
+                subtitle: format!("{} · {}", display_platform(&g.platform), g.drive).into(),
                 page: 2,
+                is_menu: false,
             });
         u.set_commands(Rc::new(VecModel::from(menus.chain(entries).collect::<Vec<_>>())).into());
     });
@@ -681,20 +755,176 @@ fn sync_open_game_detail(
     }
 }
 
+fn compact_before_after(before: u128, after: u128) -> String {
+    let b = iec(before);
+    let a = iec(after);
+    if let (Some((bv, bu)), Some((av, au))) = (b.rsplit_once(' '), a.rsplit_once(' '))
+        && bu == au
+    {
+        return format!("{bv} → {av} {au}");
+    }
+    format!("{b} → {a}")
+}
+
+fn benchmark_method_id(mode: &str) -> i32 {
+    match mode {
+        "LZX" => 1,
+        "XPRESS16K" => 3,
+        "XPRESS8K" => 2,
+        _ => 0,
+    }
+}
+
+fn benchmark_method_display(mode: &str) -> &'static str {
+    match mode {
+        "LZX" => "LZX ★",
+        "XPRESS16K" => "XPRESS16K",
+        "XPRESS8K" => "XPRESS8K",
+        _ => "XPRESS4K",
+    }
+}
+
+fn benchmark_method_tagline(mode: &str, en: bool) -> &'static str {
+    match (mode, en) {
+        ("LZX", true) => "Max savings · modern SSD",
+        ("LZX", false) => "Hemat maksimal · SSD modern",
+        ("XPRESS16K", true) => "High savings & fast",
+        ("XPRESS16K", false) => "Hemat besar & cepat",
+        ("XPRESS8K", true) => "Balanced · light CPU",
+        ("XPRESS8K", false) => "Seimbang · CPU ringan",
+        (_, true) => "Fastest · minimal CPU",
+        (_, false) => "Tercepat · CPU minimal",
+    }
+}
+
+fn build_benchmark_rows(
+    values: &[recommend::Measurement],
+    sample_bytes: u64,
+    proj_total_size: u128,
+    proj_eligible: u128,
+    advice: &recommend::Advice,
+    en: bool,
+) -> (Vec<BenchmarkRow>, i32, bool, String) {
+    let base_f = sample_bytes.max(1) as f64;
+    let min_size = values.iter().map(|m| m.size).min().unwrap_or(u32::MAX);
+    let min_micros = values.iter().map(|m| m.micros).min().unwrap_or(u64::MAX);
+    let rec_mode = match advice {
+        recommend::Advice::Use(m) => Some(*m),
+        _ => None,
+    };
+    let rec_id = rec_mode.map(benchmark_method_id).unwrap_or(-1);
+    let skip_advice = matches!(advice, recommend::Advice::Skip);
+
+    let mut out = Vec::with_capacity(values.len());
+    for m in values {
+        let saved_sample = sample_bytes.saturating_sub(u64::from(m.size));
+        let saving_ratio = (saved_sample as f64 / base_f).clamp(0.0, 1.0);
+        let pct_str = format!("{:.1}%", saving_ratio * 100.0);
+        let saving_pct = if en {
+            pct_str
+        } else {
+            pct_str.replace('.', ",")
+        };
+        let proj_saved_bytes = ((proj_eligible as f64) * saving_ratio).floor() as u128;
+        let proj_after = proj_total_size.saturating_sub(proj_saved_bytes);
+        let proj_before_after = if proj_saved_bytes > 0 {
+            let ba = compact_before_after(proj_total_size, proj_after);
+            ba.replace(" → ", " → ≈ ")
+        } else {
+            iec(proj_total_size)
+        };
+        let proj_saved = if proj_saved_bytes > 0 {
+            format!("−{}", iec(proj_saved_bytes))
+        } else if en {
+            "0 B saved".into()
+        } else {
+            "0 B hemat".into()
+        };
+        let sample_before_after =
+            compact_before_after(u128::from(sample_bytes), u128::from(m.size));
+        let secs = (m.micros as f64 / 1_000_000.0).max(1e-6);
+        let mib_s = (base_f / (1024.0 * 1024.0)) / secs;
+        let speed_raw = if mib_s >= 100.0 {
+            format!("{mib_s:.0} MiB/s")
+        } else {
+            format!("{mib_s:.1} MiB/s")
+        };
+        let speed_label = if en {
+            speed_raw
+        } else {
+            speed_raw.replace('.', ",")
+        };
+        let ms_raw = format!("{:.1} ms", m.micros as f64 / 1000.0);
+        let duration_label = if en { ms_raw } else { ms_raw.replace('.', ",") };
+        out.push(BenchmarkRow {
+            method_id: benchmark_method_id(m.mode),
+            name: benchmark_method_display(m.mode).into(),
+            tagline: benchmark_method_tagline(m.mode, en).into(),
+            saving_ratio: saving_ratio as f32,
+            saving_pct: saving_pct.into(),
+            sample_before_after: sample_before_after.into(),
+            proj_before_after: proj_before_after.into(),
+            proj_saved: proj_saved.into(),
+            speed_label: speed_label.into(),
+            duration_label: duration_label.into(),
+            is_recommended: rec_mode == Some(m.mode),
+            is_smallest: m.size == min_size && saved_sample > 0,
+            is_fastest: m.micros == min_micros,
+        });
+    }
+
+    let advice_text = match advice {
+        recommend::Advice::Use(mode) => {
+            if let Some(row) = out.iter().find(|r| r.method_id == benchmark_method_id(mode)) {
+                if en {
+                    format!(
+                        "{} gives the best balance of speed ({}) and savings ({} · {}). Click any row below to pick another method.",
+                        row.name, row.speed_label, row.saving_pct, row.proj_saved
+                    )
+                } else {
+                    format!(
+                        "{} memberi keseimbangan terbaik antara kecepatan ({}) dan penghematan ({} · {}). Klik baris mana saja untuk memilih metode lain.",
+                        row.name, row.speed_label, row.saving_pct, row.proj_saved
+                    )
+                }
+            } else {
+                String::new()
+            }
+        }
+        recommend::Advice::Skip => if en {
+            "Best savings are under 3% — these assets are already tightly compressed. Skipping is recommended to avoid unnecessary SSD writes."
+        } else {
+            "Penghematan terbaik di bawah 3% — aset ini sudah sangat padat. Disarankan dilewati agar tidak membuang waktu dan siklus tulis SSD."
+        }
+        .into(),
+        recommend::Advice::Unknown => if en {
+            "Not enough data for a recommendation."
+        } else {
+            "Data belum cukup untuk rekomendasi."
+        }
+        .into(),
+    };
+    (out, rec_id, skip_advice, advice_text)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render(
     ui: &AppWindow,
     data: &[Game],
     q: &str,
     scope: &str,
-    ds: bool,
-    selected: &std::collections::HashSet<String>,
     icon_cache: &std::collections::HashMap<String, slint::Image>,
     live_jobs: &[queue::LiveJob],
+    approved_sched: &[String],
 ) {
     let active_data: Vec<&Game> = data.iter().filter(|g| !g.offline).collect();
-    let map = totals(active_data.iter().map(|g| (g.drive.as_str(), g.size)));
-    let max = map.values().copied().max().unwrap_or(1).max(1) as f32;
+    let drive_stats = aggregate_drive_stats(active_data.iter().copied());
+    let max = drive_stats
+        .values()
+        .map(|stats| stats.0)
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
     let scope_items: Vec<_> = data
         .iter()
         .map(|g| metrics::ScopeItem {
@@ -721,6 +951,11 @@ fn render(
         .iter()
         .filter(|g| scope.is_empty() || g.drive.eq_ignore_ascii_case(scope))
         .map(|g| g.size)
+        .sum();
+    let scoped_allocated: u128 = active_data
+        .iter()
+        .filter(|g| scope.is_empty() || g.drive.eq_ignore_ascii_case(scope))
+        .map(|g| g.allocated)
         .sum();
     let pot_bytes: u128 = ready_estimates.iter().filter_map(|v| *v).sum();
     let denom = scoped_logical.max(1) as f32;
@@ -764,9 +999,9 @@ fn render(
         .into(),
     );
     ui.set_potential(pot.display.into());
-    ui.set_coverage(pot.coverage_label.into());
     ui.set_available(ready_estimates.len() as i32);
     ui.set_total(metrics::iec_opt(Some(scoped_logical)).into());
+    ui.set_allocated_total(metrics::iec_opt(Some(scoped_allocated)).into());
     ui.set_count(summary.active_count as i32);
     ui.set_ds(active_data.iter().filter(|g| g.is_direct_storage()).count() as i32);
     ui.set_updates_count(
@@ -777,40 +1012,15 @@ fn render(
     );
     let en = metrics::is_english();
     ui.set_drives(rows(
-        map.into_iter()
-            .enumerate()
-            .map(|(idx, (name, n))| {
-                let drv_saved: u128 = active_data
-                    .iter()
-                    .filter(|g| g.drive == name)
-                    .map(|g| g.saved)
-                    .sum();
-                let drv_alloc: u128 = active_data
-                    .iter()
-                    .filter(|g| g.drive == name)
-                    .map(|g| g.allocated)
-                    .sum();
-                let drv_pot: u128 = active_data
-                    .iter()
-                    .filter(|g| g.drive == name)
-                    .filter_map(|g| g.estimate)
-                    .sum();
-                let drv_has_pot = active_data
-                    .iter()
-                    .any(|g| g.drive == name && g.estimate.is_some());
+        drive_stats
+            .into_iter()
+            .map(|(name, (n, drv_alloc, drv_saved, drv_pot, drv_has_pot))| {
                 let pot_str = if drv_has_pot {
                     format!("≈ {}", iec(drv_pot))
                 } else if en {
                     "Not analyzed yet".into()
                 } else {
                     "Belum dianalisis".into()
-                };
-                let accent_kind = if drv_saved == 0 {
-                    0
-                } else if name.eq_ignore_ascii_case("D:") || idx == 1 {
-                    1
-                } else {
-                    2
                 };
                 Row {
                     name: name.into(),
@@ -838,7 +1048,6 @@ fn render(
                     .into(),
                     saved_label: iec(drv_saved).into(),
                     drive_short_saved: short_gib_badge(drv_saved).into(),
-                    accent_kind,
                     saving: drv_saved as f32 / max,
                     potential_ratio: drv_pot as f32 / max,
                     tooltip: if en {
@@ -865,13 +1074,25 @@ fn render(
             .collect(),
     ));
     let largest = active_data.iter().map(|g| g.size).max().unwrap_or(1).max(1) as f32;
-    let query = q.to_lowercase();
     let page = ui.get_page();
-    let plat_filter = ui.get_platform_filter();
-    let status_filter = ui.get_status_filter();
-    let ds_filter = ui.get_ds_filter();
+    let apply_lib_filters = matches!(page, 2 | 7 | 8);
+    let query = if apply_lib_filters {
+        q.to_lowercase()
+    } else {
+        String::new()
+    };
+    let plat_filter = if apply_lib_filters {
+        ui.get_platform_filter()
+    } else {
+        0
+    };
+    let status_filter = if apply_lib_filters {
+        ui.get_status_filter()
+    } else {
+        0
+    };
     let sort_mode = ui.get_sort_mode();
-    let mut filtered: Vec<&Game> = data
+    let mut filtered: Vec<(&Game, String)> = data
         .iter()
         .filter(|g| {
             let plat_ok = match plat_filter {
@@ -887,55 +1108,23 @@ fn render(
                 4 => g.health() == health::Health::Unavailable || g.offline,
                 _ => true,
             };
-            let ds_ok = match ds_filter {
-                1 => g.ds.confidence == direct_storage::Confidence::Documented,
-                2 => {
-                    g.ds.confidence == direct_storage::Confidence::Indicated || !g.hints.is_empty()
-                }
-                3 => g.ds.confidence == direct_storage::Confidence::Unknown && g.hints.is_empty(),
-                _ => !ds || !g.hints.is_empty(),
-            };
             plat_ok
                 && st_ok
-                && ds_ok
                 && (page != 7 || (g.ready_ignoring_ds() && g.update_info.has_candidates()))
                 && (page != 8 || g.restore || g.wof > 0)
-                && (scope.is_empty() || g.drive == scope)
-                && g.title.to_lowercase().contains(&query)
+                && (scope.is_empty() || g.drive.eq_ignore_ascii_case(scope))
+        })
+        .filter_map(|g| {
+            let title_key = g.title.to_lowercase();
+            (query.is_empty() || title_key.contains(&query)).then_some((g, title_key))
         })
         .collect();
-    match sort_mode {
-        1 => filtered.sort_by(|a, b| {
-            b.saved
-                .cmp(&a.saved)
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-        }),
-        2 => filtered.sort_by(|a, b| match (b.estimate, a.estimate) {
-            (Some(be), Some(ae)) => be
-                .cmp(&ae)
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (None, None) => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
-        }),
-        3 => filtered.sort_by(|a, b| {
-            a.title
-                .to_lowercase()
-                .cmp(&b.title.to_lowercase())
-                .then_with(|| a.id.cmp(&b.id))
-        }),
-        _ => filtered.sort_by(|a, b| {
-            b.size
-                .cmp(&a.size)
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-        }),
-    }
+    sort_filtered_games(&mut filtered, sort_mode);
     let list: Vec<Row> = filtered
         .iter()
-        .map(|g| {
+        .map(|(g, _)| {
             let key_str = g.path.to_string_lossy().into_owned();
             let health_lbl = g.health().label_localized(en);
-            let cov_lbl = health::coverage_label(g.wof_logical, g.wof_logical + g.eligible);
             let status: std::borrow::Cow<'_, str> = if g.offline {
                 "Offline".into()
             } else if let Some(reason) = &g.block_reason {
@@ -996,130 +1185,16 @@ fn render(
                 .estimate
                 .map(|n| format!("≈ {}", iec(n)))
                 .unwrap_or_else(|| "—".into());
-            let full_meta = if en {
-                format!("{meta}   ·   Saved {}   ·   Potential {estimate}", iec(g.saved))
-            } else {
-                format!("{meta}   ·   Hemat {}   ·   Potensi {estimate}", iec(g.saved))
-            };
-            let evidence = if let Some(doc) = &g.ds.doc {
-                if en {
-                    format!(
-                        "Documented: {} ({})\nChecked: {}",
-                        doc.publisher, doc.https_url, doc.checked_at
-                    )
-                } else {
-                    format!(
-                        "Terdokumentasi: {} ({})\nDiperiksa: {}",
-                        doc.publisher, doc.https_url, doc.checked_at
-                    )
-                }
-            } else if g.hints.is_empty() {
-                if en {
-                    "No local hints found. Support unknown.".into()
-                } else {
-                    "Tidak ditemukan petunjuk lokal. Dukungan belum diketahui.".into()
-                }
-            } else {
-                g.hints
-                    .iter()
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            let recent = if g.recent_jobs.is_empty() {
-                if en {
-                    "No recent activity.".into()
-                } else {
-                    "Belum ada aktivitas.".into()
-                }
-            } else {
-                g.recent_jobs.join("\n")
-            };
-            let restore_tip = if page == 8 && g.restore {
-                let need = g.wof_logical.saturating_add(512 << 20);
-                let avail = storage::capacity(&format!("{}\\", g.drive))
-                    .map(|(_, f)| iec(u128::from(f)))
-                    .unwrap_or_else(|| "—".into());
-                if en {
-                    format!("Needs {} · Available {avail}", iec(need))
-                } else {
-                    format!("Butuh {} · Tersedia {avail}", iec(need))
-                }
-            } else {
-                String::new()
-            };
-            let issues_block = if g.issues.is_empty() {
-                String::new()
-            } else {
-                let extra = g.issue_count.saturating_sub(g.issues.len());
-                let suffix = if extra > 0 {
-                    if en {
-                        format!("\n… and {extra} more (see Log page)")
-                    } else {
-                        format!("\n… dan {extra} lainnya (lihat halaman Log)")
-                    }
-                } else {
-                    String::new()
-                };
-                if en {
-                    format!(
-                        "\n\nPartial scan issues ({})\n{}{suffix}",
-                        g.issue_count,
-                        g.issues.join("\n")
-                    )
-                } else {
-                    format!(
-                        "\n\nCatatan pindai parsial ({})\n{}{suffix}",
-                        g.issue_count,
-                        g.issues.join("\n")
-                    )
-                }
-            };
-            let dense_note = if g.skipped_incompressible > 0 {
-                if en {
-                    format!(" ({} already dense)", g.skipped_incompressible)
-                } else {
-                    format!(" ({} sudah padat)", g.skipped_incompressible)
-                }
-            } else {
-                String::new()
-            };
-            let detail_text = if en {
-                format!(
-                    "{full_meta}\n\n{}\n\nHealth: {health_lbl} · Compression coverage: {cov_lbl}\nLogical size: {} · Allocated: {} · {} WOF files\nCandidates: {} files / {}{dense_note}\n\nDirectStorage ({})\n{evidence}\nRuntime usage: Unverified\nDLL presence does not prove DirectStorage is used at runtime or GPU decompression is active.\nReference: https://github.com/microsoft/DirectStorage{issues_block}\n\nRecent activity\n{recent}",
-                    g.path.display(),
-                    iec(g.size),
-                    iec(g.allocated),
-                    g.wof,
-                    g.candidates,
-                    iec(g.eligible),
-                    g.ds.confidence.badge_localized(true)
-                )
-            } else {
-                format!(
-                    "{full_meta}\n\n{}\n\nKesehatan: {health_lbl} · Cakupan kompresi: {cov_lbl}\nUkuran logis: {} · Alokasi: {} · {} file WOF\nKandidat: {} file / {}{dense_note}\n\nDirectStorage ({})\n{evidence}\nPenggunaan saat bermain: Belum diverifikasi\nKeberadaan DLL tidak membuktikan penggunaan DirectStorage saat bermain atau dekompresi GPU aktif.\nReferensi: https://github.com/microsoft/DirectStorage{issues_block}\n\nAktivitas terakhir\n{recent}",
-                    g.path.display(),
-                    iec(g.size),
-                    iec(g.allocated),
-                    g.wof,
-                    g.candidates,
-                    iec(g.eligible),
-                    g.ds.confidence.badge_localized(false)
-                )
-            };
             let (mono_str, mono_tone) = icons::monogram(&g.title);
             let cached_icon = icon_cache.get(&key_str).cloned();
             let has_icon = cached_icon.is_some();
-            let live_match = live_jobs
-                .iter()
-                .find(|j| {
-                    !matches!(
-                        j.state,
-                        queue::LiveJobState::Done | queue::LiveJobState::Failed
-                    ) && (j.game_id == g.id || j.root == g.path)
-                });
-            let (job_state, job_progress, job_action) = match live_match {
+            let live_match = live_jobs.iter().find(|j| {
+                !matches!(
+                    j.state,
+                    queue::LiveJobState::Done | queue::LiveJobState::Failed
+                ) && (j.game_id == g.id || j.root == g.path)
+            });
+            let (job_state, job_progress) = match live_match {
                 Some(j) => (
                     match j.state {
                         queue::LiveJobState::Preparing => 1,
@@ -1129,14 +1204,26 @@ fn render(
                         queue::LiveJobState::Done | queue::LiveJobState::Failed => 0,
                     },
                     j.progress,
-                    if j.method.is_some() { 1 } else { 2 },
                 ),
-                None => (0, 0.0, 0),
+                None => (0, 0.0),
             };
             let pct_num = if g.size > 0 && g.saved > 0 {
                 (g.saved as f64 / g.size as f64 * 100.0).round() as u32
             } else {
                 0
+            };
+            let before_after_label = if !g.offline && g.saved > 0 {
+                compact_before_after(g.size, g.allocated)
+            } else {
+                String::new()
+            };
+            let est_after_label = if !g.offline && g.saved == 0 {
+                g.estimate
+                    .filter(|&e| e > 0 && g.size > 0)
+                    .map(|e| format!("≈ {}", iec(g.size.saturating_sub(e))))
+                    .unwrap_or_default()
+            } else {
+                String::new()
             };
             Row {
                 key: key_str.as_str().into(),
@@ -1146,17 +1233,23 @@ fn render(
                     0.0
                 },
                 potential_ratio: g.estimate.unwrap_or(0) as f32 / largest,
-                tooltip: restore_tip.into(),
                 can: g.ready(),
                 can_override: g.ready_ignoring_ds() && g.is_direct_storage(),
                 restore: g.restore,
-                selected: selected.contains(&key_str),
                 name: g.title.as_str().into(),
-                size: if g.offline { "—".into() } else { iec(g.size).into() },
+                size: if g.offline {
+                    "—".into()
+                } else {
+                    iec(g.size).into()
+                },
                 ratio: g.size as f32 / largest,
-                detail: detail_text.into(),
+                detail: "open".into(),
                 meta: meta.into(),
-                saved_label: if g.offline { "—".into() } else { iec(g.saved).into() },
+                saved_label: if g.offline {
+                    "—".into()
+                } else {
+                    iec(g.saved).into()
+                },
                 estimate_label: estimate.into(),
                 icon: cached_icon.unwrap_or_default(),
                 has_icon,
@@ -1167,21 +1260,27 @@ fn render(
                 engine_label: g.engine_hint.as_str().into(),
                 job_state,
                 job_progress,
-                job_action,
-                ds_confirm: false,
                 pct_label: format!("{pct_num}%").into(),
                 before_label: iec(g.size).into(),
                 after_label: iec(g.allocated).into(),
+                before_after_label: before_after_label.into(),
+                est_after_label: est_after_label.into(),
                 ..Default::default()
             }
         })
+        .collect();
+    let row_idx_by_key: std::collections::HashMap<&str, usize> = list
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| (r.key.as_str(), idx))
         .collect();
     // Populate Dashboard Bento models: Quick Compress (Top 3 by highest potential) & Top Compressed Games (Top 4)
     if page == 0 {
         let mut quick_pool: Vec<&Row> = list
             .iter()
             .filter(|r| {
-                (r.can || r.job_state > 0) && (scope.is_empty() || r.drive_label.as_str() == scope)
+                (r.can || r.job_state > 0)
+                    && (scope.is_empty() || r.drive_label.as_str().eq_ignore_ascii_case(scope))
             })
             .collect();
         quick_pool.sort_by(|a, b| {
@@ -1206,7 +1305,7 @@ fn render(
                 .filter(|r| {
                     r.can_override
                         && !quick_pool.iter().any(|x| x.key == r.key)
-                        && (scope.is_empty() || r.drive_label.as_str() == scope)
+                        && (scope.is_empty() || r.drive_label.as_str().eq_ignore_ascii_case(scope))
                 })
                 .collect();
             ds_pool.sort_by(|a, b| {
@@ -1247,56 +1346,16 @@ fn render(
         let top_rows: Vec<Row> = compressed_games
             .into_iter()
             .filter_map(|g| {
-                let mut row = list
-                    .iter()
-                    .find(|r| r.key.as_str() == g.path.to_string_lossy().as_ref())?
-                    .clone();
+                let k = g.path.to_string_lossy();
+                let &idx = row_idx_by_key.get(k.as_ref())?;
+                let mut row = list[idx].clone();
                 row.ratio = (g.saved as f32 / max_saved).clamp(0.05, 1.0);
                 Some(row)
             })
             .collect();
         ui.set_top_compressed(rows(top_rows));
     }
-    let sel_games: Vec<&Game> = filtered
-        .iter()
-        .copied()
-        .filter(|g| g.ready() && selected.contains(g.path.to_string_lossy().as_ref()))
-        .collect();
-    ui.set_selected_count(sel_games.len() as i32);
-    if sel_games.is_empty() {
-        ui.set_selected_summary("".into());
-    } else {
-        let sel_pot: u128 = sel_games.iter().filter_map(|g| g.estimate).sum();
-        let has_est = sel_games.iter().any(|g| g.estimate.is_some());
-        ui.set_selected_summary(
-            if en {
-                format!(
-                    "{} selected  ·  Potential {}",
-                    sel_games.len(),
-                    if has_est {
-                        format!("≈ {}", iec(sel_pot))
-                    } else {
-                        "Not analyzed yet".into()
-                    }
-                )
-            } else {
-                format!(
-                    "{} game dipilih  ·  Potensi {}",
-                    sel_games.len(),
-                    if has_est {
-                        format!("≈ {}", iec(sel_pot))
-                    } else {
-                        "Belum dianalisis".into()
-                    }
-                )
-            }
-            .into(),
-        );
-    }
     if page == 5 {
-        let approved = store::connect()
-            .map(|db| schedule::load_rule(&db).approved_games)
-            .unwrap_or_default();
         let sched_rows: Vec<Row> = active_data
             .iter()
             .filter(|g| g.ready() && g.hints.is_empty() && g.ds.doc.is_none() && !g.id.is_empty())
@@ -1304,7 +1363,7 @@ fn render(
                 key: g.id.as_str().into(),
                 name: g.title.as_str().into(),
                 meta: format!("{} · {}", g.drive, iec(g.size)).into(),
-                selected: approved.iter().any(|id| id == &g.id),
+                selected: approved_sched.iter().any(|id| id == &g.id),
                 ..Default::default()
             })
             .collect();
@@ -1331,42 +1390,47 @@ fn render(
             ranked_pot
                 .into_iter()
                 .filter_map(|(g, e)| {
-                    let mut row = list
-                        .iter()
-                        .find(|r| r.key.as_str() == g.path.to_string_lossy().as_ref())?
-                        .clone();
+                    let k = g.path.to_string_lossy();
+                    let &idx = row_idx_by_key.get(k.as_ref())?;
+                    let mut row = list[idx].clone();
                     row.ratio = e as f32 / max_pot;
                     Some(row)
                 })
                 .collect(),
         ));
-        let games = active_data
+        let mut mapped_games: Vec<(&Game, Row)> = active_data
             .iter()
             .copied()
-            .filter(|g| g.allocated > 0 && !g.incomplete)
-            .collect::<Vec<_>>();
-        let mut weights = games
-            .iter()
-            .take(20)
-            .map(|g| g.allocated)
-            .collect::<Vec<_>>();
-        let mut tiles = games
-            .iter()
-            .take(20)
-            .filter_map(|g| {
-                list.iter()
-                    .find(|row| row.key.as_str() == g.path.to_string_lossy().as_ref())
-                    .cloned()
+            .filter(|g| {
+                g.allocated > 0
+                    && !g.incomplete
+                    && (scope.is_empty() || g.drive.eq_ignore_ascii_case(scope))
             })
-            .collect::<Vec<_>>();
-        if games.len() > 20 {
-            let rest = games.iter().skip(20).map(|g| g.allocated).sum();
+            .filter_map(|g| {
+                let k = g.path.to_string_lossy();
+                let &idx = row_idx_by_key.get(k.as_ref())?;
+                Some((g, list[idx].clone()))
+            })
+            .collect();
+        mapped_games.sort_by_key(|(g, _)| std::cmp::Reverse(g.allocated));
+        let mut weights: Vec<u128> = Vec::with_capacity(mapped_games.len().min(20) + 1);
+        let mut tiles: Vec<Row> = Vec::with_capacity(mapped_games.len().min(20) + 1);
+        let mut rest: u128 = 0;
+        for (i, (g, row)) in mapped_games.into_iter().enumerate() {
+            if i < 20 {
+                weights.push(g.allocated);
+                tiles.push(row);
+            } else {
+                rest = rest.saturating_add(g.allocated);
+            }
+        }
+        if rest > 0 {
             weights.push(rest);
             tiles.push(Row {
                 name: if en { "Other" } else { "Lainnya" }.into(),
                 size: iec(rest).into(),
                 ..Default::default()
-            })
+            });
         }
         ui.set_tiles(
             Rc::new(VecModel::from(
@@ -1384,6 +1448,66 @@ fn render(
             ))
             .into(),
         );
+    }
+    if page == 3 {
+        use slint::Model;
+        let prev_selected_key: Option<String> = {
+            let cur_model = ui.get_bench_games();
+            let cur_idx = ui.get_bench_game_idx();
+            usize::try_from(cur_idx)
+                .ok()
+                .and_then(|i| cur_model.row_data(i))
+                .map(|r| r.key.to_string())
+                .filter(|k| !k.is_empty())
+        };
+        let mut bench_pool: Vec<&Game> = active_data
+            .iter()
+            .copied()
+            .filter(|g| {
+                g.ready_ignoring_ds() && estimate::has_sampleable_candidate(&g.candidate_list)
+            })
+            .collect();
+        if bench_pool.is_empty() {
+            bench_pool = active_data
+                .iter()
+                .copied()
+                .filter(|g| g.size >= u128::from(estimate::MIN_SAMPLE_BYTES))
+                .collect();
+        }
+        bench_pool.sort_by(|a, b| {
+            b.eligible
+                .cmp(&a.eligible)
+                .then_with(|| b.size.cmp(&a.size))
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        });
+        let bench_rows: Vec<Row> = bench_pool
+            .into_iter()
+            .map(|g| {
+                let key_str = g.path.to_string_lossy().into_owned();
+                let (mono_str, mono_tone) = icons::monogram(&g.title);
+                let cached_icon = icon_cache.get(&key_str).cloned();
+                Row {
+                    key: key_str.into(),
+                    name: g.title.as_str().into(),
+                    size: iec(g.size).into(),
+                    drive_label: g.drive.as_str().into(),
+                    can: g.ready(),
+                    can_override: g.ready_ignoring_ds() && g.is_direct_storage(),
+                    has_icon: cached_icon.is_some(),
+                    icon: cached_icon.unwrap_or_default(),
+                    monogram: mono_str.into(),
+                    monogram_tone: mono_tone,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let next_idx = prev_selected_key
+            .as_deref()
+            .and_then(|pk| bench_rows.iter().position(|r| r.key.as_str() == pk))
+            .map(|i| i as i32)
+            .unwrap_or(0);
+        ui.set_bench_games(rows(bench_rows));
+        ui.set_bench_game_idx(next_idx);
     }
     ui.set_games(rows(list));
     sync_open_game_detail(ui, data, icon_cache, live_jobs, en);
@@ -1450,19 +1574,65 @@ fn trend_bars(slice: &[store::TrendDay]) -> ModelRc<Row> {
     )
 }
 
-fn refresh_trends(ui: &AppWindow, scope: &str) {
-    let drv = (!scope.is_empty()).then_some(scope);
-    if let Ok((has_any, days)) = store::connect().and_then(|db| store::trend_for_drive(&db, drv)) {
-        ui.set_has_history(has_any);
-        ui.set_week(trend_bars(&days[days.len().saturating_sub(7)..]));
-        ui.set_month(trend_bars(&days));
+fn refresh_trends_async(worker: &worker::Worker, weak: slint::Weak<AppWindow>, scope: String) {
+    worker.send(move |worker_db| {
+        let drv = (!scope.is_empty()).then_some(scope.as_str());
+        let res = worker_db
+            .as_ref()
+            .map(|db| store::trend_for_drive(db, drv))
+            .unwrap_or_else(|| store::connect().and_then(|db| store::trend_for_drive(&db, drv)));
+        if let Ok((has_any, days)) = res {
+            let _ = weak.upgrade_in_event_loop(move |u| apply_trends_ui(&u, has_any, &days));
+        }
+    });
+}
+
+type DriveStats = (u128, u128, u128, u128, bool);
+
+fn aggregate_drive_stats<'a>(
+    games: impl IntoIterator<Item = &'a Game>,
+) -> std::collections::BTreeMap<&'a str, DriveStats> {
+    let mut stats_by_drive = std::collections::BTreeMap::new();
+    for game in games {
+        let stats = stats_by_drive
+            .entry(game.drive.as_str())
+            .or_insert((0, 0, 0, 0, false));
+        stats.0 += game.size;
+        stats.1 += game.allocated;
+        stats.2 += game.saved;
+        if let Some(estimate) = game.estimate {
+            stats.3 += estimate;
+            stats.4 = true;
+        }
+    }
+    stats_by_drive
+}
+
+fn sort_filtered_games(filtered: &mut [(&Game, String)], sort_mode: i32) {
+    match sort_mode {
+        1 => filtered.sort_by(|(a, a_title), (b, b_title)| {
+            b.saved.cmp(&a.saved).then_with(|| a_title.cmp(b_title))
+        }),
+        2 => filtered.sort_by(
+            |(a, a_title), (b, b_title)| match (b.estimate, a.estimate) {
+                (Some(be), Some(ae)) => be.cmp(&ae).then_with(|| a_title.cmp(b_title)),
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (None, None) => a_title.cmp(b_title),
+            },
+        ),
+        3 => filtered.sort_by(|(a, a_title), (b, b_title)| {
+            a_title.cmp(b_title).then_with(|| a.id.cmp(&b.id))
+        }),
+        _ => filtered.sort_by(|(a, a_title), (b, b_title)| {
+            b.size.cmp(&a.size).then_with(|| a_title.cmp(b_title))
+        }),
     }
 }
 
 enum UiMsg {
     Cached {
         games: Vec<Game>,
-        stamp: String,
         icons: Vec<(String, icons::RawIcon)>,
     },
     ScanPartial {
@@ -1473,16 +1643,23 @@ enum UiMsg {
         gen_id: u64,
         games: Vec<Game>,
         notice: String,
-        stamp: String,
     },
     AnalyzeDelta {
         expected_gen: u64,
+        expected_ana_gen: u64,
         updates: Vec<(String, estimate::EstimateResult)>,
     },
     AnalyzeDone {
         expected_gen: u64,
+        expected_ana_gen: u64,
         updates: Vec<(String, estimate::EstimateResult)>,
         note: String,
+    },
+    MethodEstimatesLoaded {
+        expected_gen: u64,
+        expected_ana_gen: u64,
+        updates: Vec<(String, estimate::CacheLookup)>,
+        need_reanalyze: bool,
     },
     IconsLoaded {
         items: Vec<(String, String, icons::RawIcon)>,
@@ -1493,6 +1670,12 @@ enum UiMsg {
         game: Box<Game>,
     },
     QueueSync,
+    QueueProgress {
+        root_key: String,
+        progress: f32,
+        note: String,
+    },
+    ReKickLiveQueue,
     LiveTelemetryReset {
         total_bytes: u128,
         drive: String,
@@ -1579,7 +1762,8 @@ fn run_profile_scan() {
     let ds_sources = direct_storage::bundled_sources();
 
     let t_disc = Instant::now();
-    let mut entries = discovery::discover();
+    let scan_ctx = discovery::ScanContext::new();
+    let mut entries = discovery::discover_with_context(&scan_ctx);
     let strict = store::bool_setting(&db, "detect_strict", false);
     let forced = store::forced_games(&db);
     let ignored = store::ignored_folders(&db);
@@ -1588,8 +1772,13 @@ fn run_profile_scan() {
         .map(|g| discovery::norm_path_key(&g.path))
         .collect();
     if store::bool_setting(&db, "auto_scan_non_launcher", true) {
-        let (nl_games, _) =
-            discovery::discover_non_launcher(strict, &forced, &ignored, &known_keys);
+        let (nl_games, _) = discovery::discover_non_launcher_with_context(
+            &scan_ctx,
+            strict,
+            &forced,
+            &ignored,
+            &known_keys,
+        );
         for g in nl_games {
             let k = discovery::norm_path_key(&g.path);
             if known_keys.insert(k) {
@@ -1702,7 +1891,7 @@ fn run_profile_scan() {
                 scope.spawn(move || {
                     loop {
                         let (idx, disk_key, is_hdd, intra_threads) = {
-                            let mut st = state_ref.lock().unwrap();
+                            let mut st = lock_unpoison(state_ref);
                             loop {
                                 if st.queue.is_empty() {
                                     return;
@@ -1732,7 +1921,7 @@ fn run_profile_scan() {
                                     };
                                     break (i, t.disk_key.clone(), t.is_hdd, intra);
                                 }
-                                st = cv_ref.wait(st).unwrap();
+                                st = wait_unpoison(cv_ref, st);
                             }
                         };
                         let t0 = Instant::now();
@@ -1757,7 +1946,7 @@ fn run_profile_scan() {
                         );
                         let elapsed = t0.elapsed().as_millis();
                         {
-                            let mut st = state_ref.lock().unwrap();
+                            let mut st = lock_unpoison(state_ref);
                             if let Some(cnt) = st.active_per_disk.get_mut(&disk_key) {
                                 *cnt = cnt.saturating_sub(1);
                             }
@@ -1803,7 +1992,7 @@ fn run_profile_scan() {
                 for entry in &unique_groups[idx].1 {
                     let mut g = base.clone();
                     let doc = direct_storage::match_source(
-                        &ds_sources,
+                        ds_sources,
                         &entry.platform,
                         (!entry.app_id.is_empty()).then_some(entry.app_id.as_str()),
                         entry.build.as_deref(),
@@ -1824,7 +2013,7 @@ fn run_profile_scan() {
                     if g.engine_hint.is_empty() && !entry.engine_hint.is_empty() {
                         g.engine_hint = entry.engine_hint.clone();
                     }
-                    if g.ready() && !g.id.is_empty() {
+                    if g.ready_ignoring_ds() && !g.id.is_empty() {
                         let fp = estimate::fingerprint(&g.candidate_list);
                         match estimate::load_cache_status(&db, &g.id, &fp, method) {
                             Ok(estimate::CacheLookup::Hit(cached)) => {
@@ -1853,7 +2042,7 @@ fn run_profile_scan() {
     let uncached: Vec<_> = games
         .iter()
         .filter(|g| {
-            g.ready()
+            g.ready_ignoring_ds()
                 && !g.id.is_empty()
                 && !g.estimate_checked
                 && g.estimate.is_none()
@@ -1905,7 +2094,7 @@ fn run_profile_scan() {
                     };
                     loop {
                         let (idx, disk_key, is_hdd) = {
-                            let mut st = state_ref.lock().unwrap();
+                            let mut st = lock_unpoison(state_ref);
                             loop {
                                 if st.queue.is_empty() {
                                     let _ = scratch.close();
@@ -1922,11 +2111,11 @@ fn run_profile_scan() {
                                     *st.active_per_disk.entry(t.disk_key.clone()).or_default() += 1;
                                     break (i, t.disk_key.clone(), t.is_hdd);
                                 }
-                                st = cv_ref.wait(st).unwrap();
+                                st = wait_unpoison(cv_ref, st);
                             }
                         };
                         let (ref gid, ref root, _, ref cands, ref fp) = unc_ref[idx];
-                        let max_samples = if is_hdd { 4 } else { 8 };
+                        let max_samples = if is_hdd { 6 } else { 12 };
                         let res = estimate::analyze_candidates_in_dir(
                             root,
                             cands,
@@ -1936,7 +2125,7 @@ fn run_profile_scan() {
                             scratch.path(),
                         );
                         {
-                            let mut st = state_ref.lock().unwrap();
+                            let mut st = lock_unpoison(state_ref);
                             if let Some(cnt) = st.active_per_disk.get_mut(&disk_key) {
                                 *cnt = cnt.saturating_sub(1);
                             }
@@ -2049,7 +2238,6 @@ fn log_rows(entries: &[applog::LogEntry], en: bool) -> ModelRc<LogRow> {
                 preview_parts.join("  ·  ")
             };
             LogRow {
-                seq: e.seq.to_string().into(),
                 time: e.time_short.as_str().into(),
                 level: e.level.as_i32(),
                 level_label: e.level.badge().into(),
@@ -2070,6 +2258,16 @@ fn sync_logs_ui(ui: &AppWindow, full_list: bool) {
     if on_log_page {
         applog::mark_errors_read();
     }
+    if !on_log_page && !full_list {
+        let counts = applog::counts();
+        ui.set_log_total(counts.total as i32);
+        ui.set_log_errors(counts.errors as i32);
+        ui.set_log_warns(counts.warns as i32);
+        ui.set_log_oks(counts.oks as i32);
+        ui.set_log_infos(counts.infos as i32);
+        ui.set_log_unread_errors(counts.unread_errors as i32);
+        return;
+    }
     let level_flt = ui.get_log_level_filter();
     let cat_flt = ui.get_log_category_filter();
     let query = ui.get_log_query().to_string();
@@ -2084,9 +2282,7 @@ fn sync_logs_ui(ui: &AppWindow, full_list: bool) {
     } else {
         counts.unread_errors as i32
     });
-    if on_log_page || full_list {
-        ui.set_logs(log_rows(&entries, metrics::is_english()));
-    }
+    ui.set_logs(log_rows(&entries, metrics::is_english()));
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -2113,9 +2309,10 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     let silent = std::env::args_os().skip(1).any(|v| v == "--tray");
+    let after_update = std::env::args_os().skip(1).any(|v| v == "--after-update");
     // Claim single-instance guard BEFORE touching SQLite or scratch directories (f04_single).
-    let Some(instance) =
-        desktop::instance(silent).map_err(|e| slint::PlatformError::Other(e.to_string()))?
+    let Some(instance) = desktop::instance_with_retry(silent, after_update)
+        .map_err(|e| slint::PlatformError::Other(e.to_string()))?
     else {
         return Ok(());
     };
@@ -2166,7 +2363,7 @@ fn main() -> Result<(), slint::PlatformError> {
             applog::ok(
                 applog::Category::Storage,
                 Some("SQLite"),
-                format!("Basis data siap (skema v3, WAL, job dipulihkan={recovered})"),
+                format!("Basis data siap (skema v6, WAL, job dipulihkan={recovered})"),
                 None,
             );
         }
@@ -2182,13 +2379,14 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     let ui = AppWindow::new()?;
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+    let approved_sched: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     if let Ok(db) = store::connect() {
         let dismissed = store::bool_setting(&db, "tutorial_dismissed", false);
-        ui.set_tutorial_dismissed(dismissed);
         if !dismissed && !silent {
             ui.set_tutorial_open(true);
             ui.set_tutorial_step(0);
         }
+        *approved_sched.borrow_mut() = schedule::load_rule(&db).approved_games;
         let croots = store::custom_scan_roots(&db);
         ui.set_custom_folder_count(croots.len() as i32);
         let init_folders: Vec<CustomFolderRow> = croots
@@ -2410,7 +2608,6 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     let worker = Rc::new(worker::Worker::spawn());
     let data = Rc::new(RefCell::new(Vec::<Game>::new()));
-    let selected = Rc::new(RefCell::new(std::collections::HashSet::<String>::new()));
     let icon_cache: Rc<RefCell<std::collections::HashMap<String, slint::Image>>> =
         Rc::new(RefCell::new(std::collections::HashMap::new()));
     let live_queue = queue::LiveQueue::new();
@@ -2419,12 +2616,13 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = ui.as_weak();
     wire_commands(&ui, data.clone());
     let cache = data.clone();
-    let sel_filter = selected.clone();
     let icons_filter = icon_cache.clone();
     let lq_filter = live_queue.clone();
+    let sched_filter = approved_sched.clone();
+    let worker_trend = worker.clone();
     let last_trend_scope: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let trend_scope_filter = last_trend_scope.clone();
-    ui.on_filter(move |q, scope, ds| {
+    ui.on_filter(move |q, scope| {
         if let Some(u) = weak.upgrade() {
             let live_snap = lq_filter.snapshot();
             render(
@@ -2432,17 +2630,16 @@ fn main() -> Result<(), slint::PlatformError> {
                 &cache.borrow(),
                 &q,
                 &scope,
-                ds,
-                &sel_filter.borrow(),
                 &icons_filter.borrow(),
                 &live_snap,
+                &sched_filter.borrow(),
             );
             if u.get_page() == 0 || u.get_page() == 1 {
                 let s = scope.to_string();
                 let changed = trend_scope_filter.borrow().as_deref() != Some(s.as_str());
                 if changed {
-                    *trend_scope_filter.borrow_mut() = Some(s);
-                    refresh_trends(&u, &scope);
+                    *trend_scope_filter.borrow_mut() = Some(s.clone());
+                    refresh_trends_async(&worker_trend, u.as_weak(), s);
                 }
             }
         }
@@ -2467,47 +2664,6 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-    let weak = ui.as_weak();
-    let sel_toggle = selected.clone();
-    ui.on_toggle_select(move |key| {
-        let k = key.to_string();
-        {
-            let mut s = sel_toggle.borrow_mut();
-            if !s.remove(&k) {
-                s.insert(k);
-            }
-        }
-        if let Some(u) = weak.upgrade() {
-            u.invoke_refresh();
-        }
-    });
-    let weak = ui.as_weak();
-    let sel_all = selected.clone();
-    ui.on_select_all_visible(move || {
-        use slint::Model;
-        if let Some(u) = weak.upgrade() {
-            let mut s = sel_all.borrow_mut();
-            s.clear();
-            let model = u.get_games();
-            for i in 0..model.row_count() {
-                if let Some(row) = model.row_data(i)
-                    && row.can
-                {
-                    s.insert(row.key.to_string());
-                }
-            }
-            drop(s);
-            u.invoke_refresh();
-        }
-    });
-    let weak = ui.as_weak();
-    let sel_clear = selected.clone();
-    ui.on_clear_selection(move || {
-        sel_clear.borrow_mut().clear();
-        if let Some(u) = weak.upgrade() {
-            u.invoke_refresh();
-        }
-    });
     let weak_drv = ui.as_weak();
     let data_drv = data.clone();
     ui.on_cycle_drive(move || {
@@ -2533,6 +2689,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     let scan_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let analyze_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let pending_rescan = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel::<UiMsg>();
     // Load cached snapshot lazily on first reveal so --tray does zero DB/model work until opened (b10_refresh & f06_hidden)
     {
@@ -2544,7 +2702,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let weak = cache_weak.clone();
             worker_cache.send(move |db| {
                 if let Some(conn) = db {
-                    let (cached, stamp) = store::load_cached_snapshot(conn);
+                    let (cached, _) = store::load_cached_snapshot(conn);
                     let cached_icons = if cached.is_empty() {
                         Vec::new()
                     } else {
@@ -2554,7 +2712,6 @@ fn main() -> Result<(), slint::PlatformError> {
                         && tx
                             .send(UiMsg::Cached {
                                 games: cached,
-                                stamp,
                                 icons: cached_icons,
                             })
                             .is_ok()
@@ -2571,13 +2728,13 @@ fn main() -> Result<(), slint::PlatformError> {
     let worker_scan = worker.clone();
     let scan = Rc::new(move |added: Option<PathBuf>| {
         let Some(u) = weak.upgrade() else { return };
-        if u.get_scanning() {
-            if added.is_some() {
+        if u.get_scanning() || u.get_running() || u.get_busy() {
+            if added.is_some() || u.get_running() || u.get_busy() {
                 u.set_notice(
                     if metrics::is_english() {
-                        "Wait for the active scan to finish before dropping another folder."
+                        "Wait for the active operation to finish before scanning."
                     } else {
-                        "Tunggu pemindaian selesai lalu seret satu folder lagi."
+                        "Tunggu proses aktif selesai sebelum memindai ulang."
                     }
                     .into(),
                 );
@@ -2610,7 +2767,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = u.as_weak();
         worker_scan.send(move |worker_db| {
             let en = metrics::is_english();
-            let mut entries = discovery::discover();
+            let scan_ctx = discovery::ScanContext::new();
+            let mut entries = discovery::discover_with_context(&scan_ctx);
             // Include Auto-Scan Non-Launcher + Custom Scan Roots + Non-Steam Classifier results
             if let Some(db) = worker_db.as_ref() {
                 let croots = store::custom_scan_roots(db);
@@ -2630,8 +2788,13 @@ fn main() -> Result<(), slint::PlatformError> {
 
                 let mut all_reports: Vec<(bool, game_detect::CustomScanReport)> = Vec::new();
                 if auto_nl {
-                    let (nl_games, nl_reports) =
-                        discovery::discover_non_launcher(strict, &forced, &ignored, &known_keys);
+                    let (nl_games, nl_reports) = discovery::discover_non_launcher_with_context(
+                        &scan_ctx,
+                        strict,
+                        &forced,
+                        &ignored,
+                        &known_keys,
+                    );
                     for g in nl_games {
                         let k = discovery::norm_path_key(&g.path);
                         let cpath = g.path.canonicalize().unwrap_or_else(|_| g.path.clone());
@@ -2703,7 +2866,6 @@ fn main() -> Result<(), slint::PlatformError> {
                             kind: kind_loc.into(),
                             engine: c.engine.as_str().into(),
                             platform: c.platform.as_str().into(),
-                            score: c.score,
                             size_label: if c.approx_bytes > 0 {
                                 iec(u128::from(c.approx_bytes)).into()
                             } else {
@@ -2712,7 +2874,6 @@ fn main() -> Result<(), slint::PlatformError> {
                             reason: reason.into(),
                             is_game: c.verdict == game_detect::Verdict::Game,
                             needs_review: c.verdict == game_detect::Verdict::NeedsReview,
-                            forced: c.signals.iter().any(|s| s.contains("Override")),
                         });
                     }
                 }
@@ -2767,21 +2928,6 @@ fn main() -> Result<(), slint::PlatformError> {
                     };
                     added.into_iter().collect()
                 });
-            let manual_pairs: Vec<(String, String)> = paths
-                .iter()
-                .map(|p| (p.display().to_string(), p.to_string_lossy().into_owned()))
-                .collect();
-            let _ = weak.upgrade_in_event_loop(move |u| {
-                let manual_rows: Vec<Row> = manual_pairs
-                    .into_iter()
-                    .map(|(name, key)| Row {
-                        name: name.into(),
-                        key: key.into(),
-                        ..Default::default()
-                    })
-                    .collect();
-                u.set_manual_folders(rows(manual_rows));
-            });
             for path in paths {
                 if let Some(name) = path.file_name() {
                     entries.push(discovery::DiscoveredGame {
@@ -2797,45 +2943,10 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             if let Some(db) = worker_db.as_ref() {
                 if let Ok((has_any, days)) = store::trend_for_drive(db, None) {
-                    let _ = weak.upgrade_in_event_loop(move |u| {
-                        u.set_has_history(has_any);
-                        u.set_week(trend_bars(&days[days.len().saturating_sub(7)..]));
-                        u.set_month(trend_bars(&days));
-                    });
+                    let _ = weak.upgrade_in_event_loop(move |u| apply_trends_ui(&u, has_any, &days));
                 }
                 if let Ok(history) = store::history(db) {
-                    let _ = weak.upgrade_in_event_loop(move |u| {
-                        let recent_rows: Vec<Row> = history
-                            .iter()
-                            .take(4)
-                            .map(|h| Row {
-                                key: h.id.to_string().into(),
-                                name: h.title.as_str().into(),
-                                meta: h.summary.as_str().into(),
-                                can: h.state == "Selesai",
-                                ..Default::default()
-                            })
-                            .collect();
-                        u.set_recent_activities(rows(recent_rows));
-                        let flt = u.get_history_filter();
-                        u.set_history(rows(
-                            history
-                                .into_iter()
-                                .filter(|h| match flt {
-                                    1 => h.state == "Selesai",
-                                    2 => h.state == "Parsial",
-                                    3 => h.state == "Terhenti" || h.state == "Terputus",
-                                    _ => true,
-                                })
-                                .map(|h| Row {
-                                    key: h.id.to_string().into(),
-                                    name: h.title.into(),
-                                    meta: h.summary.into(),
-                                    ..Default::default()
-                                })
-                                .collect(),
-                        ))
-                    });
+                    let _ = weak.upgrade_in_event_loop(move |u| apply_history_ui(&u, history));
                 }
             }
             let excluded = worker_db
@@ -2955,7 +3066,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         scope.spawn(move || {
                             loop {
                                 let (idx, disk_key, is_hdd, intra_threads) = {
-                                    let mut st = state_ref.lock().unwrap();
+                                    let mut st = lock_unpoison(state_ref);
                                     loop {
                                         if st.queue.is_empty() {
                                             return;
@@ -2991,7 +3102,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                             };
                                             break (i, t.disk_key.clone(), t.is_hdd, intra);
                                         }
-                                        st = cv_ref.wait(st).unwrap();
+                                        st = wait_unpoison(cv_ref, st);
                                     }
                                 };
 
@@ -3016,7 +3127,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                     None,
                                 );
                                 {
-                                    let mut st = state_ref.lock().unwrap();
+                                    let mut st = lock_unpoison(state_ref);
                                     if let Some(cnt) = st.active_per_disk.get_mut(&disk_key) {
                                         *cnt = cnt.saturating_sub(1);
                                     }
@@ -3069,7 +3180,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                             let mut g = base_game.clone();
                             let doc = direct_storage::match_source(
-                                &ds_sources,
+                                ds_sources,
                                 &entry.platform,
                                 (!entry.app_id.is_empty()).then_some(entry.app_id.as_str()),
                                 entry.build.as_deref(),
@@ -3097,7 +3208,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             if g.engine_hint.is_empty() && !entry.engine_hint.is_empty() {
                                 g.engine_hint = entry.engine_hint.clone();
                             }
-                            if g.ready()
+                            if g.ready_ignoring_ds()
                                 && !g.id.is_empty()
                                 && let Some(db) = worker_db.as_ref()
                             {
@@ -3227,7 +3338,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 games.extend(offline);
             }
-            let db = worker_db.as_ref();
             let mut volumes = std::collections::BTreeMap::new();
             for g in &games {
                 if g.drive.len() == 2 {
@@ -3353,20 +3463,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     "* Sebagian file tidak terukur. Total hanya mencakup data yang terbaca.".into()
                 };
             }
-            let stamp = db
-                .and_then(|c| {
-                    c.query_row("SELECT strftime('%H.%M','now','localtime')", [], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .ok()
-                })
-                .unwrap_or_default();
             if tx
                 .send(UiMsg::ScanComplete {
                     gen_id,
                     games,
                     notice,
-                    stamp,
                 })
                 .is_ok()
             {
@@ -3416,9 +3517,10 @@ fn main() -> Result<(), slint::PlatformError> {
     let cancel_for_analyze = analysis_cancel.clone();
     let worker_analyze = worker.clone();
     let scan_gen_for_analyze = scan_gen.clone();
+    let ana_gen_for_analyze = analyze_gen.clone();
     ui.on_analyze(move || {
         let Some(u) = w.upgrade() else { return };
-        if u.get_busy() || u.get_analyzing() {
+        if u.get_busy() || u.get_analyzing() || u.get_running() {
             return;
         }
         if let Some(reason) = estimate::idle_deferred() {
@@ -3437,6 +3539,7 @@ fn main() -> Result<(), slint::PlatformError> {
             .copied()
             .unwrap_or("LZX");
         let expected_gen = scan_gen_for_analyze.load(std::sync::atomic::Ordering::Acquire);
+        let expected_ana_gen = ana_gen_for_analyze.load(std::sync::atomic::Ordering::Acquire);
         struct AnalyzeTarget {
             gid: String,
             title: String,
@@ -3452,7 +3555,7 @@ fn main() -> Result<(), slint::PlatformError> {
             .borrow()
             .iter()
             .filter(|g| {
-                g.ready()
+                g.ready_ignoring_ds()
                     && !g.id.is_empty()
                     && estimate::has_sampleable_candidate(&g.candidate_list)
             })
@@ -3469,6 +3572,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         u.set_analyzing(true);
         let gen_ref = scan_gen_for_analyze.clone();
+        let ana_gen_ref = ana_gen_for_analyze.clone();
         let tx = analysis_tx.clone();
         let weak = u.as_weak();
         let cancel = cancel_for_analyze.clone();
@@ -3481,7 +3585,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
             // Pass 1: instant SQLite cache lookup keyed by true `game.id` (vol:hi:lo)
             for target in targets {
-                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                if cancel.load(std::sync::atomic::Ordering::Acquire)
+                    || ana_gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected_ana_gen
+                {
                     let _ = weak.upgrade_in_event_loop(|u| {
                         u.set_analyzing(false);
                         u.set_scan_progress("".into());
@@ -3509,9 +3615,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 && !uncached.is_empty()
                 && !cancel.load(std::sync::atomic::Ordering::Acquire)
                 && gen_ref.load(std::sync::atomic::Ordering::Acquire) == expected_gen
+                && ana_gen_ref.load(std::sync::atomic::Ordering::Acquire) == expected_ana_gen
                 && tx
                     .send(UiMsg::AnalyzeDelta {
                         expected_gen,
+                        expected_ana_gen,
                         updates: std::mem::take(&mut cached_deltas),
                     })
                     .is_ok()
@@ -3552,6 +3660,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let cv_ref = &cv;
                 let cancel_ref = &cancel;
                 let gen_ref_inner = &gen_ref;
+                let ana_gen_inner = &ana_gen_ref;
 
                 if let Some(first_title) = uncached.first().map(|x| x.target.title.clone()) {
                     let init = if en {
@@ -3571,12 +3680,15 @@ fn main() -> Result<(), slint::PlatformError> {
                             };
                             loop {
                                 let (idx, disk_key, is_hdd) = {
-                                    let mut st = state_ref.lock().unwrap();
+                                    let mut st = lock_unpoison(state_ref);
                                     loop {
                                         if cancel_ref.load(std::sync::atomic::Ordering::Acquire)
                                             || gen_ref_inner
                                                 .load(std::sync::atomic::Ordering::Acquire)
                                                 != expected_gen
+                                            || ana_gen_inner
+                                                .load(std::sync::atomic::Ordering::Acquire)
+                                                != expected_ana_gen
                                             || st.queue.is_empty()
                                         {
                                             let _ = scratch.close();
@@ -3599,11 +3711,11 @@ fn main() -> Result<(), slint::PlatformError> {
                                                 .or_default() += 1;
                                             break (i, t.disk_key.clone(), t.is_hdd);
                                         }
-                                        st = cv_ref.wait(st).unwrap();
+                                        st = wait_unpoison(cv_ref, st);
                                     }
                                 };
                                 let item = &unc_ref[idx];
-                                let max_samples = if is_hdd { 4 } else { 8 };
+                                let max_samples = if is_hdd { 6 } else { 12 };
                                 let res = estimate::analyze_candidates_in_dir(
                                     &item.target.root,
                                     &item.target.cands,
@@ -3613,7 +3725,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                     scratch.path(),
                                 );
                                 {
-                                    let mut st = state_ref.lock().unwrap();
+                                    let mut st = lock_unpoison(state_ref);
                                     if let Some(cnt) = st.active_per_disk.get_mut(&disk_key) {
                                         *cnt = cnt.saturating_sub(1);
                                     }
@@ -3658,11 +3770,14 @@ fn main() -> Result<(), slint::PlatformError> {
                             && last_delta.elapsed().as_millis() >= 180
                             && !cancel.load(std::sync::atomic::Ordering::Acquire)
                             && gen_ref.load(std::sync::atomic::Ordering::Acquire) == expected_gen
+                            && ana_gen_ref.load(std::sync::atomic::Ordering::Acquire)
+                                == expected_ana_gen
                         {
                             last_delta = std::time::Instant::now();
                             if tx
                                 .send(UiMsg::AnalyzeDelta {
                                     expected_gen,
+                                    expected_ana_gen,
                                     updates: std::mem::take(&mut pending_ui),
                                 })
                                 .is_ok()
@@ -3690,6 +3805,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
             if cancel.load(std::sync::atomic::Ordering::Acquire)
                 || gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected_gen
+                || ana_gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected_ana_gen
             {
                 applog::warn(
                     applog::Category::Analyze,
@@ -3717,16 +3833,17 @@ fn main() -> Result<(), slint::PlatformError> {
             );
             let note = if en {
                 format!(
-                    "{method} · ≈ Sample estimate (4–8 weighted assets by extension & size). Not guaranteed."
+                    "{method} · ≈ Sample estimate (4 offsets/file · up to 12 weighted assets). Not guaranteed."
                 )
             } else {
                 format!(
-                    "{method} · ≈ Estimasi sampel (4–8 aset berbobot per ekstensi & ukuran). Bukan jaminan."
+                    "{method} · ≈ Estimasi sampel (4 titik/file · hingga 12 aset berbobot). Bukan jaminan."
                 )
             };
             if tx
                 .send(UiMsg::AnalyzeDone {
                     expected_gen,
+                    expected_ana_gen,
                     updates: pending_ui,
                     note,
                 })
@@ -3737,6 +3854,8 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
     let scan_gen_ready = scan_gen.clone();
+    let ana_gen_ready = analyze_gen.clone();
+    let pending_rescan_ready = pending_rescan.clone();
     let trend_scope_ready = last_trend_scope.clone();
     let icon_cache_ready = icon_cache.clone();
     let icon_pending_ready: Rc<RefCell<std::collections::HashSet<String>>> =
@@ -3745,11 +3864,17 @@ fn main() -> Result<(), slint::PlatformError> {
     let worker_icons_ready = worker.clone();
     let lq_ready = live_queue.clone();
     let stats_ready = stats.clone();
+    type KickFn = Rc<dyn Fn(&AppWindow)>;
+    let kick_slot: Rc<RefCell<Option<KickFn>>> = Rc::new(RefCell::new(None));
+    let kick_slot_ready = kick_slot.clone();
     ui.on_ready(move || {
         let Some(u) = weak.upgrade() else { return };
         let current_gen = scan_gen_ready.load(std::sync::atomic::Ordering::Acquire);
+        let current_ana_gen = ana_gen_ready.load(std::sync::atomic::Ordering::Acquire);
         let mut need_refresh = false;
         let mut trigger_analyze = false;
+        let mut trigger_rescan = false;
+        let mut trigger_rekick = false;
         type IconReq = (
             String,
             String,
@@ -3784,11 +3909,7 @@ fn main() -> Result<(), slint::PlatformError> {
         };
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                UiMsg::Cached {
-                    games,
-                    stamp,
-                    icons,
-                } => {
+                UiMsg::Cached { games, icons } => {
                     if !icons.is_empty() {
                         let mut ic = icon_cache_ready.borrow_mut();
                         let mut pend = icon_pending_ready.borrow_mut();
@@ -3809,9 +3930,6 @@ fn main() -> Result<(), slint::PlatformError> {
                             queue_missing_icons(&games, &ic, &mut pend, &mut load_icons_for);
                         }
                         data.replace(games);
-                        if !stamp.is_empty() {
-                            u.set_scanned_at(stamp.into());
-                        }
                         need_refresh = true;
                     }
                 }
@@ -3830,13 +3948,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     gen_id,
                     games,
                     notice,
-                    stamp,
                 } => {
                     if gen_id < current_gen {
                         continue;
                     }
                     let has_uncached = games.iter().any(|g| {
-                        g.ready()
+                        g.ready_ignoring_ds()
                             && !g.id.is_empty()
                             && !g.estimate_checked
                             && g.estimate.is_none()
@@ -3848,25 +3965,27 @@ fn main() -> Result<(), slint::PlatformError> {
                         queue_missing_icons(&games, &ic, &mut pend, &mut load_icons_for);
                     }
                     data.replace(games);
-                    if !stamp.is_empty() {
-                        u.set_scanned_at(stamp.into());
-                    }
                     u.set_notice(notice.into());
                     u.set_scan_progress("".into());
                     u.set_scanning(false);
                     u.set_scan_fraction(0.0);
                     *trend_scope_ready.borrow_mut() = None;
                     need_refresh = true;
-                    trigger_analyze = has_uncached
-                        && u.get_auto_estimate()
-                        && !u.get_running()
-                        && !u.get_in_tray();
+                    if pending_rescan_ready.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        trigger_rescan = true;
+                    } else {
+                        trigger_analyze = has_uncached
+                            && u.get_auto_estimate()
+                            && !u.get_running()
+                            && !u.get_in_tray();
+                    }
                 }
                 UiMsg::AnalyzeDelta {
                     expected_gen,
+                    expected_ana_gen,
                     updates,
                 } => {
-                    if expected_gen != current_gen {
+                    if expected_gen != current_gen || expected_ana_gen != current_ana_gen {
                         continue;
                     }
                     let mut list = data.borrow_mut();
@@ -3880,10 +3999,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 UiMsg::AnalyzeDone {
                     expected_gen,
+                    expected_ana_gen,
                     updates,
                     note,
                 } => {
-                    if expected_gen != current_gen {
+                    if expected_gen != current_gen || expected_ana_gen != current_ana_gen {
                         continue;
                     }
                     if !updates.is_empty() {
@@ -3901,6 +4021,49 @@ fn main() -> Result<(), slint::PlatformError> {
                         u.set_notice(note.into());
                     }
                     need_refresh = true;
+                }
+                UiMsg::MethodEstimatesLoaded {
+                    expected_gen,
+                    expected_ana_gen,
+                    updates,
+                    need_reanalyze,
+                } => {
+                    if expected_gen != current_gen || expected_ana_gen != current_ana_gen {
+                        continue;
+                    }
+                    {
+                        let mut list = data.borrow_mut();
+                        for (gid, lookup) in updates {
+                            if let Some(g) = list.iter_mut().find(|g| g.id == gid) {
+                                match lookup {
+                                    estimate::CacheLookup::Hit(cached) => {
+                                        g.covered = cached.covered;
+                                        g.estimate = Some(cached.potential);
+                                        g.estimate_checked = true;
+                                    }
+                                    estimate::CacheLookup::Unmeasurable => {
+                                        g.covered = 0;
+                                        g.estimate = None;
+                                        g.estimate_checked = true;
+                                    }
+                                    estimate::CacheLookup::Miss => {
+                                        g.covered = 0;
+                                        g.estimate = None;
+                                        g.estimate_checked = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    need_refresh = true;
+                    if need_reanalyze
+                        && u.get_auto_estimate()
+                        && !u.get_busy()
+                        && !u.get_running()
+                        && !u.get_scanning()
+                    {
+                        trigger_analyze = true;
+                    }
                 }
                 UiMsg::IconsLoaded {
                     items,
@@ -3956,6 +4119,34 @@ fn main() -> Result<(), slint::PlatformError> {
                     sync_live_queue_ui_state(&u, &lq_ready, &icon_cache_ready.borrow());
                     need_refresh = true;
                 }
+                UiMsg::QueueProgress {
+                    root_key,
+                    progress,
+                    note,
+                } => {
+                    update_row_progress_in_model(&u.get_queue(), &root_key, progress, Some(&note));
+                    update_row_progress_in_model(&u.get_games(), &root_key, progress, None);
+                    if u.get_page() == 0 {
+                        update_row_progress_in_model(
+                            &u.get_quick_games(),
+                            &root_key,
+                            progress,
+                            None,
+                        );
+                    }
+                    if u.get_drawer_open() {
+                        let mut gd = u.get_game_detail();
+                        if gd.active && gd.key.as_str() == root_key {
+                            gd.job_state = 2;
+                            gd.job_progress = progress;
+                            gd.job_status_label = note.into();
+                            u.set_game_detail(gd);
+                        }
+                    }
+                }
+                UiMsg::ReKickLiveQueue => {
+                    trigger_rekick = true;
+                }
                 UiMsg::LiveTelemetryReset { total_bytes, drive } => {
                     *stats_ready.borrow_mut() =
                         monitor::Live::new_for_drive(total_bytes, drive.clone());
@@ -3979,10 +4170,12 @@ fn main() -> Result<(), slint::PlatformError> {
             let tx_ic = icon_tx_ready.clone();
             let weak_ic = u.as_weak();
             std::thread::spawn(move || {
-                const CHUNK_SIZE: usize = 4;
+                const RGBA_CHUNK: usize = 8;
+                const FILE_CHUNK: usize = 2;
                 let steam_r = discovery::steam_root();
-                let mut batch = Vec::with_capacity(CHUNK_SIZE);
-                let mut done_keys = Vec::with_capacity(CHUNK_SIZE);
+                let mut batch = Vec::with_capacity(RGBA_CHUNK);
+                let mut done_keys = Vec::with_capacity(RGBA_CHUNK);
+                let mut file_in_batch = 0usize;
                 for (key, gid, plat, app_id, path, launch_exe, icon_exe) in load_icons_for {
                     let sr = plat
                         .contains("Steam")
@@ -3995,12 +4188,19 @@ fn main() -> Result<(), slint::PlatformError> {
                         icon_exe.as_deref(),
                         &path,
                     ) {
+                        if matches!(raw, icons::RawIcon::File(_)) {
+                            file_in_batch += 1;
+                        }
                         batch.push((key.clone(), gid, raw));
                     }
                     done_keys.push(key);
-                    if batch.len() >= CHUNK_SIZE || done_keys.len() >= CHUNK_SIZE * 2 {
+                    if batch.len() >= RGBA_CHUNK
+                        || file_in_batch >= FILE_CHUNK
+                        || done_keys.len() >= RGBA_CHUNK * 2
+                    {
                         let send_items = std::mem::take(&mut batch);
                         let send_done = std::mem::take(&mut done_keys);
+                        file_in_batch = 0;
                         if tx_ic
                             .send(UiMsg::IconsLoaded {
                                 items: send_items,
@@ -4029,8 +4229,13 @@ fn main() -> Result<(), slint::PlatformError> {
         if need_refresh {
             u.invoke_refresh();
         }
-        if trigger_analyze {
+        if trigger_rescan {
+            u.invoke_scan(false);
+        } else if trigger_analyze {
             u.invoke_analyze();
+        }
+        if trigger_rekick && let Some(k) = kick_slot_ready.borrow().clone() {
+            k(&u);
         }
     });
     let bench_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4038,106 +4243,186 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_cancel_benchmark(move || {
         cancel_btn.store(true, std::sync::atomic::Ordering::Release);
     });
-    let run_benchmark_file = {
+    struct BenchJobSpec {
+        files: Vec<PathBuf>,
+        fallback_root: Option<PathBuf>,
+        max_slices_per_file: usize,
+        target_label: String,
+        target_game_key: String,
+        target_game_ds: bool,
+        proj_total_size: u128,
+        proj_eligible: u128,
+    }
+    enum BenchOutcome {
+        Ok(u64, usize, Vec<recommend::Measurement>),
+        Cancelled,
+        Err(String),
+    }
+    let run_benchmark_spec = {
         let weak = ui.as_weak();
         let cancel_flag = bench_cancel.clone();
         let worker_bench = worker.clone();
-        Rc::new(move |file: PathBuf| {
+        Rc::new(move |spec: BenchJobSpec| {
             let Some(u) = weak.upgrade() else { return };
-            if u.get_busy() {
+            if u.get_busy() || u.get_running() || u.get_scanning() {
+                u.set_notice(
+                    if metrics::is_english() {
+                        "Wait for active scan or compression to finish before running a benchmark."
+                    } else {
+                        "Tunggu pemindaian atau kompresi selesai sebelum menjalankan uji 4 metode."
+                    }
+                    .into(),
+                );
                 return;
             }
+            let en = metrics::is_english();
             worker_bench.cancel_idle_analysis();
             cancel_flag.store(false, std::sync::atomic::Ordering::Release);
             u.set_busy(true);
             u.set_testing(true);
-            u.set_results(rows(vec![]));
+            u.set_bench_results(Rc::new(VecModel::from(Vec::<BenchmarkRow>::new())).into());
+            u.set_bench_error("".into());
             u.set_advice("".into());
-            u.set_sample(
-                if metrics::is_english() {
-                    "Testing scratch copy…"
+            u.set_bench_recommended_method(-1);
+            u.set_bench_skip_advice(false);
+            u.set_bench_target_game_key(spec.target_game_key.as_str().into());
+            u.set_bench_target_game_ds(spec.target_game_ds);
+            u.set_bench_target_info(spec.target_label.as_str().into());
+            u.set_bench_progress(0.08);
+            u.set_bench_progress_text(
+                if en {
+                    "Reading multi-offset scratch samples…"
                 } else {
-                    "Menguji salinan…"
+                    "Membaca sampel multi-titik ke scratch…"
                 }
                 .into(),
             );
+
             let weak = u.as_weak();
             let cancel = cancel_flag.clone();
             worker_bench.send(move |_| {
-                let result = compact::benchmark_cancellable(&file, &cancel);
+                let mut files = spec.files;
+                if files.is_empty()
+                    && let Some(root) = spec.fallback_root.as_deref()
+                    && let Some(f) = fs_first_large_sample(root)
+                {
+                    files.push(f);
+                }
+                let mut composite = Vec::new();
+                let mut sampled_files = 0usize;
+                for f in &files {
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    if let Ok(part) = compact::read_composite_sample(f, spec.max_slices_per_file) {
+                        composite.extend_from_slice(&part);
+                        sampled_files += 1;
+                    }
+                }
+                let outcome = if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    BenchOutcome::Cancelled
+                } else if composite.len() < compact::ESTIMATE_SAMPLE_BYTES {
+                    BenchOutcome::Err(
+                        if metrics::is_english() {
+                            "Could not read a valid >=256 KiB regular asset file."
+                        } else {
+                            "Tidak dapat membaca file aset biasa minimal 256 KiB."
+                        }
+                        .into(),
+                    )
+                } else {
+                    let sample_bytes = composite.len() as u64;
+                    let w_step = weak.clone();
+                    match compact::benchmark_buffer_cancellable(&composite, &cancel, |idx, mode| {
+                        let step_num = idx + 1;
+                        let prog = (idx as f32 + 0.2) / 4.0;
+                        let mode_lbl = benchmark_method_display(mode);
+                        let _ = w_step.upgrade_in_event_loop(move |u| {
+                            let en = metrics::is_english();
+                            u.set_bench_progress(prog);
+                            u.set_bench_progress_text(
+                                if en {
+                                    format!("Testing {step_num}/4 · {mode_lbl}…")
+                                } else {
+                                    format!("Menguji {step_num}/4 · {mode_lbl}…")
+                                }
+                                .into(),
+                            );
+                        });
+                    }) {
+                        Ok(vals) => BenchOutcome::Ok(sample_bytes, sampled_files, vals),
+                        Err(_) if cancel.load(std::sync::atomic::Ordering::Acquire) => {
+                            BenchOutcome::Cancelled
+                        }
+                        Err(e) => BenchOutcome::Err(e.to_string()),
+                    }
+                };
+
                 let _ = weak.upgrade_in_event_loop(move |u| {
                     let en = metrics::is_english();
                     u.set_busy(false);
                     u.set_testing(false);
-                    match result {
-                        Ok(values) => {
-                            u.set_advice(
-                                match recommend::choose(&values) {
-                                    recommend::Advice::Use(m) => {
-                                        if en {
-                                            format!(
-                                                "Smart · {m} — fastest within 2 percentage points of best ratio (heuristic, not an FPS prediction)"
-                                            )
-                                        } else {
-                                            format!(
-                                                "Smart · {m} — tercepat dalam 2 poin persentase dari hasil terbaik (heuristik, bukan prediksi FPS)"
-                                            )
-                                        }
-                                    }
-                                    recommend::Advice::Skip => {
-                                        if en {
-                                            "Smart · Skip — best savings below 3%"
-                                        } else {
-                                            "Smart · Lewati — penghematan terbaik di bawah 3%"
-                                        }
-                                        .into()
-                                    }
-                                    recommend::Advice::Unknown => {
-                                        if en {
-                                            "Not enough data for a recommendation"
-                                        } else {
-                                            "Data belum cukup untuk rekomendasi"
-                                        }
-                                        .into()
-                                    }
+                    match outcome {
+                        BenchOutcome::Ok(sample_bytes, used_files, values) => {
+                            let adv = recommend::choose_with_base(&values, sample_bytes);
+                            let (brows, rec_id, skip_adv, adv_text) = build_benchmark_rows(
+                                &values,
+                                sample_bytes,
+                                spec.proj_total_size,
+                                spec.proj_eligible,
+                                &adv,
+                                en,
+                            );
+                            u.set_bench_progress(1.0);
+                            u.set_bench_progress_text("".into());
+                            u.set_bench_error("".into());
+                            u.set_bench_recommended_method(rec_id);
+                            u.set_bench_skip_advice(skip_adv);
+                            u.set_advice(adv_text.into());
+                            let info = if en {
+                                format!(
+                                    "{} · {} asset{} sampled ({} multi-offset composite)",
+                                    spec.target_label,
+                                    used_files,
+                                    if used_files == 1 { "" } else { "s" },
+                                    iec(u128::from(sample_bytes))
+                                )
+                            } else {
+                                format!(
+                                    "{} · {} aset diuji ({} sampel multi-titik)",
+                                    spec.target_label,
+                                    used_files,
+                                    iec(u128::from(sample_bytes))
+                                )
+                            };
+                            u.set_bench_target_info(info.into());
+                            u.set_bench_results(Rc::new(VecModel::from(brows)).into());
+                            u.set_bench_run_seq(u.get_bench_run_seq().wrapping_add(1));
+                        }
+                        BenchOutcome::Cancelled => {
+                            u.set_bench_progress(0.0);
+                            u.set_bench_progress_text("".into());
+                            u.set_bench_error("".into());
+                            u.set_notice(
+                                if en {
+                                    "4-method test cancelled; temporary scratch copies cleaned up."
+                                } else {
+                                    "Uji 4 metode dibatalkan; salinan sementara dibersihkan."
                                 }
                                 .into(),
                             );
-                            u.set_sample(
-                                file.file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .as_ref()
-                                    .into(),
-                            );
-                            u.set_results(rows(
-                                values
-                                    .into_iter()
-                                    .map(|recommend::Measurement { mode, size: n, micros }| {
-                                        let ratio = n as f32 / 1048576.0;
-                                        let ms = format!("{:.1} ms", micros as f64 / 1000.);
-                                        let pct = format!("{:.1}%", 100.0 * (1.0 - ratio));
-                                        Row {
-                                            name: mode.into(),
-                                            detail: if en { ms } else { ms.replace('.', ",") }.into(),
-                                            size: iec(n.into()).into(),
-                                            ratio: ratio.min(1.0),
-                                            meta: if en { pct } else { pct.replace('.', ",") }.into(),
-                                            ..Default::default()
-                                        }
-                                    })
-                                    .collect(),
-                            ));
                         }
-                        Err(e) => {
+                        BenchOutcome::Err(e) => {
                             applog::error(
                                 applog::Category::Analyze,
                                 Some("BENCH_ERR"),
-                                Some(&file.file_name().unwrap_or_default().to_string_lossy()),
+                                Some(&spec.target_label),
                                 format!("Uji kompresi gagal: {e}"),
-                                Some(file.display().to_string()),
+                                None,
                             );
-                            u.set_sample(
+                            u.set_bench_progress(0.0);
+                            u.set_bench_progress_text("".into());
+                            u.set_bench_error(
                                 if en {
                                     format!("Test failed: {e}")
                                 } else {
@@ -4151,41 +4436,122 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         })
     };
-    let bench_pick = run_benchmark_file.clone();
+    let bench_pick = run_benchmark_spec.clone();
     ui.on_benchmark(move || {
         if let Some(file) = rfd::FileDialog::new()
             .set_title(if metrics::is_english() {
-                "Select a game asset file (≥1 MiB)"
+                "Select a game asset file (≥256 KiB)"
             } else {
-                "Pilih file aset game minimal 1 MiB"
+                "Pilih file aset game minimal 256 KiB"
             })
             .pick_file()
         {
-            bench_pick(file);
+            let file_len = std::fs::metadata(&file)
+                .map(|m| u128::from(m.len()))
+                .unwrap_or(0);
+            let fname = file
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            bench_pick(BenchJobSpec {
+                files: vec![file],
+                fallback_root: None,
+                max_slices_per_file: 4,
+                target_label: format!("{fname} ({})", iec(file_len)),
+                target_game_key: String::new(),
+                target_game_ds: false,
+                proj_total_size: file_len,
+                proj_eligible: file_len,
+            });
         }
     });
-    let bench_game_data = library.clone();
-    let bench_game_run = run_benchmark_file.clone();
-    let bench_game_weak = ui.as_weak();
-    ui.on_benchmark_game(move || {
-        let sample = bench_game_data
-            .borrow()
-            .iter()
-            .filter(|g| g.ready())
-            .find_map(|g| g.samples.first().map(|(_, p)| p.clone()));
-        if let Some(file) = sample {
-            bench_game_run(file);
-        } else if let Some(u) = bench_game_weak.upgrade() {
-            u.set_sample(
-                if metrics::is_english() {
-                    "No ≥1 MiB asset found in eligible games."
+    let bench_sel_data = library.clone();
+    let bench_sel_run = run_benchmark_spec.clone();
+    let bench_sel_weak = ui.as_weak();
+    ui.on_benchmark_selected_game(move |key| {
+        let Some(u) = bench_sel_weak.upgrade() else {
+            return;
+        };
+        let en = metrics::is_english();
+        let found = {
+            let guard = bench_sel_data.borrow();
+            guard
+                .iter()
+                .find(|g| g.path.to_string_lossy().as_ref() == key.as_str())
+                .cloned()
+        };
+        let Some(g) = found else {
+            u.set_bench_error(
+                if en {
+                    "Selected game was not found in Library."
                 } else {
-                    "Tidak ada aset ≥1 MiB pada game yang layak."
+                    "Game terpilih tidak ditemukan di Library."
                 }
                 .into(),
             );
+            return;
+        };
+        let mut picks: Vec<PathBuf> = estimate::select_samples(&g.candidate_list, 4)
+            .into_iter()
+            .map(|c| g.path.join(&c.rel))
+            .collect();
+        if picks.is_empty() {
+            picks.extend(g.samples.iter().take(4).map(|(_, p)| p.clone()));
         }
+        let proj_base = if g.saved > 0 { g.allocated } else { g.size };
+        let proj_elig = if g.eligible > 0 {
+            g.eligible
+        } else {
+            proj_base
+        };
+        bench_sel_run(BenchJobSpec {
+            fallback_root: picks.is_empty().then(|| g.path.clone()),
+            files: picks,
+            max_slices_per_file: 4,
+            target_label: format!("{} ({} · {})", g.title, g.drive, iec(proj_base)),
+            target_game_key: key.to_string(),
+            target_game_ds: g.is_direct_storage(),
+            proj_total_size: proj_base,
+            proj_eligible: proj_elig,
+        });
     });
+    {
+        let weak_am = ui.as_weak();
+        ui.on_benchmark_apply_method(move |method_id| {
+            let Some(u) = weak_am.upgrade() else { return };
+            u.set_method(method_id);
+            u.invoke_set_method(method_id);
+            let name = match method_id {
+                1 => "LZX ★",
+                3 => "XPRESS16K",
+                2 => "XPRESS8K",
+                _ => "XPRESS4K",
+            };
+            u.set_notice(
+                if metrics::is_english() {
+                    format!("Default compression method set to {name}.")
+                } else {
+                    format!("Metode kompresi default diubah ke {name}.")
+                }
+                .into(),
+            );
+        });
+    }
+    {
+        let weak_cg = ui.as_weak();
+        let ana_gen_cg = analyze_gen.clone();
+        let worker_cg = worker.clone();
+        ui.on_benchmark_compress_game(move |key, method_id, is_ds| {
+            let Some(u) = weak_cg.upgrade() else { return };
+            ana_gen_cg.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            worker_cg.cancel_idle_analysis();
+            let pref_id = if method_id == 4 { 28 } else { 12 + method_id };
+            u.set_method(method_id);
+            u.invoke_preference(pref_id);
+            u.invoke_quick_compress(key, is_ds);
+        });
+    }
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicU8, Ordering},
@@ -4194,158 +4560,62 @@ fn main() -> Result<(), slint::PlatformError> {
     let scheduled_rule_slot: Arc<Mutex<Option<schedule::ScheduleRule>>> =
         Arc::new(Mutex::new(None));
     let ds_overrides = Rc::new(RefCell::new(std::collections::HashSet::<String>::new()));
-    let slot_sel = pending.clone();
-    let weak_sel = ui.as_weak();
-    let lib_sel = library.clone();
-    let sel_for_review = selected.clone();
-    let worker_sel = worker.clone();
-    ui.on_review_selected(move |index| {
-        let Some(u) = weak_sel.upgrade() else { return };
-        if u.get_busy() {
-            return;
-        }
-        let Some(&method) = compact::MODES.get(index as usize) else {
-            return;
-        };
-        worker_sel.cancel_idle_analysis();
-        let picked = sel_for_review.borrow().clone();
-        let targets: Vec<_> = lib_sel
-            .borrow()
-            .iter()
-            .filter(|g| g.ready() && picked.contains(g.path.to_string_lossy().as_ref()))
-            .map(|g| (g.title.clone(), g.path.clone()))
-            .collect();
-        let slot = slot_sel.clone();
+    let weak_hist = ui.as_weak();
+    let worker_hist = worker.clone();
+    ui.on_filter_history(move |_flt, _date_filter| {
+        let Some(u) = weak_hist.upgrade() else { return };
         let weak = u.as_weak();
-        u.set_busy(true);
-        u.set_ds_candidates(rows(vec![]));
-        u.set_message(
-            if metrics::is_english() {
-                "Checking assets and free space…"
-            } else {
-                "Memeriksa aset dan ruang kosong…"
+        worker_hist.send(move |worker_db| {
+            let res = worker_db
+                .as_ref()
+                .map(store::history)
+                .unwrap_or_else(|| store::connect().and_then(|db| store::history(&db)));
+            if let Ok(history) = res {
+                let _ = weak.upgrade_in_event_loop(move |u| apply_history_ui(&u, history));
             }
-            .into(),
-        );
-        worker_sel.send(move |worker_db| {
-            let en = metrics::is_english();
-            let mut plans = vec![];
-            let mut lines = vec![];
-            match worker_db.as_ref() {
-                Some(db) => {
-                    for (name, path) in targets {
-                        match engine::prepare(db, &path, Some(method)) {
-                            Ok(plan) => {
-                                lines.push(format!(
-                                    "{name} · {} {} · {}\n{}",
-                                    plan.count(),
-                                    if en { "files" } else { "file" },
-                                    iec(plan.total()),
-                                    path.display()
-                                ));
-                                plans.push(plan);
-                            }
-                            Err(e) => lines.push(if en {
-                                format!("Skip {name}: {e}")
-                            } else {
-                                format!("Lewati {name}: {e}")
-                            }),
-                        }
-                    }
-                }
-                None => lines.push(if en {
-                    "Database unavailable".into()
-                } else {
-                    "Basis data tidak tersedia".into()
-                }),
-            }
-            let summary = if en {
-                format!(
-                    "{method} · {} games · {} files · {}\n\nClose games and updating launchers before starting. Cancelling keeps already completed files.\n\n{}",
-                    plans.len(),
-                    plans.iter().map(engine::Plan::count).sum::<usize>(),
-                    iec(plans.iter().map(engine::Plan::total).sum()),
-                    lines.join("\n\n")
-                )
-            } else {
-                format!(
-                    "{method} · {} game · {} file · {}\n\nTutup game dan launcher sebelum mulai. Pembatalan tidak membatalkan file yang selesai.\n\n{}",
-                    plans.len(),
-                    plans.iter().map(engine::Plan::count).sum::<usize>(),
-                    iec(plans.iter().map(engine::Plan::total).sum()),
-                    lines.join("\n\n")
-                )
-            };
-            let _ = weak.upgrade_in_event_loop(move |u| {
-                u.set_busy(false);
-                u.set_message(summary.into());
-                if !plans.is_empty() {
-                    *slot.lock().unwrap() = Some(plans);
-                    u.set_reviewing(true);
-                } else {
-                    u.set_finished(true);
-                }
-            });
         });
     });
-    let weak_hist = ui.as_weak();
-    ui.on_filter_history(move |flt, date_filter| {
-        let Some(u) = weak_hist.upgrade() else { return };
-        let date_str = date_filter.to_string();
-        if let Ok(history) = store::connect().and_then(|db| store::history(&db)) {
-            u.set_history(rows(
-                history
-                    .into_iter()
-                    .filter(|h| {
-                        let st_ok = match flt {
-                            1 => h.state == "Selesai",
-                            2 => h.state == "Parsial",
-                            3 => h.state == "Terhenti" || h.state == "Terputus",
-                            _ => true,
-                        };
-                        let date_ok = date_str.is_empty() || h.summary.starts_with(&date_str);
-                        st_ok && date_ok
-                    })
-                    .map(|h| Row {
-                        key: h.id.to_string().into(),
-                        name: h.title.into(),
-                        meta: h.summary.into(),
-                        ..Default::default()
-                    })
-                    .collect(),
-            ));
-        }
-    });
     let weak_job = ui.as_weak();
+    let worker_job = worker.clone();
     ui.on_open_job(move |id_str| {
         let Some(u) = weak_job.upgrade() else { return };
         let Ok(job_id) = id_str.parse::<i64>() else {
             return;
         };
-        if let Ok(info) = store::connect().and_then(|db| store::job_detail(&db, job_id)) {
-            u.set_heading(
-                if metrics::is_english() {
-                    format!("Job details #{job_id}")
-                } else {
-                    format!("Detail pekerjaan #{job_id}")
-                }
-                .into(),
-            );
-            u.set_chosen(Row::default());
-            u.set_game_detail(GameDetail::default());
-            u.set_is_log_detail(false);
-            u.set_active_job_id(id_str);
-            u.set_active_job_failed(info.failed_count as i32);
-            u.set_active_job_compress(info.is_compress);
-            u.set_detail(info.text.into());
-        }
+        let weak = u.as_weak();
+        let id_owned = id_str.to_string();
+        worker_job.send(move |worker_db| {
+            let res = worker_db
+                .as_ref()
+                .map(|db| store::job_detail(db, job_id))
+                .unwrap_or_else(|| store::connect().and_then(|db| store::job_detail(&db, job_id)));
+            if let Ok(info) = res {
+                let _ = weak.upgrade_in_event_loop(move |u| {
+                    u.set_heading(
+                        if metrics::is_english() {
+                            format!("Job details #{job_id}")
+                        } else {
+                            format!("Detail pekerjaan #{job_id}")
+                        }
+                        .into(),
+                    );
+                    u.set_chosen(Row::default());
+                    u.set_game_detail(GameDetail::default());
+                    u.set_is_log_detail(false);
+                    u.set_active_job_id(id_owned.into());
+                    u.set_active_job_failed(info.failed_count as i32);
+                    u.set_active_job_compress(info.is_compress);
+                    u.set_detail(info.text.into());
+                });
+            }
+        });
     });
     let slot_retry = pending.clone();
     let weak_retry = ui.as_weak();
     let worker_retry = worker.clone();
     ui.on_retry_job(move |id_str| {
         let Some(u) = weak_retry.upgrade() else { return };
-        if u.get_busy() {
+        if u.get_busy() || u.get_running() {
             return;
         }
         let Ok(job_id) = id_str.parse::<i64>() else {
@@ -4391,7 +4661,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             )
                         };
                         u.set_message(msg.into());
-                        *slot.lock().unwrap() = Some(vec![plan]);
+                        *lock_unpoison(&slot) = Some(vec![plan]);
                         u.set_reviewing(true);
                     }
                     Err(e) => {
@@ -4409,9 +4679,8 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         });
     });
-    // Legacy quick_restore placeholder replaced below by LiveQueue 1-click handler
-    let _ = (&pending, &worker);
     let weak_exp = ui.as_weak();
+    let worker_exp = worker.clone();
     ui.on_export_history(move || {
         let Some(u) = weak_exp.upgrade() else { return };
         let en = metrics::is_english();
@@ -4427,70 +4696,117 @@ fn main() -> Result<(), slint::PlatformError> {
             return;
         };
         let flt = u.get_history_filter();
-        if let Ok(entries) = store::connect().and_then(|db| store::history(&db)) {
-            let filtered: Vec<_> = entries
-                .into_iter()
-                .filter(|h| match flt {
-                    1 => h.state == "Selesai",
-                    2 => h.state == "Parsial",
-                    3 => h.state == "Terhenti" || h.state == "Terputus",
-                    _ => true,
-                })
-                .collect();
-            let csv = export::history_to_csv(&filtered);
-            match std::fs::write(&dest, csv) {
-                Ok(()) => u.set_notice(
-                    if en {
-                        format!("History exported to {}", dest.display())
-                    } else {
-                        format!("Riwayat diekspor ke {}", dest.display())
-                    }
-                    .into(),
-                ),
-                Err(e) => u.set_notice(
-                    if en {
-                        format!("Export failed: {e}")
-                    } else {
-                        format!("Ekspor gagal: {e}")
-                    }
-                    .into(),
-                ),
+        let date_str = u.get_history_date().to_string();
+        let weak = u.as_weak();
+        worker_exp.send(move |worker_db| {
+            let res = worker_db
+                .as_ref()
+                .map(store::history)
+                .unwrap_or_else(|| store::connect().and_then(|db| store::history(&db)));
+            if let Ok(entries) = res {
+                let filtered: Vec<_> = entries
+                    .into_iter()
+                    .filter(|h| {
+                        let st_ok = match flt {
+                            1 => h.state == "Selesai",
+                            2 => h.state == "Parsial",
+                            3 => h.state == "Terhenti" || h.state == "Terputus",
+                            _ => true,
+                        };
+                        let date_ok = date_str.is_empty() || h.summary.starts_with(&date_str);
+                        st_ok && date_ok
+                    })
+                    .collect();
+                let csv = export::history_to_csv(&filtered);
+                let write_res = std::fs::write(&dest, csv);
+                let _ = weak.upgrade_in_event_loop(move |u| match write_res {
+                    Ok(()) => u.set_notice(
+                        if metrics::is_english() {
+                            format!("History exported to {}", dest.display())
+                        } else {
+                            format!("Riwayat diekspor ke {}", dest.display())
+                        }
+                        .into(),
+                    ),
+                    Err(e) => u.set_notice(
+                        if metrics::is_english() {
+                            format!("Export failed: {e}")
+                        } else {
+                            format!("Ekspor gagal: {e}")
+                        }
+                        .into(),
+                    ),
+                });
             }
-        }
+        });
     });
     let weak_ex = ui.as_weak();
+    let worker_ex = worker.clone();
+    let pending_rescan_ex = pending_rescan.clone();
     ui.on_save_exclusions(move |raw| {
         let Some(u) = weak_ex.upgrade() else { return };
-        if let Ok(db) = store::connect()
-            && let Ok(norm) = engine::save_exclusions(&db, raw.as_str())
-        {
-            u.set_excluded_exts(norm.into());
-            u.set_notice(
-                if metrics::is_english() {
-                    "Extension exclusions saved. Rescanning…"
-                } else {
-                    "Aturan pengecualian ekstensi disimpan. Memindai ulang…"
-                }
-                .into(),
-            );
-            u.invoke_scan(false);
-        }
+        let raw_s = raw.to_string();
+        let weak = u.as_weak();
+        let pr = pending_rescan_ex.clone();
+        worker_ex.send(move |worker_db| {
+            let res = worker_db
+                .as_ref()
+                .and_then(|db| engine::save_exclusions(db, &raw_s).ok())
+                .or_else(|| {
+                    store::connect()
+                        .ok()
+                        .and_then(|db| engine::save_exclusions(&db, &raw_s).ok())
+                });
+            if let Some(norm) = res {
+                let _ = weak.upgrade_in_event_loop(move |u| {
+                    u.set_excluded_exts(norm.into());
+                    u.set_notice(
+                        if metrics::is_english() {
+                            "Extension exclusions saved. Rescanning…"
+                        } else {
+                            "Aturan pengecualian ekstensi disimpan. Memindai ulang…"
+                        }
+                        .into(),
+                    );
+                    if u.get_scanning() {
+                        pr.store(true, std::sync::atomic::Ordering::Release);
+                    } else {
+                        u.invoke_scan(false);
+                    }
+                });
+            }
+        });
     });
     let weak_tsg = ui.as_weak();
+    let sched_tsg = approved_sched.clone();
+    let worker_tsg = worker.clone();
     ui.on_toggle_schedule_game(move |game_id| {
-        if let Ok(db) = store::connect()
-            && schedule::toggle_approved(&db, game_id.as_str()).is_ok()
-            && let Some(u) = weak_tsg.upgrade()
+        let gid = game_id.to_string();
         {
+            let mut list = sched_tsg.borrow_mut();
+            if let Some(pos) = list.iter().position(|id| id == &gid) {
+                list.remove(pos);
+            } else {
+                list.push(gid.clone());
+            }
+        }
+        if let Some(u) = weak_tsg.upgrade() {
             u.invoke_refresh();
         }
+        worker_tsg.send(move |worker_db| {
+            if let Some(db) = worker_db.as_ref() {
+                let _ = schedule::toggle_approved(db, &gid);
+            } else if let Ok(db) = store::connect() {
+                let _ = schedule::toggle_approved(&db, &gid);
+            }
+        });
     });
     let slot_undo = pending.clone();
     let weak_undo = ui.as_weak();
     let worker_undo = worker.clone();
     ui.on_undo_job(move |id_str| {
         let Some(u) = weak_undo.upgrade() else { return };
-        if u.get_busy() {
+        if u.get_busy() || u.get_running() {
             return;
         }
         let Ok(job_id) = id_str.parse::<i64>() else {
@@ -4534,7 +4850,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             )
                         };
                         u.set_message(msg.into());
-                        *slot.lock().unwrap() = Some(vec![plan]);
+                        *lock_unpoison(&slot) = Some(vec![plan]);
                         u.set_reviewing(true);
                     }
                     Err(e) => {
@@ -4550,22 +4866,6 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             });
-        });
-    });
-    let weak_rm = ui.as_weak();
-    let worker_rm = worker.clone();
-    ui.on_remove_folder(move |path| {
-        let p = PathBuf::from(path.as_str());
-        let weak = weak_rm.clone();
-        worker_rm.send(move |worker_db| {
-            let ok = worker_db
-                .as_ref()
-                .map(|db| store::remove_manual_conn(db, &p))
-                .unwrap_or_else(|| store::remove_manual(&p))
-                .is_ok();
-            if ok {
-                let _ = weak.upgrade_in_event_loop(|u| u.invoke_scan(false));
-            }
         });
     });
     ui.on_open_folder(move |path| {
@@ -4584,7 +4884,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let ds_ovr_r = ds_overrides.clone();
         Rc::new(move |key: String, index: i32, include_all_ds: bool| {
             let Some(u) = weak_r.upgrade() else { return };
-            if u.get_busy() {
+            if u.get_busy() || u.get_running() {
                 return;
             }
             let smart = index == 4;
@@ -4831,7 +5131,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     u.set_busy(false);
                     u.set_message(summary.into());
                     if !plans.is_empty() {
-                        *slot.lock().unwrap() = Some(plans);
+                        *lock_unpoison(&slot) = Some(plans);
                         u.set_reviewing(true);
                     } else {
                         u.set_finished(true);
@@ -4923,83 +5223,130 @@ fn main() -> Result<(), slint::PlatformError> {
         let worker_sc = worker.clone();
         let slot_sc = pending.clone();
         let sched_slot_sc = scheduled_rule_slot.clone();
-        let last_sched_day = std::cell::Cell::new(None::<u32>);
+        let last_sched_day = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let sched_checking = Arc::new(std::sync::atomic::AtomicBool::new(false));
         ui.on_check_schedule(move || {
             let Some(u) = weak_sc.upgrade() else { return };
-            if u.get_running() || u.get_busy() {
+            if u.get_running() || u.get_busy() || u.get_scanning() {
                 return;
             }
-            let Ok(db) = store::connect() else { return };
-            let rule = schedule::load_rule(&db);
-            let Ok((hour, minute, today)) = db.query_row(
-                "SELECT CAST(strftime('%H','now','localtime') AS INTEGER), CAST(strftime('%M','now','localtime') AS INTEGER), CAST(strftime('%j','now','localtime') AS INTEGER)",
-                [],
-                |r| Ok((r.get::<_, u8>(0)?, r.get::<_, u8>(1)?, r.get::<_, u32>(2)?)),
-            ) else {
+            if sched_checking
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
                 return;
+            }
+            let method_idx = u.get_method();
+            type SchedCandidate = (String, String, PathBuf, Option<PathBuf>);
+            let (all_roots, candidates): (Vec<PathBuf>, Vec<SchedCandidate>) = {
+                let games = data_sc.borrow();
+                let roots = games.iter().map(|g| g.path.clone()).collect();
+                let cands = games
+                    .iter()
+                    .filter(|g| g.ready() && g.hints.is_empty() && g.ds.doc.is_none())
+                    .map(|g| {
+                        (
+                            g.id.clone(),
+                            g.title.clone(),
+                            g.path.clone(),
+                            g.samples.first().map(|(_, p)| p.clone()),
+                        )
+                    })
+                    .collect();
+                (roots, cands)
             };
-            if !rule.is_due(hour, minute, last_sched_day.get(), today) {
-                return;
-            }
-            let games = data_sc.borrow();
-            let all_roots: Vec<PathBuf> = games.iter().map(|g| g.path.clone()).collect();
-            let approved: Vec<(String, PathBuf)> = games
-                .iter()
-                .filter(|g| {
-                    rule.allows_game(&g.id)
-                        && g.ready()
-                        && g.hints.is_empty()
-                        && g.ds.doc.is_none()
-                })
-                .map(|g| (g.title.clone(), g.path.clone()))
-                .collect();
-            if approved.is_empty() {
-                return;
-            }
-            let cond = schedule::probe_windows_conditions(
-                engine::any_game_running(&all_roots),
-                approved.iter().any(|(_, p)| discovery::steam_patching(p)),
-                false,
-            );
-            let en = metrics::is_english();
-            match schedule::check_conditions(&rule, cond) {
-                Ok(()) => {
-                    last_sched_day.set(Some(today));
-                    let method = compact::MODES
-                        .get(u.get_method() as usize)
-                        .copied()
-                        .unwrap_or("LZX");
-                    worker_sc.cancel_idle_analysis();
-                    u.set_busy(true);
-                    u.set_notice(
-                        if en {
-                            "Schedule due: preparing approved games…"
-                        } else {
-                            "Jadwal otomatis terpenuhi: menyiapkan game disetujui…"
-                        }
-                        .into(),
-                    );
-                    let weak = u.as_weak();
-                    let slot = slot_sc.clone();
-                    let sslot = sched_slot_sc.clone();
-                    worker_sc.send(move |worker_db| {
-                        let mut plans = Vec::new();
-                        if let Some(db) = worker_db.as_ref() {
-                            for (_, path) in approved {
-                                // allow_ds is strictly false: DS games always need manual review
-                                if let Ok(plan) = engine::prepare_with_ds(db, &path, Some(method), false) {
-                                    plans.push(plan);
+            let weak = u.as_weak();
+            let slot = slot_sc.clone();
+            let sslot = sched_slot_sc.clone();
+            let last_day_bg = last_sched_day.clone();
+            let chk_bg = sched_checking.clone();
+            worker_sc.send(move |worker_db| {
+                struct ResetFlag(Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = ResetFlag(chk_bg);
+                let Some(db) = worker_db.as_ref() else {
+                    return;
+                };
+                let rule = schedule::load_rule(db);
+                let Ok((hour, minute, today)) = db.query_row(
+                    "SELECT CAST(strftime('%H','now','localtime') AS INTEGER), CAST(strftime('%M','now','localtime') AS INTEGER), CAST(strftime('%j','now','localtime') AS INTEGER)",
+                    [],
+                    |r| Ok((r.get::<_, u8>(0)?, r.get::<_, u8>(1)?, r.get::<_, u32>(2)?)),
+                ) else {
+                    return;
+                };
+                let prev = last_day_bg.load(Ordering::Acquire);
+                let prev_opt = (prev != 0).then_some(prev);
+                if !rule.is_due(hour, minute, prev_opt, today) {
+                    return;
+                }
+                let approved: Vec<(String, PathBuf, Option<PathBuf>)> = candidates
+                    .into_iter()
+                    .filter(|(id, _, _, _)| rule.allows_game(id))
+                    .map(|(_, title, path, sf)| (title, path, sf))
+                    .collect();
+                if approved.is_empty() {
+                    return;
+                }
+                let cond = schedule::probe_windows_conditions(
+                    engine::any_game_running(&all_roots),
+                    approved.iter().any(|(_, p, _)| discovery::steam_patching(p)),
+                    false,
+                );
+                let en = metrics::is_english();
+                match schedule::check_conditions(&rule, cond) {
+                    Ok(()) => {
+                        last_day_bg.store(today, Ordering::Release);
+                        let _ = weak.upgrade_in_event_loop(move |u| {
+                            u.set_busy(true);
+                            u.set_notice(
+                                if en {
+                                    "Schedule due: preparing approved games…"
+                                } else {
+                                    "Jadwal otomatis terpenuhi: menyiapkan game disetujui…"
                                 }
+                                .into(),
+                            );
+                        });
+                        let smart = method_idx == 4;
+                        let fallback_method = compact::MODES
+                            .get(method_idx as usize)
+                            .copied()
+                            .unwrap_or("LZX");
+                        let mut plans = Vec::new();
+                        for (_, path, sample_file) in approved {
+                            let chosen = if smart {
+                                let sf = sample_file.or_else(|| fs_first_large_sample(&path));
+                                match sf
+                                    .as_deref()
+                                    .and_then(|p| compact::samples(p, &compact::MODES).ok())
+                                    .map(|ms| recommend::choose(&ms))
+                                {
+                                    Some(recommend::Advice::Skip) => continue,
+                                    Some(recommend::Advice::Use(m)) => m,
+                                    _ => "LZX",
+                                }
+                            } else {
+                                fallback_method
+                            };
+                            // allow_ds is strictly false: DS games always need manual review
+                            if let Ok(plan) = engine::prepare_with_ds(db, &path, Some(chosen), false)
+                            {
+                                plans.push(plan);
                             }
                         }
                         let _ = weak.upgrade_in_event_loop(move |u| {
                             u.set_busy(false);
-                            if !plans.is_empty() {
-                                *slot.lock().unwrap() = Some(plans);
-                                *sslot.lock().unwrap() = Some(rule);
+                            if !plans.is_empty() && !u.get_running() {
+                                *lock_unpoison(&slot) = Some(plans);
+                                *lock_unpoison(&sslot) = Some(rule);
                                 u.set_reviewing(true);
                                 u.invoke_start();
-                            } else {
+                            } else if plans.is_empty() {
                                 u.set_notice(
                                     if metrics::is_english() {
                                         "Schedule skipped: no eligible assets found in approved games."
@@ -5010,26 +5357,24 @@ fn main() -> Result<(), slint::PlatformError> {
                                 );
                             }
                         });
-                    });
-                }
-                Err(reason) => {
-                    applog::warn(
-                        applog::Category::Schedule,
-                        Some("SCHED_DEFERRED"),
-                        Some("Jadwal"),
-                        format!("Jadwal otomatis ditunda: {reason}"),
-                        None,
-                    );
-                    u.set_notice(
-                        if en {
+                    }
+                    Err(reason) => {
+                        applog::warn(
+                            applog::Category::Schedule,
+                            Some("SCHED_DEFERRED"),
+                            Some("Jadwal"),
+                            format!("Jadwal otomatis ditunda: {reason}"),
+                            None,
+                        );
+                        let msg = if en {
                             format!("Schedule deferred: {reason}")
                         } else {
                             format!("Jadwal ditunda: {reason}")
-                        }
-                        .into(),
-                    );
+                        };
+                        let _ = weak.upgrade_in_event_loop(move |u| u.set_notice(msg.into()));
+                    }
                 }
-            }
+            });
         });
     }
     let quit_after_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5064,16 +5409,16 @@ fn main() -> Result<(), slint::PlatformError> {
     let sched_slot_start = scheduled_rule_slot.clone();
     ui.on_start(move || {
         let Some(u) = weak.upgrade() else { return };
-        if u.get_busy() || !u.get_reviewing() {
+        if u.get_busy() || u.get_running() || !u.get_reviewing() {
             return;
         }
         worker_start.cancel_idle_analysis();
         ds_clear_start.borrow_mut().clear();
         u.set_ds_candidates(rows(vec![]));
-        let Some(plan) = pending.lock().unwrap().take() else {
+        let Some(plan) = lock_unpoison(&pending).take() else {
             return;
         };
-        let active_sched_rule = sched_slot_start.lock().unwrap().take();
+        let active_sched_rule = lock_unpoison(&sched_slot_start).take();
         let en = metrics::is_english();
         let total: usize = plan.iter().map(engine::Plan::count).sum();
         let volume: u128 = plan.iter().map(engine::Plan::total).sum();
@@ -5096,6 +5441,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let (order, plan) = queue::schedule(plan);
         bind_order(&u, order);
         u.set_current(0);
+        u.set_paused(false);
+        u.set_stopping(false);
         u.set_rate("—".into());
         u.set_eta("—".into());
         u.set_chart(rows(vec![]));
@@ -5144,7 +5491,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let result = match worker_db.as_mut() {
                 Some(db) => {
                     let previous = std::cell::Cell::new(usize::MAX);
-                    let _ = performance::apply(mode);
+                    let _prio = performance::PriorityGuard::apply(mode);
                     let gate = || -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(rule) = &active_sched_rule {
                             schedule::wait_while_conditions_lost(
@@ -5172,7 +5519,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             let _ = weak.upgrade_in_event_loop(move |u| u.set_gaming_wait(waiting));
                         })
                     };
-                    let res = engine::batch(
+                    engine::batch(
                         db,
                         plan,
                         &control,
@@ -5206,10 +5553,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 });
                             }
                         },
-                    );
-                    // Restore normal thread priority on the single persistent worker after batch finishes.
-                    let _ = performance::apply(2);
-                    res
+                    )
                 }
                 None => Err("Database tidak tersedia".into()),
             };
@@ -5233,6 +5577,8 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             let _ = weak.upgrade_in_event_loop(move |u| {
                 u.set_running(false);
+                u.set_paused(false);
+                u.set_stopping(false);
                 u.set_gaming_wait(false);
                 u.set_busy(false);
                 u.set_success(success);
@@ -5254,11 +5600,6 @@ fn main() -> Result<(), slint::PlatformError> {
                         &msg,
                     );
                 }
-                let lang = i18n::Lang::from_code(u.get_lang_code().as_str());
-                let _ = (
-                    lang.game_count(u.get_count().max(0) as usize),
-                    lang.format_decimal(0.0, "GiB"),
-                );
                 if want_shutdown && success && !u.get_in_tray() && !u.get_win_minimized() {
                     u.set_shutdown_seconds(60);
                     u.set_shutdown_modal_open(true);
@@ -5302,13 +5643,16 @@ fn main() -> Result<(), slint::PlatformError> {
         let lq_caq = live_queue.clone();
         let sig_caq = live_signal.clone();
         let sync_caq = sync_live_queue_ui.clone();
+        let live_active_caq = live_worker_running.clone();
         ui.on_cancel_all_queue(move || {
             let Some(u) = weak_caq.upgrade() else { return };
             u.set_paused(false);
             u.set_stopping(true);
-            lq_caq.clear_waiting();
             sig_caq.store(2, Ordering::Release);
-            sync_caq(&u);
+            if live_active_caq.load(Ordering::Acquire) || lq_caq.active_count() > 0 {
+                lq_caq.clear_waiting();
+                sync_caq(&u);
+            }
         });
     }
 
@@ -5394,7 +5738,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
 
             std::thread::spawn(move || {
-                let _ = performance::apply(mode);
+                let _prio = performance::PriorityGuard::apply(mode);
                 let mut db = match store::connect() {
                     Ok(c) => c,
                     Err(e) => {
@@ -5407,7 +5751,6 @@ fn main() -> Result<(), slint::PlatformError> {
                         return;
                     }
                 };
-                let _ = db.busy_timeout(std::time::Duration::from_millis(500));
 
                 loop {
                     if sig_bg.load(Ordering::Acquire) == 2 {
@@ -5464,7 +5807,6 @@ fn main() -> Result<(), slint::PlatformError> {
                     match prep {
                         Ok(plan) => {
                             lq_bg.mark_running(&job.game_id);
-                            let total_files = plan.count().max(1);
                             let total_bytes = plan.total();
                             let _ = tx_bg.send(UiMsg::LiveTelemetryReset {
                                 total_bytes,
@@ -5472,6 +5814,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             });
                             let _ = weak.upgrade_in_event_loop(|u| u.invoke_ready());
                             let game_id_prog = job.game_id.clone();
+                            let root_key_prog = job.root.to_string_lossy().into_owned();
                             let lq_prog = lq_bg.clone();
                             let weak_prog = weak.clone();
                             let tx_prog = tx_bg.clone();
@@ -5525,15 +5868,12 @@ fn main() -> Result<(), slint::PlatformError> {
                                     } else {
                                         done as f32 / total.max(1) as f32
                                     };
-                                    lq_prog.update_progress(
-                                        &game_id_prog,
-                                        frac,
-                                        if metrics::is_english() {
-                                            format!("{done} / {total} files")
-                                        } else {
-                                            format!("{done} / {total} file")
-                                        },
-                                    );
+                                    let note_s = if metrics::is_english() {
+                                        format!("{done} / {total} files")
+                                    } else {
+                                        format!("{done} / {total} file")
+                                    };
+                                    lq_prog.update_progress(&game_id_prog, frac, note_s.clone());
                                     let _ = tx_prog.send(UiMsg::LiveBytes(bytes_done));
                                     if done == total || last_ui.get().elapsed().as_millis() >= 120 {
                                         last_ui.set(std::time::Instant::now());
@@ -5544,7 +5884,11 @@ fn main() -> Result<(), slint::PlatformError> {
                                         } else {
                                             "0 B".into()
                                         };
-                                        let _ = tx_prog.send(UiMsg::QueueSync);
+                                        let _ = tx_prog.send(UiMsg::QueueProgress {
+                                            root_key: root_key_prog.clone(),
+                                            progress: frac,
+                                            note: note_s,
+                                        });
                                         let _ = weak_prog.upgrade_in_event_loop(move |u| {
                                             u.set_progress(frac);
                                             u.set_bytes(
@@ -5582,96 +5926,122 @@ fn main() -> Result<(), slint::PlatformError> {
                                     };
                                     let is_comp = effective_method.is_some();
                                     let m_lbl = effective_method.unwrap_or("WOF");
-                                    let row_summary = if is_comp
-                                        && sum.verified == 0
-                                        && sum.skipped > 0
-                                    {
-                                        if en {
-                                            format!("Already dense · {} files skipped", sum.skipped)
-                                        } else {
-                                            format!("Sudah padat · {} file dilewati", sum.skipped)
-                                        }
-                                    } else if is_comp {
-                                        if en {
+                                    let notice_msg = if sum.skipped_by_user {
+                                        let skip_note = if en {
                                             format!(
-                                                "Saved {} ({pct}%) · SHA-256 ✓",
-                                                iec(u128::from(saved_u))
+                                                "Skipped by user ({} files completed)",
+                                                sum.verified
                                             )
                                         } else {
                                             format!(
-                                                "Hemat {} ({pct}%) · SHA-256 ✓",
-                                                iec(u128::from(saved_u))
+                                                "Dilewati pengguna ({} file selesai)",
+                                                sum.verified
                                             )
-                                        }
-                                    } else if en {
-                                        format!("Decompressed {} files · SHA-256 ✓", sum.verified)
+                                        };
+                                        lq_bg.mark_failed(&job.game_id, skip_note.clone());
+                                        format!("{}: {skip_note}", job.title)
                                     } else {
-                                        format!("Dekompresi {} file · SHA-256 ✓", sum.verified)
-                                    };
-                                    lq_bg.mark_done(&job.game_id, row_summary);
-                                    let notif_title = if en {
-                                        format!("GameSqueeze · {} finished", job.title)
-                                    } else {
-                                        format!("GameSqueeze · {} selesai", job.title)
-                                    };
-                                    let skip_suffix = if sum.skipped > 0 {
-                                        if en {
-                                            format!(" · {} already dense", sum.skipped)
-                                        } else {
-                                            format!(" · {} sudah padat", sum.skipped)
-                                        }
-                                    } else {
-                                        String::new()
-                                    };
-                                    let notif_body = if is_comp
-                                        && sum.verified == 0
-                                        && sum.skipped > 0
-                                    {
-                                        if en {
+                                        let row_summary = if is_comp
+                                            && sum.verified == 0
+                                            && sum.skipped > 0
+                                        {
+                                            if en {
+                                                format!(
+                                                    "Already dense · {} files skipped",
+                                                    sum.skipped
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Sudah padat · {} file dilewati",
+                                                    sum.skipped
+                                                )
+                                            }
+                                        } else if is_comp {
+                                            if en {
+                                                format!(
+                                                    "Saved {} ({pct}%) · SHA-256 ✓",
+                                                    iec(u128::from(saved_u))
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Hemat {} ({pct}%) · SHA-256 ✓",
+                                                    iec(u128::from(saved_u))
+                                                )
+                                            }
+                                        } else if en {
                                             format!(
-                                                "Already dense · {} files skipped ({m_lbl}) — cannot be reduced further",
-                                                sum.skipped
+                                                "Decompressed {} files · SHA-256 ✓",
+                                                sum.verified
                                             )
                                         } else {
+                                            format!("Dekompresi {} file · SHA-256 ✓", sum.verified)
+                                        };
+                                        lq_bg.mark_done(&job.game_id, row_summary);
+                                        let notif_title = if en {
+                                            format!("GameSqueeze · {} finished", job.title)
+                                        } else {
+                                            format!("GameSqueeze · {} selesai", job.title)
+                                        };
+                                        let skip_suffix = if sum.skipped > 0 {
+                                            if en {
+                                                format!(" · {} already dense", sum.skipped)
+                                            } else {
+                                                format!(" · {} sudah padat", sum.skipped)
+                                            }
+                                        } else {
+                                            String::new()
+                                        };
+                                        let notif_body = if is_comp
+                                            && sum.verified == 0
+                                            && sum.skipped > 0
+                                        {
+                                            if en {
+                                                format!(
+                                                    "Already dense · {} files skipped ({m_lbl}) — cannot be reduced further",
+                                                    sum.skipped
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Sudah padat · {} file dilewati ({m_lbl}) — tidak bisa diperkecil lagi",
+                                                    sum.skipped
+                                                )
+                                            }
+                                        } else if is_comp {
+                                            if en {
+                                                format!(
+                                                    "Saved {} ({pct}%) · {} → {} · {m_lbl}{skip_suffix} · Integrity verified ✓",
+                                                    iec(u128::from(saved_u)),
+                                                    iec(u128::from(sum.before_bytes)),
+                                                    iec(u128::from(sum.after_bytes))
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Hemat {} ({pct}%) · {} → {} · {m_lbl}{skip_suffix} · Integritas terverifikasi ✓",
+                                                    iec(u128::from(saved_u)),
+                                                    iec(u128::from(sum.before_bytes)),
+                                                    iec(u128::from(sum.after_bytes))
+                                                )
+                                            }
+                                        } else if en {
                                             format!(
-                                                "Sudah padat · {} file dilewati ({m_lbl}) — tidak bisa diperkecil lagi",
-                                                sum.skipped
-                                            )
-                                        }
-                                    } else if is_comp {
-                                        if en {
-                                            format!(
-                                                "Saved {} ({pct}%) · {} → {} · {m_lbl}{skip_suffix} · Integrity verified ✓",
-                                                iec(u128::from(saved_u)),
+                                                "Decompressed {} files · {} → {} · Integrity verified ✓",
+                                                sum.verified,
                                                 iec(u128::from(sum.before_bytes)),
                                                 iec(u128::from(sum.after_bytes))
                                             )
                                         } else {
                                             format!(
-                                                "Hemat {} ({pct}%) · {} → {} · {m_lbl}{skip_suffix} · Integritas terverifikasi ✓",
-                                                iec(u128::from(saved_u)),
+                                                "Dekompresi {} file · {} → {} · Integritas terverifikasi ✓",
+                                                sum.verified,
                                                 iec(u128::from(sum.before_bytes)),
                                                 iec(u128::from(sum.after_bytes))
                                             )
+                                        };
+                                        if desktop::should_notify(notify_done, mode) {
+                                            desktop::notify_balloon(&notif_title, &notif_body);
                                         }
-                                    } else if en {
-                                        format!(
-                                            "Decompressed {} files · {} → {} · Integrity verified ✓",
-                                            sum.verified,
-                                            iec(u128::from(sum.before_bytes)),
-                                            iec(u128::from(sum.after_bytes))
-                                        )
-                                    } else {
-                                        format!(
-                                            "Dekompresi {} file · {} → {} · Integritas terverifikasi ✓",
-                                            sum.verified,
-                                            iec(u128::from(sum.before_bytes)),
-                                            iec(u128::from(sum.after_bytes))
-                                        )
+                                        notif_body
                                     };
-                                    if desktop::should_notify(notify_done, mode) {
-                                        desktop::notify_balloon(&notif_title, &notif_body);
-                                    }
                                     // Fast single-game re-inspect so row, Hero Gauge, and Top Compressed update live!
                                     let excluded = engine::effective_exclusions(&db);
                                     let gskipped =
@@ -5722,7 +6092,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                     }
                                     let ds_sources = direct_storage::bundled_sources();
                                     let doc = direct_storage::match_source(
-                                        &ds_sources,
+                                        ds_sources,
                                         &updated_g.platform,
                                         updated_g.app_id.as_deref(),
                                         updated_g.build.as_deref(),
@@ -5749,30 +6119,9 @@ fn main() -> Result<(), slint::PlatformError> {
                                     });
                                     let _ = tx_bg.send(UiMsg::QueueSync);
                                     let _ = weak.upgrade_in_event_loop(move |u| {
-                                        u.set_notice(notif_body.into());
+                                        u.set_notice(notice_msg.into());
                                         if let Some(hist) = recent_opt {
-                                            let r4: Vec<Row> = hist
-                                                .iter()
-                                                .take(4)
-                                                .map(|h| Row {
-                                                    key: h.id.to_string().into(),
-                                                    name: h.title.as_str().into(),
-                                                    meta: h.summary.as_str().into(),
-                                                    can: h.state == "Selesai",
-                                                    ..Default::default()
-                                                })
-                                                .collect();
-                                            u.set_recent_activities(rows(r4));
-                                            u.set_history(rows(
-                                                hist.into_iter()
-                                                    .map(|h| Row {
-                                                        key: h.id.to_string().into(),
-                                                        name: h.title.into(),
-                                                        meta: h.summary.into(),
-                                                        ..Default::default()
-                                                    })
-                                                    .collect(),
-                                            ));
+                                            apply_history_ui(&u, hist);
                                         }
                                         u.invoke_ready();
                                     });
@@ -5812,7 +6161,6 @@ fn main() -> Result<(), slint::PlatformError> {
                                         u.set_notice(msg.into());
                                         u.invoke_ready();
                                     });
-                                    let _ = total_files;
                                 }
                             }
                         }
@@ -5833,35 +6181,45 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
 
-                let _ = performance::apply(2);
                 active_bg.store(false, std::sync::atomic::Ordering::Release);
-                let def_left = lq_bg
-                    .snapshot()
+                // Close lost-wakeup gap: if a new job became Pending right before `active_bg` cleared, re-kick.
+                let snap_end = lq_bg.snapshot();
+                let has_pending_left = !qflag_bg.load(Ordering::Acquire)
+                    && sig_bg.load(Ordering::Acquire) != 2
+                    && snap_end
+                        .iter()
+                        .any(|j| j.state == queue::LiveJobState::Pending);
+                let def_left = snap_end
                     .iter()
                     .filter(|j| j.state == queue::LiveJobState::Deferred)
                     .count() as i32;
                 let _ = tx_bg.send(UiMsg::QueueSync);
+                if has_pending_left {
+                    let _ = tx_bg.send(UiMsg::ReKickLiveQueue);
+                }
                 let _ = weak.upgrade_in_event_loop(move |u| {
-                    u.set_running(false);
-                    u.set_stopping(false);
-                    u.set_paused(false);
-                    u.set_gaming_wait(false);
-                    u.set_active_job_drive("".into());
-                    u.set_eta("—".into());
-                    u.set_rate("—".into());
-                    if def_left > 0 {
-                        u.set_notice(
-                            if metrics::is_english() {
-                                format!(
-                                    "{def_left} job(s) deferred while gaming — will auto-resume when game closes."
-                                )
-                            } else {
-                                format!(
-                                    "{def_left} antrean ditunda karena disk sibuk (gaming) — lanjut otomatis setelah game ditutup."
-                                )
-                            }
-                            .into(),
-                        );
+                    if !has_pending_left {
+                        u.set_running(false);
+                        u.set_stopping(false);
+                        u.set_paused(false);
+                        u.set_gaming_wait(false);
+                        u.set_active_job_drive("".into());
+                        u.set_eta("—".into());
+                        u.set_rate("—".into());
+                        if def_left > 0 {
+                            u.set_notice(
+                                if metrics::is_english() {
+                                    format!(
+                                        "{def_left} job(s) deferred while gaming — will auto-resume when game closes."
+                                    )
+                                } else {
+                                    format!(
+                                        "{def_left} antrean ditunda karena disk sibuk (gaming) — lanjut otomatis setelah game ditutup."
+                                    )
+                                }
+                                .into(),
+                            );
+                        }
                     }
                     u.invoke_ready();
                     if qflag_bg.load(std::sync::atomic::Ordering::Acquire) {
@@ -5871,13 +6229,26 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         })
     };
+    *kick_slot.borrow_mut() = Some(kick_live_worker.clone());
 
     let enqueue_by_key = {
         let data_eq = library.clone();
         let lq_eq = live_queue.clone();
         let kick_eq = kick_live_worker.clone();
+        let live_active_eq = live_worker_running.clone();
         Rc::new(
             move |u: &AppWindow, key: &str, method_opt: Option<&'static str>, allow_ds: bool| {
+                if u.get_busy() || (u.get_running() && !live_active_eq.load(Ordering::Acquire)) {
+                    u.set_notice(
+                        if metrics::is_english() {
+                            "Wait for the active batch or review operation to finish first."
+                        } else {
+                            "Tunggu operasi batch atau tinjauan aktif selesai terlebih dahulu."
+                        }
+                        .into(),
+                    );
+                    return;
+                }
                 let maybe_game = data_eq
                     .borrow()
                     .iter()
@@ -5989,9 +6360,14 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let weak_all = ui.as_weak();
         let data_all = library.clone();
-        let enq = enqueue_by_key.clone();
+        let lq_all = live_queue.clone();
+        let kick_all = kick_live_worker.clone();
+        let live_active_all = live_worker_running.clone();
         ui.on_compress_safe_all(move || {
             let Some(u) = weak_all.upgrade() else { return };
+            if u.get_busy() || (u.get_running() && !live_active_all.load(Ordering::Acquire)) {
+                return;
+            }
             let scope = u.get_scope().to_string();
             let m_idx = u.get_method();
             let method = if m_idx == 4 {
@@ -5999,34 +6375,123 @@ fn main() -> Result<(), slint::PlatformError> {
             } else {
                 Some(compact::MODES.get(m_idx as usize).copied().unwrap_or("LZX"))
             };
-            let keys: Vec<String> = data_all
-                .borrow()
-                .iter()
-                .filter(|g| g.ready() && (scope.is_empty() || g.drive.eq_ignore_ascii_case(&scope)))
-                .map(|g| g.path.to_string_lossy().into_owned())
-                .collect();
-            for k in keys {
-                enq(&u, &k, method, false);
+            let mut topo_cache: std::collections::HashMap<String, storage::DriveTopology> =
+                std::collections::HashMap::new();
+            let mut enqueued_any = false;
+            {
+                let games = data_all.borrow();
+                for g in games.iter().filter(|g| {
+                    g.ready() && (scope.is_empty() || g.drive.eq_ignore_ascii_case(&scope))
+                }) {
+                    let key_str = g.path.to_string_lossy().into_owned();
+                    let topo = topo_cache
+                        .entry(g.drive.clone())
+                        .or_insert_with(|| storage::drive_topology(&g.drive));
+                    let job = queue::LiveJob {
+                        game_id: if g.id.is_empty() {
+                            key_str
+                        } else {
+                            g.id.clone()
+                        },
+                        title: g.title.clone(),
+                        root: g.path.clone(),
+                        drive: g.drive.clone(),
+                        disk_key: topo.disk_key.clone(),
+                        is_hdd: topo.is_hdd,
+                        method,
+                        allow_ds: false,
+                        state: queue::LiveJobState::Pending,
+                        progress: 0.0,
+                        note: String::new(),
+                    };
+                    if lq_all.enqueue(job) {
+                        enqueued_any = true;
+                    }
+                }
+            }
+            if enqueued_any {
+                kick_all(&u);
             }
         });
     }
     {
         let weak_m = ui.as_weak();
+        let data_m = library.clone();
+        let worker_m = worker.clone();
+        let tx_m = ui_msg_tx.clone();
+        let scan_gen_m = scan_gen.clone();
+        let ana_gen_m = analyze_gen.clone();
         ui.on_set_method(move |idx| {
-            if let Some(u) = weak_m.upgrade() {
-                let pref_id = if idx == 4 { 28 } else { 12 + idx };
-                u.invoke_preference(pref_id);
+            let Some(u) = weak_m.upgrade() else { return };
+            let expected_ana_gen = ana_gen_m.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            let expected_gen = scan_gen_m.load(std::sync::atomic::Ordering::Acquire);
+            worker_m.cancel_idle_analysis();
+            u.set_analyzing(false);
+            let pref_id = if idx == 4 { 28 } else { 12 + idx };
+            u.invoke_preference(pref_id);
+            let method = compact::MODES.get(idx as usize).copied().unwrap_or("LZX");
+            let targets: Vec<(String, std::sync::Arc<Vec<estimate::Candidate>>)> = data_m
+                .borrow()
+                .iter()
+                .filter(|g| {
+                    g.ready_ignoring_ds()
+                        && !g.id.is_empty()
+                        && estimate::has_sampleable_candidate(&g.candidate_list)
+                })
+                .map(|g| (g.id.clone(), g.candidate_list.clone()))
+                .collect();
+            if targets.is_empty() {
+                u.invoke_refresh();
+                return;
             }
+            let tx = tx_m.clone();
+            let weak = u.as_weak();
+            let ana_gen_bg = ana_gen_m.clone();
+            worker_m.send(move |worker_db| {
+                let mut updates = Vec::with_capacity(targets.len());
+                let mut need_reanalyze = false;
+                for (gid, cands) in targets {
+                    if ana_gen_bg.load(std::sync::atomic::Ordering::Acquire) != expected_ana_gen {
+                        return;
+                    }
+                    let fp = estimate::fingerprint(&cands);
+                    let lookup = worker_db
+                        .as_ref()
+                        .and_then(|db| estimate::load_cache_status(db, &gid, &fp, method).ok())
+                        .unwrap_or(estimate::CacheLookup::Miss);
+                    if matches!(lookup, estimate::CacheLookup::Miss) {
+                        need_reanalyze = true;
+                    }
+                    updates.push((gid, lookup));
+                }
+                if tx
+                    .send(UiMsg::MethodEstimatesLoaded {
+                        expected_gen,
+                        expected_ana_gen,
+                        updates,
+                        need_reanalyze,
+                    })
+                    .is_ok()
+                {
+                    let _ = weak.upgrade_in_event_loop(|u| u.invoke_ready());
+                }
+            });
         });
     }
     {
         let weak_pd = ui.as_weak();
         let lq_pd = live_queue.clone();
         let data_pd = library.clone();
-        let kick_pd = kick_live_worker.clone();
+        let polling_pd = Arc::new(std::sync::atomic::AtomicBool::new(false));
         ui.on_poll_deferred(move || {
             let Some(u) = weak_pd.upgrade() else { return };
             if !lq_pd.has_deferred() || u.get_running() {
+                return;
+            }
+            if polling_pd
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
                 return;
             }
             let roots: Vec<PathBuf> = data_pd
@@ -6035,21 +6500,29 @@ fn main() -> Result<(), slint::PlatformError> {
                 .filter(|g| !g.offline)
                 .map(|g| g.path.clone())
                 .collect();
-            let busy = engine::active_gaming_disks(&roots);
             let defer_ssd = u.get_defer_busy_ssd();
-            let can_resume = lq_pd.snapshot().iter().any(|j| {
-                j.state == queue::LiveJobState::Deferred
-                    && (!busy.contains(&j.disk_key) || (!j.is_hdd && !defer_ssd))
+            let lq_bg = lq_pd.clone();
+            let weak_bg = u.as_weak();
+            let flag_bg = polling_pd.clone();
+            let tx_pd = ui_msg_tx.clone();
+            std::thread::spawn(move || {
+                let busy = engine::active_gaming_disks(&roots);
+                let can_resume = lq_bg.snapshot().iter().any(|j| {
+                    j.state == queue::LiveJobState::Deferred
+                        && (!busy.contains(&j.disk_key) || (!j.is_hdd && !defer_ssd))
+                });
+                flag_bg.store(false, Ordering::Release);
+                if can_resume && tx_pd.send(UiMsg::ReKickLiveQueue).is_ok() {
+                    let _ = weak_bg.upgrade_in_event_loop(|u| u.invoke_ready());
+                }
             });
-            if can_resume {
-                kick_pd(&u);
-            }
         });
     }
 
     // Custom Scan Folders & Non-Launcher Detector Callbacks
     {
         let weak_cf = ui.as_weak();
+        let worker_cf = worker.clone();
         ui.on_add_custom_folder(move || {
             let Some(u) = weak_cf.upgrade() else { return };
             let en = metrics::is_english();
@@ -6060,24 +6533,52 @@ fn main() -> Result<(), slint::PlatformError> {
                     "Pilih folder game atau koleksi game Non-Launcher"
                 })
                 .pick_folder()
-                && let Ok(db) = store::connect()
-                && let Ok(list) = store::add_custom_scan_root(&db, &dir)
             {
-                u.set_custom_folder_count(list.len() as i32);
-                u.invoke_scan(false);
+                let weak = u.as_weak();
+                worker_cf.send(move |worker_db| {
+                    let res = worker_db
+                        .as_ref()
+                        .and_then(|db| store::add_custom_scan_root(db, &dir).ok())
+                        .or_else(|| {
+                            store::connect()
+                                .ok()
+                                .and_then(|db| store::add_custom_scan_root(&db, &dir).ok())
+                        });
+                    if let Some(list) = res {
+                        let cnt = list.len() as i32;
+                        let _ = weak.upgrade_in_event_loop(move |u| {
+                            u.set_custom_folder_count(cnt);
+                            u.invoke_scan(false);
+                        });
+                    }
+                });
             }
         });
     }
     {
         let weak_rm = ui.as_weak();
+        let worker_rm = worker.clone();
         ui.on_remove_custom_folder(move |path_s| {
             let Some(u) = weak_rm.upgrade() else { return };
-            if let Ok(db) = store::connect()
-                && let Ok(list) = store::remove_custom_scan_root(&db, Path::new(path_s.as_str()))
-            {
-                u.set_custom_folder_count(list.len() as i32);
-                u.invoke_scan(false);
-            }
+            let p = PathBuf::from(path_s.as_str());
+            let weak = u.as_weak();
+            worker_rm.send(move |worker_db| {
+                let res = worker_db
+                    .as_ref()
+                    .and_then(|db| store::remove_custom_scan_root(db, &p).ok())
+                    .or_else(|| {
+                        store::connect()
+                            .ok()
+                            .and_then(|db| store::remove_custom_scan_root(&db, &p).ok())
+                    });
+                if let Some(list) = res {
+                    let cnt = list.len() as i32;
+                    let _ = weak.upgrade_in_event_loop(move |u| {
+                        u.set_custom_folder_count(cnt);
+                        u.invoke_scan(false);
+                    });
+                }
+            });
         });
     }
     {
@@ -6090,24 +6591,48 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let weak_fg = ui.as_weak();
+        let worker_fg = worker.clone();
         ui.on_force_game(move |path_s| {
             let Some(u) = weak_fg.upgrade() else { return };
-            if let Ok(db) = store::connect()
-                && store::add_forced_game(&db, Path::new(path_s.as_str())).is_ok()
-            {
-                u.invoke_scan(false);
-            }
+            let p = PathBuf::from(path_s.as_str());
+            let weak = u.as_weak();
+            worker_fg.send(move |worker_db| {
+                let ok = worker_db
+                    .as_ref()
+                    .and_then(|db| store::add_forced_game(db, &p).ok())
+                    .or_else(|| {
+                        store::connect()
+                            .ok()
+                            .and_then(|db| store::add_forced_game(&db, &p).ok())
+                    })
+                    .is_some();
+                if ok {
+                    let _ = weak.upgrade_in_event_loop(|u| u.invoke_scan(false));
+                }
+            });
         });
     }
     {
         let weak_ig = ui.as_weak();
+        let worker_ig = worker.clone();
         ui.on_ignore_folder(move |path_s| {
             let Some(u) = weak_ig.upgrade() else { return };
-            if let Ok(db) = store::connect()
-                && store::add_ignored_folder(&db, Path::new(path_s.as_str())).is_ok()
-            {
-                u.invoke_scan(false);
-            }
+            let p = PathBuf::from(path_s.as_str());
+            let weak = u.as_weak();
+            worker_ig.send(move |worker_db| {
+                let ok = worker_db
+                    .as_ref()
+                    .and_then(|db| store::add_ignored_folder(db, &p).ok())
+                    .or_else(|| {
+                        store::connect()
+                            .ok()
+                            .and_then(|db| store::add_ignored_folder(&db, &p).ok())
+                    })
+                    .is_some();
+                if ok {
+                    let _ = weak.upgrade_in_event_loop(|u| u.invoke_scan(false));
+                }
+            });
         });
     }
 
@@ -6121,63 +6646,102 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak_loc = ui.as_weak();
         let data_loc = library.clone();
         let sync_loc = sync_live_queue_ui.clone();
+        let worker_loc = worker.clone();
         ui.on_refresh_locale(move || {
             let Some(u) = weak_loc.upgrade() else { return };
-            if let Ok(db) = store::connect() {
-                if let Ok(hist) = store::history(&db) {
-                    let r4: Vec<Row> = hist
-                        .iter()
-                        .take(4)
-                        .map(|h| Row {
-                            key: h.id.to_string().into(),
-                            name: h.title.as_str().into(),
-                            meta: h.summary.as_str().into(),
-                            can: h.state == "Selesai",
-                            ..Default::default()
-                        })
-                        .collect();
-                    u.set_recent_activities(rows(r4));
-                    let flt = u.get_history_filter();
-                    u.set_history(rows(
-                        hist.into_iter()
-                            .filter(|h| match flt {
-                                1 => h.state == "Selesai",
-                                2 => h.state == "Parsial",
-                                3 => h.state == "Terhenti" || h.state == "Terputus",
-                                _ => true,
-                            })
-                            .map(|h| Row {
-                                key: h.id.to_string().into(),
-                                name: h.title.into(),
-                                meta: h.summary.into(),
-                                ..Default::default()
-                            })
-                            .collect(),
-                    ));
-                }
-                for g in data_loc.borrow_mut().iter_mut() {
-                    if !g.id.is_empty() {
-                        g.recent_jobs = store::recent_game_jobs(&db, &g.id, 3);
-                    }
-                    if g.offline {
-                        g.block_reason = Some(
-                            if metrics::is_english() {
-                                "Offline drive or folder unreachable"
-                            } else {
-                                "Drive offline atau folder tidak terjangkau"
-                            }
-                            .into(),
-                        );
-                    }
+            let scope = u.get_scope().to_string();
+            let game_ids: Vec<String> = data_loc
+                .borrow()
+                .iter()
+                .filter(|g| !g.id.is_empty())
+                .map(|g| g.id.clone())
+                .collect();
+            let en = metrics::is_english();
+            for g in data_loc.borrow_mut().iter_mut() {
+                if g.offline {
+                    g.block_reason = Some(
+                        if en {
+                            "Offline drive or folder unreachable"
+                        } else {
+                            "Drive offline atau folder tidak terjangkau"
+                        }
+                        .into(),
+                    );
                 }
             }
-            let scope = u.get_scope().to_string();
-            refresh_trends(&u, &scope);
             sync_logs_ui(&u, true);
             sync_loc(&u);
             u.set_notice("".into());
             u.set_update_status("".into());
             u.invoke_refresh();
+
+            let weak = u.as_weak();
+            let (tx_r, rx_r) = std::sync::mpsc::channel::<Vec<(String, Vec<String>)>>();
+            let data_apply = data_loc.clone();
+            worker_loc.send(move |worker_db| {
+                let db_owned;
+                let db_opt = match worker_db.as_ref() {
+                    Some(db) => Some(db),
+                    None => {
+                        db_owned = store::connect().ok();
+                        db_owned.as_ref()
+                    }
+                };
+                if let Some(db) = db_opt {
+                    let hist = store::history(db).ok();
+                    let drv = (!scope.is_empty()).then_some(scope.as_str());
+                    let trend = store::trend_for_drive(db, drv).ok();
+                    let recent_map: Vec<(String, Vec<String>)> = game_ids
+                        .into_iter()
+                        .map(|id| {
+                            let jobs = store::recent_game_jobs(db, &id, 3);
+                            (id, jobs)
+                        })
+                        .collect();
+                    let _ = tx_r.send(recent_map);
+                    let _ = weak.upgrade_in_event_loop(move |u| {
+                        if let Some(h) = hist {
+                            apply_history_ui(&u, h);
+                        }
+                        if let Some((has_any, days)) = trend {
+                            apply_trends_ui(&u, has_any, &days);
+                        }
+                        u.invoke_refresh();
+                    });
+                }
+            });
+            // Apply updated per-game recent_jobs once worker finishes without blocking UI
+            let weak_jobs = u.as_weak();
+            let mut tries = 0u8;
+            let timer = Rc::new(slint::Timer::default());
+            let timer_ref = timer.clone();
+            timer.start(
+                slint::TimerMode::Repeated,
+                std::time::Duration::from_millis(60),
+                move || {
+                    tries = tries.saturating_add(1);
+                    match rx_r.try_recv() {
+                        Ok(pairs) => {
+                            timer_ref.stop();
+                            {
+                                let mut games = data_apply.borrow_mut();
+                                for (id, jobs) in pairs {
+                                    if let Some(g) = games.iter_mut().find(|g| g.id == id) {
+                                        g.recent_jobs = jobs;
+                                    }
+                                }
+                            }
+                            if let Some(u) = weak_jobs.upgrade() {
+                                u.invoke_refresh();
+                            }
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) | Err(_) if tries > 50 => {
+                            timer_ref.stop();
+                        }
+                        Err(_) => (),
+                    }
+                },
+            );
         });
     }
 
@@ -6222,7 +6786,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             let ver = info.version.clone();
                             let notes: String =
                                 info.notes.lines().take(3).collect::<Vec<_>>().join(" · ");
-                            *rel_rc.lock().unwrap() = Some(info);
+                            *lock_unpoison(&rel_rc) = Some(info);
                             u.set_update_stage(2);
                             u.set_update_available_ver(ver.as_str().into());
                             u.set_update_notes(notes.into());
@@ -6267,7 +6831,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let staged_slot = staged_exe.clone();
         ui.on_download_update(move || {
             let Some(u) = weak_du.upgrade() else { return };
-            let Some(info) = rel_slot.lock().unwrap().clone() else {
+            let Some(info) = lock_unpoison(&rel_slot).clone() else {
                 return;
             };
             u.set_update_stage(3);
@@ -6286,10 +6850,20 @@ fn main() -> Result<(), slint::PlatformError> {
             std::thread::spawn(move || {
                 let dest = std::env::temp_dir().join("GameSqueeze-update");
                 let w_p = weak.clone();
+                let mut last_tick =
+                    std::time::Instant::now() - std::time::Duration::from_millis(100);
+                let mut last_frac: f32 = -1.0;
                 let res = self_update::download_update(&info, &dest, |dl, tot| {
                     if tot > 0 {
-                        let frac = dl as f32 / tot as f32;
-                        let _ = w_p.upgrade_in_event_loop(move |u| u.set_update_progress(frac));
+                        let frac = (dl as f32 / tot as f32).clamp(0.0, 1.0);
+                        if dl == tot
+                            || last_tick.elapsed().as_millis() >= 80
+                            || (frac - last_frac).abs() >= 0.01
+                        {
+                            last_tick = std::time::Instant::now();
+                            last_frac = frac;
+                            let _ = w_p.upgrade_in_event_loop(move |u| u.set_update_progress(frac));
+                        }
                     }
                 });
                 let _ = tx_d.send(res);
@@ -6297,7 +6871,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let en = metrics::is_english();
                     match rx_d.recv() {
                         Ok(Ok(path)) => {
-                            *staged_rc.lock().unwrap() = Some(path);
+                            *lock_unpoison(&staged_rc) = Some(path);
                             u.set_update_stage(4);
                             u.set_update_progress(1.0);
                             u.set_update_status(
@@ -6326,7 +6900,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let staged_slot = staged_exe.clone();
         ui.on_apply_update(move || {
             let Some(u) = weak_au.upgrade() else { return };
-            let Some(path) = staged_slot.lock().unwrap().clone() else {
+            let Some(path) = lock_unpoison(&staged_slot).clone() else {
                 return;
             };
             match self_update::apply_update_and_relaunch(&path, u.get_running()) {
@@ -6341,8 +6915,9 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Non-blocking startup auto-update check (max once per 24h)
-    if let Ok(db) = store::connect()
+    // Non-blocking startup auto-update check (max once per 24h; skipped when started hidden in --tray)
+    if !silent
+        && let Ok(db) = store::connect()
         && store::bool_setting(&db, "auto_update", true)
     {
         let now_s = std::time::SystemTime::now()
@@ -6355,20 +6930,26 @@ fn main() -> Result<(), slint::PlatformError> {
         if now_s.saturating_sub(last_chk) >= 86_400 {
             let _ = store::set_setting(&db, "last_update_check", &now_s.to_string());
             let weak_bg = ui.as_weak();
+            let rel_bg = latest_release.clone();
             std::thread::spawn(move || {
                 if let Ok(Some(info)) = self_update::check_latest(env!("CARGO_PKG_VERSION")) {
-                    let ver = info.version;
+                    let ver = info.version.clone();
+                    let notes: String = info.notes.lines().take(3).collect::<Vec<_>>().join(" · ");
+                    *lock_unpoison(&rel_bg) = Some(info);
                     let _ = weak_bg.upgrade_in_event_loop(move |u| {
-                        u.set_update_available_ver(ver.as_str().into());
-                        u.set_update_stage(2);
-                        u.set_update_status(
-                            if metrics::is_english() {
-                                format!("New version v{ver} available on GitHub!")
-                            } else {
-                                format!("Versi baru v{ver} tersedia di GitHub!")
-                            }
-                            .into(),
-                        );
+                        if u.get_update_stage() == 0 {
+                            u.set_update_available_ver(ver.as_str().into());
+                            u.set_update_notes(notes.into());
+                            u.set_update_stage(2);
+                            u.set_update_status(
+                                if metrics::is_english() {
+                                    format!("New version v{ver} available on GitHub!")
+                                } else {
+                                    format!("Versi baru v{ver} tersedia di GitHub!")
+                                }
+                                .into(),
+                            );
+                        }
                     });
                 }
             });
@@ -6415,6 +6996,77 @@ fn e06_perf() {
     );
 }
 
+#[test]
+fn drive_totals_aggregate_all_summary_fields() {
+    let c1 = Game {
+        drive: "C:".into(),
+        size: 10,
+        allocated: 8,
+        saved: 2,
+        estimate: Some(3),
+        ..Default::default()
+    };
+    let d1 = Game {
+        drive: "D:".into(),
+        size: 20,
+        allocated: 18,
+        ..Default::default()
+    };
+    let c2 = Game {
+        drive: "C:".into(),
+        size: 5,
+        allocated: 3,
+        saved: 2,
+        ..Default::default()
+    };
+    let stats = aggregate_drive_stats([&c1, &d1, &c2]);
+    assert_eq!(stats.get("C:").copied(), Some((15, 11, 4, 3, true)));
+    assert_eq!(stats.get("D:").copied(), Some((20, 18, 0, 0, false)));
+}
+
+#[test]
+fn game_sort_modes_keep_their_ordering() {
+    let alpha = Game {
+        id: "a".into(),
+        title: "Alpha".into(),
+        size: 30,
+        saved: 5,
+        estimate: Some(10),
+        ..Default::default()
+    };
+    let beta = Game {
+        id: "b".into(),
+        title: "Beta".into(),
+        size: 50,
+        saved: 2,
+        ..Default::default()
+    };
+    let gamma = Game {
+        id: "c".into(),
+        title: "Gamma".into(),
+        size: 40,
+        saved: 9,
+        estimate: Some(20),
+        ..Default::default()
+    };
+    let sorted_ids = |sort_mode| {
+        let mut items = vec![
+            (&alpha, alpha.title.to_lowercase()),
+            (&beta, beta.title.to_lowercase()),
+            (&gamma, gamma.title.to_lowercase()),
+        ];
+        sort_filtered_games(&mut items, sort_mode);
+        items
+            .into_iter()
+            .map(|(game, _)| game.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sorted_ids(1), vec!["c", "a", "b"]);
+    assert_eq!(sorted_ids(2), vec!["c", "a", "b"]);
+    assert_eq!(sorted_ids(3), vec!["a", "b", "c"]);
+    assert_eq!(sorted_ids(0), vec!["b", "c", "a"]);
+}
+
 fn fs_first_large_sample(root: &Path) -> Option<PathBuf> {
     let mut stack = vec![root.to_owned()];
     let mut best: Option<(u64, PathBuf)> = None;
@@ -6453,23 +7105,6 @@ fn fs_first_large_sample(root: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-#[test]
-fn drive_totals() {
-    let data = [("C:", 10), ("D:", 20), ("C:", 5)];
-    assert_eq!(
-        totals(data).into_iter().collect::<Vec<_>>(),
-        [("C:", 15), ("D:", 20)]
-    );
-}
-fn totals<'a>(
-    items: impl IntoIterator<Item = (&'a str, u128)>,
-) -> std::collections::BTreeMap<&'a str, u128> {
-    let mut result = std::collections::BTreeMap::new();
-    for (k, v) in items {
-        *result.entry(k).or_default() += v
-    }
-    result
-}
 #[test]
 fn overlapping_roots() {
     let paths = [
@@ -6645,18 +7280,8 @@ fn os_queue_view() {
             allocated: 1048576,
             ..Default::default()
         };
-        let empty_sel = std::collections::HashSet::new();
         let empty_icons = std::collections::HashMap::new();
-        render(
-            &app,
-            &[sample],
-            "",
-            "",
-            false,
-            &empty_sel,
-            &empty_icons,
-            &[],
-        );
+        render(&app, &[sample], "", "", &empty_icons, &[], &[]);
         let row = app.get_games().row_data(0).unwrap();
         assert_eq!(row.saved_label, "0 B");
         assert_eq!(row.estimate_label, "—");
@@ -6694,9 +7319,8 @@ fn os_queue_view() {
                 }],
                 "",
                 "",
-                false,
-                &std::collections::HashSet::new(),
                 &std::collections::HashMap::new(),
+                &[],
                 &[],
             );
             assert_eq!(app.get_savings(), "1,0 MiB");
@@ -7035,7 +7659,6 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
             has_jobs: true,
         },
     ];
-    app.set_scanned_at("21.15".into());
     app.set_has_history(true);
     app.set_week(trend_bars(&trend));
     app.set_month(trend_bars(&trend));
@@ -7059,16 +7682,7 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
             ..Default::default()
         },
     ]));
-    render(
-        &app,
-        &sample_games,
-        "",
-        "",
-        false,
-        &std::collections::HashSet::new(),
-        &qa_icons,
-        &[],
-    );
+    render(&app, &sample_games, "", "", &qa_icons, &[], &[]);
     app.window().set_size(slint::LogicalSize::new(1240., 800.));
 
     let evidence_dir = PathBuf::from("evidence");
@@ -7089,16 +7703,7 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
         capture("u04-dashboard-1240x800-id.png");
         let app = w1.unwrap();
         app.set_page(2);
-        render(
-            &app,
-            &sample_games,
-            "",
-            "",
-            false,
-            &std::collections::HashSet::new(),
-            &qa_icons,
-            &[],
-        );
+        render(&app, &sample_games, "", "", &qa_icons, &[], &[]);
         app.window().set_size(slint::LogicalSize::new(1240., 800.));
         let w2 = app.as_weak();
         slint::Timer::single_shot(std::time::Duration::from_millis(200), move || {
@@ -7110,16 +7715,7 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
             assert_eq!(app.get_pages().row_data(1).unwrap().as_str(), "Analytics");
             assert_eq!(app.get_pages().row_data(5).unwrap().as_str(), "Settings");
             metrics::set_english_locale(true);
-            render(
-                &app,
-                &sample_games,
-                "",
-                "",
-                false,
-                &std::collections::HashSet::new(),
-                &qa_icons,
-                &[],
-            );
+            render(&app, &sample_games, "", "", &qa_icons, &[], &[]);
             app.window().set_size(slint::LogicalSize::new(800., 540.));
             let w3 = app.as_weak();
             slint::Timer::single_shot(std::time::Duration::from_millis(200), move || {
@@ -7174,16 +7770,7 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
                         capture("v21-settings-about-1240x800.png");
                         let app = w5.unwrap();
                         app.set_page(0);
-                        render(
-                            &app,
-                            &sample_games,
-                            "",
-                            "",
-                            false,
-                            &std::collections::HashSet::new(),
-                            &qa_icons,
-                            &[],
-                        );
+                        render(&app, &sample_games, "", "", &qa_icons, &[], &[]);
                         app.set_tutorial_step(3);
                         app.set_tutorial_open(true);
                         let w6 = app.as_weak();
@@ -7308,16 +7895,7 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
                                         app.set_theme(0);
                                         let _ = slint::select_bundled_translation("id");
                                         metrics::set_english_locale(false);
-                                        render(
-                                            &app,
-                                            &sample_games,
-                                            "",
-                                            "",
-                                            false,
-                                            &std::collections::HashSet::new(),
-                                            &qa_icons,
-                                            &[],
-                                        );
+                                        render(&app, &sample_games, "", "", &qa_icons, &[], &[]);
                                         let gd_normal = build_game_detail(
                                             &sample_games[4],
                                             &qa_icons,
@@ -7358,9 +7936,91 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
                                                         );
                                                         let app = w9.unwrap();
                                                         app.set_detail("".into());
-                                                        app.set_page(9);
-                                                        app.hide().unwrap();
-                                                        slint::quit_event_loop().unwrap();
+                                                        // Capture redesigned 4-Method Benchmark view (1240x800 Obsidian ID)
+                                                        app.set_theme(0);
+                                                        let _ =
+                                                            slint::select_bundled_translation("id");
+                                                        metrics::set_english_locale(false);
+                                                        app.set_page(3);
+                                                        render(
+                                                            &app,
+                                                            &sample_games,
+                                                            "",
+                                                            "",
+                                                            &qa_icons,
+                                                            &[],
+                                                            &[],
+                                                        );
+                                                        let sample_4m: u64 = 4 << 20;
+                                                        let synth = vec![
+                                                            recommend::Measurement {
+                                                                mode: "LZX",
+                                                                size: (sample_4m * 643 / 1000)
+                                                                    as u32,
+                                                                micros: 95_000,
+                                                            },
+                                                            recommend::Measurement {
+                                                                mode: "XPRESS16K",
+                                                                size: (sample_4m * 696 / 1000)
+                                                                    as u32,
+                                                                micros: 27_000,
+                                                            },
+                                                            recommend::Measurement {
+                                                                mode: "XPRESS8K",
+                                                                size: (sample_4m * 728 / 1000)
+                                                                    as u32,
+                                                                micros: 19_000,
+                                                            },
+                                                            recommend::Measurement {
+                                                                mode: "XPRESS4K",
+                                                                size: (sample_4m * 785 / 1000)
+                                                                    as u32,
+                                                                micros: 12_500,
+                                                            },
+                                                        ];
+                                                        let adv = recommend::choose_with_base(
+                                                            &synth, sample_4m,
+                                                        );
+                                                        let (brows, rec_id, skip_adv, adv_text) =
+                                                            build_benchmark_rows(
+                                                                &synth,
+                                                                sample_4m,
+                                                                92 << 30,
+                                                                88 << 30,
+                                                                &adv,
+                                                                false,
+                                                            );
+                                                        app.set_bench_target_info(
+                                                            "Cyberpunk 2077 (D: · 92,0 GiB) · 4 aset diuji (4,0 MiB sampel multi-titik)"
+                                                                .into(),
+                                                        );
+                                                        app.set_bench_target_game_key(
+                                                            r"D:\SteamLibrary\steamapps\common\Cyberpunk 2077"
+                                                                .into(),
+                                                        );
+                                                        app.set_bench_target_game_ds(false);
+                                                        app.set_bench_recommended_method(rec_id);
+                                                        app.set_bench_skip_advice(skip_adv);
+                                                        app.set_advice(adv_text.into());
+                                                        app.set_bench_results(
+                                                            Rc::new(VecModel::from(brows)).into(),
+                                                        );
+                                                        app.window().set_size(
+                                                            slint::LogicalSize::new(1240., 800.),
+                                                        );
+                                                        let w10 = app.as_weak();
+                                                        slint::Timer::single_shot(
+                                                            std::time::Duration::from_millis(220),
+                                                            move || {
+                                                                capture(
+                                                                    "v21-benchmark-1240x800-id.png",
+                                                                );
+                                                                let app = w10.unwrap();
+                                                                app.set_page(9);
+                                                                app.hide().unwrap();
+                                                                slint::quit_event_loop().unwrap();
+                                                            },
+                                                        );
                                                     },
                                                 );
                                             },
@@ -7374,6 +8034,52 @@ fn capture_visual_qa(weak: slint::Weak<AppWindow>) {
             });
         });
     });
+}
+
+#[test]
+fn compact_before_after_and_benchmark_rows_math() {
+    metrics::set_english_locale(false);
+    assert_eq!(
+        compact_before_after(138 << 30, 112 << 30),
+        "138,0 → 112,0 GiB"
+    );
+    assert_eq!(
+        compact_before_after(2 << 30, 800 << 20),
+        "2,0 GiB → 800,0 MiB"
+    );
+    let sample_4m: u64 = 4 << 20;
+    let ms = vec![
+        recommend::Measurement {
+            mode: "LZX",
+            size: (sample_4m * 60 / 100) as u32,
+            micros: 100_000,
+        },
+        recommend::Measurement {
+            mode: "XPRESS16K",
+            size: (sample_4m * 68 / 100) as u32,
+            micros: 30_000,
+        },
+        recommend::Measurement {
+            mode: "XPRESS8K",
+            size: (sample_4m * 74 / 100) as u32,
+            micros: 20_000,
+        },
+        recommend::Measurement {
+            mode: "XPRESS4K",
+            size: (sample_4m * 82 / 100) as u32,
+            micros: 10_000,
+        },
+    ];
+    let adv = recommend::choose_with_base(&ms, sample_4m);
+    assert_eq!(adv, recommend::Advice::Use("LZX"));
+    let (rows_out, rec_id, skip, _) =
+        build_benchmark_rows(&ms, sample_4m, 100 << 30, 100 << 30, &adv, true);
+    assert_eq!(rows_out.len(), 4);
+    assert_eq!(rec_id, 1);
+    assert!(!skip);
+    assert!(rows_out[0].is_recommended && rows_out[0].is_smallest);
+    assert!(rows_out[3].is_fastest);
+    assert!(rows_out[0].saving_ratio > rows_out[3].saving_ratio);
 }
 
 #[test]

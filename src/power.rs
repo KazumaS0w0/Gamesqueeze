@@ -1,7 +1,17 @@
+use std::cell::Cell;
+use std::marker::PhantomData;
+
+thread_local! {
+    static SLEEP_GUARD_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
 /// RAII guard preventing Windows from entering sleep/idle while WOF compression
 /// or decompression is actively running. Automatically releases on drop.
+/// `!Send` with a thread-local refcount so nested guards never clear an outer
+/// guard's `ES_SYSTEM_REQUIRED`.
 pub struct SleepGuard {
     active: bool,
+    _not_send: PhantomData<*const ()>,
 }
 
 impl SleepGuard {
@@ -9,17 +19,39 @@ impl SleepGuard {
         use windows_sys::Win32::System::Power::{
             ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
         };
+        let depth = SLEEP_GUARD_DEPTH.with(Cell::get);
+        if depth > 0 {
+            SLEEP_GUARD_DEPTH.with(|c| c.set(depth + 1));
+            return Self {
+                active: true,
+                _not_send: PhantomData,
+            };
+        }
         let prev = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
-        Self { active: prev != 0 }
+        let active = prev != 0;
+        if active {
+            SLEEP_GUARD_DEPTH.with(|c| c.set(1));
+        }
+        Self {
+            active,
+            _not_send: PhantomData,
+        }
     }
 }
 
 impl Drop for SleepGuard {
     fn drop(&mut self) {
         if self.active {
-            use windows_sys::Win32::System::Power::{ES_CONTINUOUS, SetThreadExecutionState};
-            unsafe {
-                SetThreadExecutionState(ES_CONTINUOUS);
+            let rem = SLEEP_GUARD_DEPTH.with(|c| {
+                let next = c.get().saturating_sub(1);
+                c.set(next);
+                next
+            });
+            if rem == 0 {
+                use windows_sys::Win32::System::Power::{ES_CONTINUOUS, SetThreadExecutionState};
+                unsafe {
+                    SetThreadExecutionState(ES_CONTINUOUS);
+                }
             }
         }
     }
@@ -32,6 +64,7 @@ pub struct ShutdownPlan {
     pub cancelled: bool,
 }
 
+#[cfg(test)]
 impl Default for ShutdownPlan {
     fn default() -> Self {
         Self {
@@ -142,8 +175,14 @@ mod tests {
 
     #[test]
     fn sleep_guard_raii() {
-        let g = SleepGuard::acquire();
-        drop(g);
+        let g1 = SleepGuard::acquire();
+        assert_eq!(SLEEP_GUARD_DEPTH.with(Cell::get), 1);
+        let g2 = SleepGuard::acquire();
+        assert_eq!(SLEEP_GUARD_DEPTH.with(Cell::get), 2);
+        drop(g2);
+        assert_eq!(SLEEP_GUARD_DEPTH.with(Cell::get), 1);
+        drop(g1);
+        assert_eq!(SLEEP_GUARD_DEPTH.with(Cell::get), 0);
     }
 
     #[test]

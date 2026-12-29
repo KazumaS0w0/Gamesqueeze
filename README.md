@@ -10,7 +10,7 @@
 
 **Reclaim tens of gigabytes from your PC game library — transparently, safely, and natively on Windows NTFS.**
 
-[![Release v1.0.0](https://img.shields.io/github/v/release/KazumaS0w0/Gamesqueeze?label=Release&color=84cc16&style=flat-square)](https://github.com/KazumaS0w0/Gamesqueeze/releases/latest)
+[![Release v1.0.1](https://img.shields.io/github/v/release/KazumaS0w0/Gamesqueeze?label=Release&color=84cc16&style=flat-square)](https://github.com/KazumaS0w0/Gamesqueeze/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0ea5e9?style=flat-square)](#installation)
 [![Built With](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Slint-f97316?style=flat-square)](#building-from-source)
 [![Engine](https://img.shields.io/badge/Engine-NTFS%20WOF%20(LZX%20%2F%20XPRESS)-a855f7?style=flat-square)](#how-it-works)
@@ -150,7 +150,7 @@ SHA-256 verification runs completely in streaming RAM buffers:
 ## Installation
 
 ### Option 1 — Windows Installer *(Recommended)*
-1. Download **`GameSqueeze-1.0.0-Setup.exe`** from [GitHub Releases](https://github.com/KazumaS0w0/Gamesqueeze/releases/latest).
+1. Download **`GameSqueeze-1.0.1-Setup.exe`** from [GitHub Releases](https://github.com/KazumaS0w0/Gamesqueeze/releases/latest).
 2. Run the installer — default installation path is **`C:\Program Files\GameSqueeze`**.
 3. Includes Start Menu shortcut, optional Desktop shortcut, optional Windows startup (`--tray`), and standard Windows Add/Remove Programs uninstaller.
 
@@ -187,7 +187,7 @@ cargo test --locked
 # Build optimized release binary
 cargo build --release --locked
 
-# Build Windows x64 installer (outputs dist\GameSqueeze-1.0.0-Setup.exe)
+# Build Windows x64 installer (outputs dist\GameSqueeze-1.0.1-Setup.exe)
 iscc installer\GameSqueeze.iss
 ```
 

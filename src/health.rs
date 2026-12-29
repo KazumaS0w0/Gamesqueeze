@@ -9,11 +9,6 @@ pub enum Health {
 }
 
 impl Health {
-    #[allow(dead_code)]
-    pub fn label(self) -> &'static str {
-        self.label_localized(false)
-    }
-
     pub fn label_localized(self, en: bool) -> &'static str {
         if en {
             match self {
@@ -65,7 +60,7 @@ pub fn coverage_label(compressed_eligible: u128, total_eligible: u128) -> String
         return "—".into();
     }
     let pct = (compressed_eligible as f64 / total_eligible as f64 * 100.0).clamp(0.0, 100.0);
-    format!("{pct:.0}%").replace('.', ",")
+    format!("{pct:.0}%")
 }
 
 #[cfg(test)]

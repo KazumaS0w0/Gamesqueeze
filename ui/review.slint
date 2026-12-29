@@ -206,6 +206,7 @@ export component DetailReviewDrawer inherits Rectangle {
     callback review(string, int);
     callback review-override(string, int);
     callback quick-compress(string, bool);
+    callback quick-recompress(string);
     callback quick-restore(string);
     callback toggle-ds-game(string);
     callback open-folder(string);
@@ -230,10 +231,12 @@ export component DetailReviewDrawer inherits Rectangle {
     private property <bool> can-close: !(root.busy && !root.running && !root.finished);
     private property <bool> ds-info-expanded: false;
     private property <bool> issues-expanded: false;
+    private property <bool> ds-armed: false;
     private property <string> watched-game-key: root.game-detail.key;
     changed watched-game-key => {
         root.ds-info-expanded = false;
         root.issues-expanded = false;
+        root.ds-armed = false;
         scroll.content-y = 0px;
     }
 
@@ -263,9 +266,6 @@ export component DetailReviewDrawer inherits Rectangle {
         capture-key-pressed(e) => {
             if e.text == Key.Escape && root.can-close {
                 root.close();
-                return accept;
-            }
-            if e.text == Key.Tab {
                 return accept;
             }
             return reject;
@@ -1164,13 +1164,29 @@ export component DetailReviewDrawer inherits Rectangle {
                                     height: 36px;
                                     caption: root.game-detail.can
                                         ? (root.game-detail.update-summary != "" ? @tr("" => "Kompres ulang") : @tr("" => "Kompres sekarang"))
-                                        : @tr("" => "Kompres ⚠ (DS)");
+                                        : (root.ds-armed ? @tr("" => "Yakin? (DS)") : @tr("" => "Kompres ⚠ (DS)"));
                                     primary: root.game-detail.can;
-                                    warning-solid: root.game-detail.can-override;
+                                    warning-solid: root.game-detail.can-override && root.ds-armed;
+                                    warning: root.game-detail.can-override && !root.ds-armed;
                                     busy: root.busy;
                                     run => {
-                                        root.quick-compress(root.game-detail.key, root.game-detail.can-override);
-                                        root.close();
+                                        if root.game-detail.can {
+                                            if root.game-detail.update-summary != "" {
+                                                root.quick-recompress(root.game-detail.key);
+                                            } else {
+                                                root.quick-compress(root.game-detail.key, false);
+                                            }
+                                            root.ds-armed = false;
+                                            root.close();
+                                        } else if root.game-detail.can-override {
+                                            if !root.ds-armed {
+                                                root.ds-armed = true;
+                                            } else {
+                                                root.ds-armed = false;
+                                                root.quick-compress(root.game-detail.key, true);
+                                                root.close();
+                                            }
+                                        }
                                     }
                                 }
                                 Action {

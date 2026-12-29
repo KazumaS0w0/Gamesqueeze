@@ -47,55 +47,136 @@ impl Candidate {
     }
 }
 
+pub const MIN_SAMPLE_BYTES: u64 = crate::compact::ESTIMATE_SAMPLE_BYTES as u64;
+const MIN_EFFECTIVE_SAVINGS_RATIO: f64 = 0.015;
+
 pub fn has_sampleable_candidate(candidates: &[Candidate]) -> bool {
-    candidates.iter().any(|c| !c.wof && c.logical >= (1 << 20))
+    candidates
+        .iter()
+        .any(|c| !c.wof && c.logical >= MIN_SAMPLE_BYTES)
 }
 
-/// Deterministic stratified selection of up to `limit` (default 8) non-WOF candidates >= 1 MiB,
-/// weighted by total bytes per (extension, size_class) group.
+/// Deterministic byte-proportional stratified selection (Hamilton / largest-remainder allocation)
+/// of up to `limit` non-WOF candidates >= 256 KiB. Dominant (extension, size_class) groups receive
+/// proportionally more samples, while groups representing >= 5% of total bytes receive a floor slot.
 pub fn select_samples(candidates: &[Candidate], limit: usize) -> Vec<Candidate> {
-    let mut groups: BTreeMap<GroupKey, Vec<Candidate>> = BTreeMap::new();
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut groups: BTreeMap<GroupKey, Vec<&Candidate>> = BTreeMap::new();
+    let mut total_bytes: u128 = 0;
     for c in candidates {
-        if !c.wof && c.logical >= (1 << 20) {
-            groups.entry(c.group()).or_default().push(c.clone());
+        if !c.wof && c.logical >= MIN_SAMPLE_BYTES {
+            total_bytes += u128::from(c.logical);
+            groups.entry(c.group()).or_default().push(c);
         }
+    }
+    if groups.is_empty() || total_bytes == 0 {
+        return Vec::new();
     }
     for list in groups.values_mut() {
         list.sort_by(|a, b| b.logical.cmp(&a.logical).then_with(|| a.rel.cmp(&b.rel)));
     }
-    let mut group_order: Vec<(u128, GroupKey)> = groups
+    let mut group_info: Vec<(GroupKey, u128, usize)> = groups
         .iter()
         .map(|(k, v)| {
             let bytes: u128 = v.iter().map(|c| u128::from(c.logical)).sum();
-            (bytes, k.clone())
+            (k.clone(), bytes, v.len())
         })
         .collect();
-    group_order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    group_info.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let mut chosen = Vec::new();
-    let mut round = 0usize;
-    while chosen.len() < limit {
-        let mut added_any = false;
-        for (_, key) in &group_order {
-            if chosen.len() >= limit {
-                break;
-            }
-            if let Some(item) = groups.get(key).and_then(|v| v.get(round)) {
-                chosen.push(item.clone());
-                added_any = true;
+    let total_avail: usize = group_info.iter().map(|g| g.2).sum();
+    let target = limit.min(total_avail);
+    let mut alloc = vec![0usize; group_info.len()];
+    let mut remainders = vec![0.0f64; group_info.len()];
+    let mut used = 0usize;
+
+    // Pass 1: Guarantee 1 slot for major groups (>= 5% of total bytes) in descending byte order
+    for (i, (_, bytes, cap)) in group_info.iter().enumerate() {
+        if used < target && *cap > 0 && (*bytes * 20 >= total_bytes || i == 0) {
+            alloc[i] = 1;
+            used += 1;
+        }
+    }
+
+    // Pass 2: Distribute remaining slots proportionally by byte share (largest remainder)
+    let rem_budget = target.saturating_sub(used);
+    if rem_budget > 0 {
+        let mut eligible_bytes: u128 = 0;
+        for (i, (_, bytes, cap)) in group_info.iter().enumerate() {
+            if alloc[i] < *cap {
+                eligible_bytes += *bytes;
             }
         }
-        if !added_any {
-            break;
+        if eligible_bytes > 0 {
+            let mut extra_used = 0usize;
+            for (i, (_, bytes, cap)) in group_info.iter().enumerate() {
+                if alloc[i] >= *cap {
+                    continue;
+                }
+                let exact = (rem_budget as f64) * (*bytes as f64 / eligible_bytes as f64);
+                let floor_add = (exact.floor() as usize).min(*cap - alloc[i]);
+                alloc[i] += floor_add;
+                extra_used += floor_add;
+                if alloc[i] < *cap {
+                    remainders[i] = exact - (floor_add as f64);
+                }
+            }
+            let mut left = rem_budget.saturating_sub(extra_used);
+            while left > 0 {
+                let best = (0..group_info.len())
+                    .filter(|&i| alloc[i] < group_info[i].2)
+                    .max_by(|&a, &b| {
+                        remainders[a]
+                            .partial_cmp(&remainders[b])
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| group_info[a].1.cmp(&group_info[b].1))
+                            .then_with(|| group_info[b].0.cmp(&group_info[a].0))
+                    });
+                let Some(idx) = best else { break };
+                alloc[idx] += 1;
+                remainders[idx] = -1.0;
+                left -= 1;
+            }
         }
-        round += 1;
+    }
+
+    // Pick spread representatives within each group (always include largest file at index 0)
+    let mut chosen = Vec::with_capacity(target);
+    for (i, (key, _, _)) in group_info.iter().enumerate() {
+        let k = alloc[i];
+        if k == 0 {
+            continue;
+        }
+        let list = &groups[key];
+        let n = list.len();
+        if k >= n {
+            chosen.extend(list.iter().map(|candidate| (**candidate).clone()));
+        } else if k == 1 {
+            chosen.push((*list[0]).clone());
+        } else {
+            chosen.push((*list[0]).clone());
+            // Spread remaining k-1 picks across indices 1..n deterministically
+            let mut last_idx = 0usize;
+            for step in 1..k {
+                let mut idx = (step * (n - 1)) / (k - 1);
+                if idx <= last_idx {
+                    idx = (last_idx + 1).min(n - 1);
+                }
+                chosen.push((*list[idx]).clone());
+                last_idx = idx;
+            }
+        }
     }
     chosen
 }
 
 #[derive(Clone, Debug)]
 pub struct SampleOutcome {
+    pub rel: String,
     pub group: GroupKey,
+    pub logical: u64,
     pub before: u64,
     pub after: u64,
 }
@@ -106,39 +187,80 @@ pub struct EstimateResult {
     pub covered: u128,
 }
 
-/// Extrapolate group sample reduction ratios onto represented population bytes only.
+/// Hybrid Exact-Sampled + Size-Weighted Group + Same-Extension Fallback extrapolation.
+/// - Sampled files apply their exact measured ratio directly to their full size.
+/// - Unsampled files in a sampled (ext, size_class) group inherit the size-weighted group ratio.
+/// - Unsampled smaller size classes of an already-sampled extension inherit the extension's size-weighted ratio.
+/// - Ratios below 1.5% are treated as 0 (Windows NTFS WOF rejects marginal savings).
 pub fn extrapolate(population: &[Candidate], outcomes: &[SampleOutcome]) -> EstimateResult {
-    let mut sample_totals: BTreeMap<GroupKey, (u128, u128)> = BTreeMap::new();
+    let mut exact_by_rel: BTreeMap<&str, f64> = BTreeMap::new();
+    let mut group_acc: BTreeMap<GroupKey, (f64, f64)> = BTreeMap::new();
+    let mut ext_acc: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+
     for o in outcomes {
         if o.before == 0 {
             continue;
         }
-        let e = sample_totals.entry(o.group.clone()).or_default();
-        e.0 += u128::from(o.before);
-        e.1 += u128::from(o.before.saturating_sub(o.after));
-    }
-    let mut pop_totals: BTreeMap<GroupKey, u128> = BTreeMap::new();
-    for c in population {
-        if !c.wof {
-            *pop_totals.entry(c.group()).or_default() += u128::from(c.logical);
+        let saved = o.before.saturating_sub(o.after);
+        let raw_ratio = (saved as f64 / o.before as f64).clamp(0.0, 1.0);
+        let ratio = if raw_ratio < MIN_EFFECTIVE_SAVINGS_RATIO {
+            0.0
+        } else {
+            raw_ratio
+        };
+        let weight = u128::from(o.logical.max(o.before)) as f64;
+        if !o.rel.is_empty() {
+            exact_by_rel.insert(o.rel.as_str(), ratio);
+        }
+        let g = group_acc.entry(o.group.clone()).or_default();
+        g.0 += weight;
+        g.1 += weight * ratio;
+        if !o.group.0.is_empty() {
+            let e = ext_acc.entry(o.group.0.clone()).or_default();
+            e.0 += weight;
+            e.1 += weight * ratio;
         }
     }
-    let mut potential = 0u128;
+
+    let group_ratio: BTreeMap<GroupKey, f64> = group_acc
+        .into_iter()
+        .filter(|(_, (w, _))| *w > 0.0)
+        .map(|(k, (w, sw))| (k, (sw / w).clamp(0.0, 1.0)))
+        .collect();
+    let ext_ratio: BTreeMap<String, f64> = ext_acc
+        .into_iter()
+        .filter(|(_, (w, _))| *w > 0.0)
+        .map(|(k, (w, sw))| (k, (sw / w).clamp(0.0, 1.0)))
+        .collect();
+
+    let mut potential_f = 0.0f64;
     let mut covered = 0u128;
-    for (group, (sample_before, sample_saved)) in sample_totals {
-        if sample_before == 0 {
+    for c in population {
+        if c.wof || c.logical == 0 {
             continue;
         }
-        if let Some(&pop_bytes) = pop_totals.get(&group) {
-            let ratio = (sample_saved as f64 / sample_before as f64).clamp(0.0, 1.0);
-            covered += pop_bytes;
-            potential += ((pop_bytes as f64) * ratio).floor() as u128;
+        let ratio = if let Some(&r) = exact_by_rel.get(c.rel.as_str()) {
+            Some(r)
+        } else {
+            let grp = c.group();
+            group_ratio.get(&grp).copied().or_else(|| {
+                (!grp.0.is_empty())
+                    .then(|| ext_ratio.get(&grp.0).copied())
+                    .flatten()
+            })
+        };
+        if let Some(r) = ratio {
+            covered += u128::from(c.logical);
+            potential_f += (c.logical as f64) * r;
         }
     }
-    EstimateResult { potential, covered }
+    EstimateResult {
+        potential: potential_f.floor().max(0.0) as u128,
+        covered,
+    }
 }
 
-/// Deterministic fingerprint of eligible candidate set for cache invalidation.
+/// Deterministic fingerprint of eligible candidate set for cache invalidation (v2 multi-offset estimator).
 pub fn fingerprint(candidates: &[Candidate]) -> String {
     let mut items: Vec<_> = candidates
         .iter()
@@ -147,11 +269,16 @@ pub fn fingerprint(candidates: &[Candidate]) -> String {
         .collect();
     items.sort_unstable();
     let mut hash: u64 = 0xcbf29ce484222325;
+    for b in b"v2:" {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
     for (rel, len, mtime) in items {
         for b in rel
             .as_bytes()
             .iter()
             .copied()
+            .chain(std::iter::once(0u8))
             .chain(len.to_le_bytes())
             .chain(mtime.to_le_bytes())
         {
@@ -264,21 +391,21 @@ pub fn analyze_candidates_in_dir(
     if picks.is_empty() {
         return None;
     }
-    let sample_bytes = crate::compact::ESTIMATE_SAMPLE_BYTES as u64;
     let mut outcomes = Vec::with_capacity(picks.len());
     for pick in picks {
         if cancel.load(Ordering::Acquire) {
             return None;
         }
         let full = root.join(&pick.rel);
-        if let Ok(measured) =
-            crate::compact::samples_for_estimate(&full, &[method], cancel, scratch_root)
-            && let Some(m) = measured.first()
+        if let Ok((before, after)) =
+            crate::compact::measure_estimate_sample(&full, method, cancel, scratch_root)
         {
             outcomes.push(SampleOutcome {
                 group: pick.group(),
-                before: sample_bytes,
-                after: u64::from(m.size),
+                rel: pick.rel,
+                logical: pick.logical,
+                before,
+                after,
             });
         }
     }
@@ -364,12 +491,16 @@ mod tests {
         ];
         let outcomes = vec![
             SampleOutcome {
+                rel: "a.pak".into(),
                 group: ("pak".into(), SizeClass::Small),
+                logical: 1000,
                 before: 100,
                 after: 60,
             },
             SampleOutcome {
+                rel: "b.ucas".into(),
                 group: ("ucas".into(), SizeClass::Small),
+                logical: 9000,
                 before: 100,
                 after: 100,
             },
@@ -377,6 +508,69 @@ mod tests {
         let res = extrapolate(&pop, &outcomes);
         assert_eq!(res.potential, 400);
         assert_eq!(res.covered, 10000);
+    }
+
+    #[test]
+    fn v2_byte_proportional_and_size_weighted_accuracy() {
+        // Dominant group: 6 large .pak files (40 GiB total); tiny noise group: 6 .dll files (6 MiB total)
+        let mut pop = Vec::new();
+        for i in 0..6 {
+            pop.push(cand(
+                &format!("pak/main_{i}.pak"),
+                (5 + i as u64) << 30,
+                1,
+                false,
+            ));
+        }
+        for i in 0..6 {
+            pop.push(cand(&format!("bin/lib_{i}.dll"), 1 << 20, 1, false));
+        }
+        // Small .pak file in a different size class (should inherit .pak extension ratio)
+        pop.push(cand("pak/tiny_patch.pak", 4 << 20, 1, false));
+
+        let picks = select_samples(&pop, 6);
+        assert_eq!(picks.len(), 6);
+        // Dominant .pak Large group gets all 6 slots (tiny 0.01% .dll does not steal precious slots!)
+        assert!(picks.iter().all(|c| c.rel.ends_with(".pak")));
+
+        // Size-weighted extrapolation: 40 GiB file saves 40%, 300 MiB outlier saves 0%
+        let pop2 = vec![
+            cand("big.pak", 40_000, 1, false),
+            cand("small_outlier.pak", 300, 1, false),
+            cand("unsampled.pak", 10_000, 1, false),
+            cand("marginal.bin", 10_000, 1, false),
+        ];
+        let outcomes2 = vec![
+            SampleOutcome {
+                rel: "big.pak".into(),
+                group: ("pak".into(), SizeClass::Small),
+                logical: 40_000,
+                before: 1000,
+                after: 600, // 40%
+            },
+            SampleOutcome {
+                rel: "small_outlier.pak".into(),
+                group: ("pak".into(), SizeClass::Small),
+                logical: 300,
+                before: 1000,
+                after: 1000, // 0%
+            },
+            SampleOutcome {
+                rel: "marginal.bin".into(),
+                group: ("bin".into(), SizeClass::Small),
+                logical: 10_000,
+                before: 1000,
+                after: 990, // 1.0% < 1.5% WOF floor -> 0
+            },
+        ];
+        let res2 = extrapolate(&pop2, &outcomes2);
+        // big.pak: exact 16_000; small_outlier: exact 0; unsampled.pak: ~39.7% * 10_000 = 3_970; marginal.bin: 0
+        assert!(
+            res2.potential >= 19_900 && res2.potential <= 20_000,
+            "got {}",
+            res2.potential
+        );
+        assert_eq!(res2.covered, 60_300);
     }
 
     #[test]

@@ -14,7 +14,6 @@ export component DriveBarPanel inherits Panel {
 
     callback select-drive(string);
     callback reset-drive();
-    callback open-library();
 
     property <string> hover-tooltip: "";
 
@@ -99,11 +98,43 @@ export component DriveBarPanel inherits Panel {
         }
     }
 
+    // Explicit inline color legend: Green = Actual Saved, Hatched Purple = Estimated Potential
+    HorizontalLayout {
+        x: 16px;
+        y: 50px;
+        width: parent.width - 32px;
+        height: 16px;
+        spacing: 12px;
+        alignment: LayoutAlignment.start;
+        HorizontalLayout {
+            spacing: 5px;
+            alignment: LayoutAlignment.start;
+            Rectangle { y: 4px; width: 10px; height: 7px; border-radius: 2px; background: Theme.accent; }
+            Hint { font-size: 10px; color: Theme.muted; text: @tr("" => "Hijau: Dihemat"); }
+        }
+        HorizontalLayout {
+            spacing: 5px;
+            alignment: LayoutAlignment.start;
+            Rectangle {
+                y: 4px;
+                width: 10px;
+                height: 7px;
+                border-radius: 2px;
+                background: @linear-gradient(135deg,
+                    Theme.purple 0%, Theme.purple 30%,
+                    Theme.purple-bg 30%, Theme.purple-bg 58%,
+                    Theme.purple 58%, Theme.purple 88%,
+                    Theme.purple-bg 88%, Theme.purple-bg 100%);
+            }
+            Hint { font-size: 10px; color: Theme.muted; text: @tr("" => "Ungu: Potensi"); }
+        }
+    }
+
     if root.game-count == 0: Hint {
         x: 16px;
-        y: 62px;
+        y: 72px;
         width: parent.width - 32px;
-        height: parent.height - 104px;
+        height: parent.height - 114px;
         horizontal-alignment: center;
         wrap: word-wrap;
         text: root.busy ? @tr("" => "Membaca folder game…") : @tr("" => "Belum ada game terdeteksi.");
@@ -111,9 +142,9 @@ export component DriveBarPanel inherits Panel {
 
     if root.game-count > 0: ListView {
         x: 10px;
-        y: 54px;
+        y: 70px;
         width: parent.width - 20px;
-        height: max(40px, parent.height - 96px);
+        height: max(40px, parent.height - 110px);
 
         for item[i] in root.drives: Rectangle {
             height: 54px;
@@ -133,9 +164,7 @@ export component DriveBarPanel inherits Panel {
                 ? clamp(item.potential-ratio / item.ratio, 0, max(0, 1.0 - saved-w))
                 : clamp(item.potential-ratio, 0, max(0, total-w - saved-w));
             property <color> drive-color: root.selected-drive == item.name ? Theme.accent
-                : item.accent-kind == 1 ? Theme.accent
-                : item.accent-kind == 2 ? Theme.cyan
-                : item.saving > 0.001 ? Theme.positive
+                : item.saving > 0.001 ? Theme.accent
                 : Theme.subtle;
 
             Label {
@@ -196,9 +225,9 @@ export component DriveBarPanel inherits Panel {
                     background: drive-color;
                     animate width { duration: root.still ? 0ms : 300ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
                 }
-                // Hatched purple potential segment immediately after saved
+                // Hatched purple potential segment immediately after saved (never overlaps min 4px saved bar)
                 if pot-w > 0.002: Rectangle {
-                    x: parent.width * saved-w * root.reveal-stats;
+                    x: saved-w > 0.002 ? max(4px, parent.width * saved-w * root.reveal-stats) : 0px;
                     width: max(4px, parent.width * pot-w * root.reveal-stats);
                     height: parent.height;
                     background: @linear-gradient(135deg,
@@ -209,6 +238,16 @@ export component DriveBarPanel inherits Panel {
                         Theme.purple 68%, Theme.purple 86%,
                         Theme.purple-bg 86%, Theme.purple-bg 100%);
                     animate x, width { duration: root.still ? 0ms : 300ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+                }
+            }
+
+            accessible-role: button;
+            accessible-label: item.name + " " + item.size;
+            accessible-action-default => {
+                if root.selected-drive == item.name {
+                    root.reset-drive();
+                } else {
+                    root.select-drive(item.name);
                 }
             }
 

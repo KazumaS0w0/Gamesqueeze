@@ -2,7 +2,7 @@
 ; Default install location: C:\Program Files\GameSqueeze
 
 #define MyAppName "GameSqueeze"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "KazumaS0w0"
 #define MyAppURL "https://github.com/KazumaS0w0/Gamesqueeze"
 #define MyAppExeName "gamesqueeze.exe"
@@ -30,7 +30,7 @@ UninstallDisplayName={#MyAppName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-AppMutex=Local\GameSqueeze.Show.v1
+AppMutex=Local\GameSqueeze.Mutex.v1
 CloseApplications=yes
 RestartApplications=yes
 VersionInfoVersion={#MyAppVersion}.0

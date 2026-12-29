@@ -57,6 +57,11 @@ pub fn check_conditions(rule: &ScheduleRule, c: Conditions) -> Result<(), &'stat
     Ok(())
 }
 
+fn idle_elapsed_ms(now: u32, last_input: u32) -> u32 {
+    let diff = now.wrapping_sub(last_input) as i32;
+    if diff < 0 { 0 } else { diff as u32 }
+}
+
 pub fn probe_windows_conditions(
     game_running: Option<bool>,
     patching: bool,
@@ -86,7 +91,7 @@ pub fn probe_windows_conditions(
     };
     let idle = if unsafe { GetLastInputInfo(&mut lii) } != 0 {
         let now = unsafe { GetTickCount() };
-        let idle_ms = now.wrapping_sub(lii.dwTime);
+        let idle_ms = idle_elapsed_ms(now, lii.dwTime);
         Some(idle_ms >= 5 * 60 * 1000)
     } else {
         None
@@ -186,6 +191,7 @@ pub fn load_rule(db: &rusqlite::Connection) -> ScheduleRule {
 
 pub fn save_rule(db: &rusqlite::Connection, rule: &ScheduleRule) -> rusqlite::Result<()> {
     let approved = serde_json::to_string(&rule.approved_games).unwrap_or_else(|_| "[]".into());
+    let tx = db.unchecked_transaction()?;
     for (k, v) in [
         (
             "schedule_enabled",
@@ -203,11 +209,12 @@ pub fn save_rule(db: &rusqlite::Connection, rule: &ScheduleRule) -> rusqlite::Re
         ),
         ("schedule_approved", approved),
     ] {
-        db.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
             rusqlite::params![k, v],
         )?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -341,5 +348,16 @@ mod tests {
         assert_eq!(r1.approved_games, vec!["vol:1"]);
         let r2 = toggle_approved(&db, "vol:1").unwrap();
         assert!(r2.approved_games.is_empty());
+    }
+
+    #[test]
+    fn idle_elapsed_handles_clock_skew_and_wraparound() {
+        assert_eq!(idle_elapsed_ms(10_000, 4_000), 6_000);
+        // Fresh input timestamp slightly ahead of GetTickCount must clamp to 0, not ~49.7 days
+        assert_eq!(idle_elapsed_ms(10_000, 10_016), 0);
+        // Genuine 32-bit GetTickCount wraparound after 49.7 days
+        assert_eq!(idle_elapsed_ms(1_000, u32::MAX - 5_000), 6_001);
+        // Clock skew straddling 32-bit wraparound boundary
+        assert_eq!(idle_elapsed_ms(u32::MAX - 5, 10), 0);
     }
 }

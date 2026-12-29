@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static ENGLISH_LOCALE: AtomicBool = AtomicBool::new(false);
@@ -19,20 +18,22 @@ pub fn saved(logical: u64, allocated: Option<u64>, wof_file: bool) -> Option<u64
 }
 
 pub fn iec(n: u128) -> String {
-    let mut v = n as f64;
-    for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB"] {
-        if v < 1024.0 {
-            return if unit == "B" {
-                format!("{n} B")
-            } else if ENGLISH_LOCALE.load(Ordering::Acquire) {
-                format!("{v:.1} {unit}")
-            } else {
-                format!("{v:.1} {unit}").replace('.', ",")
-            };
-        }
-        v /= 1024.0;
+    if n < 1024 {
+        return format!("{n} B");
     }
-    format!("{n} B")
+    const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    let mut v = n as f64 / 1024.0;
+    let mut idx = 0usize;
+    while idx + 1 < UNITS.len() && v >= 1023.95 {
+        v /= 1024.0;
+        idx += 1;
+    }
+    let s = format!("{v:.1} {}", UNITS[idx]);
+    if ENGLISH_LOCALE.load(Ordering::Acquire) {
+        s
+    } else {
+        s.replace('.', ",")
+    }
 }
 
 pub fn iec_opt(n: Option<u128>) -> String {
@@ -52,7 +53,6 @@ pub struct ScopeSummary {
     pub total_saved: u128,
     pub active_count: usize,
     pub offline_count: usize,
-    pub per_drive: BTreeMap<String, u128>,
 }
 
 pub fn aggregate_scope(items: &[ScopeItem], drive_filter: Option<&str>) -> ScopeSummary {
@@ -71,7 +71,6 @@ pub fn aggregate_scope(items: &[ScopeItem], drive_filter: Option<&str>) -> Scope
         }
         summary.active_count += 1;
         summary.total_saved = summary.total_saved.saturating_add(item.saved);
-        *summary.per_drive.entry(item.drive.clone()).or_default() += item.saved;
     }
     summary
 }
@@ -140,6 +139,8 @@ mod tests {
         assert_eq!(iec(1536), "1,5 KiB");
         assert_eq!(iec(0), "0 B");
         assert_eq!(iec(1610612736), "1,5 GiB");
+        assert_eq!(iec(1_048_575), "1,0 MiB");
+        assert_eq!(iec(1u128 << 60), "1,0 EiB");
     }
 
     #[test]

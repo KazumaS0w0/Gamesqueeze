@@ -1,6 +1,7 @@
 use crate::recommend::Measurement;
 use std::{io, path::Path};
 pub const MODES: [&str; 4] = ["XPRESS4K", "LZX", "XPRESS8K", "XPRESS16K"];
+pub const BENCHMARK_MODES: [&str; 4] = ["LZX", "XPRESS16K", "XPRESS8K", "XPRESS4K"];
 pub const ESTIMATE_SAMPLE_BYTES: usize = 256 * 1024;
 #[test]
 #[ignore = "requires local NTFS"]
@@ -59,7 +60,7 @@ pub(crate) fn probe(p: &Path) -> io::Result<Option<&'static str>> {
         .ok_or(io::Error::other("Unknown method"))
 }
 
-fn probe_handle(
+pub(crate) fn probe_handle(
     handle: windows_sys::Win32::Foundation::HANDLE,
 ) -> io::Result<Option<&'static str>> {
     use windows_sys::Win32::{
@@ -122,7 +123,9 @@ fn probe_handle(
         .ok_or_else(|| io::Error::other("Unknown method"))
 }
 
-fn compressed_size_handle(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+pub(crate) fn compressed_size_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<u64> {
     let mut info = FILE_COMPRESSION_INFO::default();
     let ok = unsafe {
         GetFileInformationByHandleEx(
@@ -152,6 +155,9 @@ pub(crate) fn probe_and_alloc(p: &Path) -> io::Result<Option<(&'static str, Opti
             Ok(Some((method, alloc)))
         }
         Ok(None) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::Other && e.to_string().starts_with("provider ") => {
+            Err(e)
+        }
         Err(_) => {
             drop(handle);
             match probe(p)? {
@@ -234,6 +240,7 @@ pub fn benchmark(src: &Path) -> io::Result<Vec<Measurement>> {
     samples_cancellable(src, &MODES, &std::sync::atomic::AtomicBool::new(false))
 }
 
+#[cfg(test)]
 pub fn benchmark_cancellable(
     src: &Path,
     cancel: &std::sync::atomic::AtomicBool,
@@ -245,7 +252,7 @@ pub fn samples(src: &Path, modes: &[&'static str]) -> io::Result<Vec<Measurement
     samples_cancellable(src, modes, &std::sync::atomic::AtomicBool::new(false))
 }
 
-pub fn samples_cancellable(
+fn samples_cancellable(
     src: &Path,
     modes: &[&'static str],
     cancel: &std::sync::atomic::AtomicBool,
@@ -256,23 +263,89 @@ pub fn samples_cancellable(
     res
 }
 
-/// Fast scratch estimation using a caller-owned shared TempDir, 256 KiB slice, and
-/// single-handle `WofSetFileDataLocation` + `FileCompressionInfo` (no compact.exe spawn,
-/// no redundant path-based `probe` or `GetCompressedFileSizeW` opens).
-pub fn samples_for_estimate(
+/// Read a chunk-aligned multi-offset composite sample from `src` (256 KiB slices = 8 × 32 KiB LZX chunks).
+/// - Files >= 16 MiB: 4 evenly distributed slices (15%, 38%, 62%, 85%) -> 1 MiB composite.
+/// - Files 2..16 MiB: 2 slices (25%, 75%) -> 512 KiB composite.
+/// - Files 256 KiB..2 MiB: 1 midpoint slice -> 256 KiB.
+pub fn read_composite_sample(src: &Path, max_slices: usize) -> io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let slice_len = ESTIMATE_SAMPLE_BYTES as u64;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(src)?;
+    let m = f.metadata()?;
+    if !m.is_file()
+        || m.len() < slice_len
+        || m.file_attributes()
+            & (FILE_ATTRIBUTE_REPARSE_POINT
+                | FILE_ATTRIBUTE_ENCRYPTED
+                | FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_SYSTEM
+                | FILE_ATTRIBUTE_HIDDEN)
+            != 0
+    {
+        return Err(io::Error::other("Pilih file data biasa minimal 256 KiB"));
+    }
+    let len = m.len();
+    let span = len.saturating_sub(slice_len);
+    let max_s = max_slices.clamp(1, 4);
+    let fracs: &[u64] = if max_s >= 4 && len >= (16 << 20) {
+        &[15, 38, 62, 85]
+    } else if max_s >= 2 && len >= (2 << 20) {
+        &[25, 75]
+    } else {
+        &[50]
+    };
+    let mut out = Vec::with_capacity(fracs.len() * ESTIMATE_SAMPLE_BYTES);
+    let mut chunk = vec![0u8; ESTIMATE_SAMPLE_BYTES];
+    for &pct in fracs {
+        let raw_off = (span.saturating_mul(pct) / 100).min(span);
+        let aligned = (raw_off & !4095).min(span);
+        f.seek(SeekFrom::Start(aligned))?;
+        f.read_exact(&mut chunk)?;
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Measure a single compression mode on a multi-offset composite sample of `src`
+/// using a caller-owned shared scratch directory. Returns `(sample_before, sample_after)`.
+pub fn measure_estimate_sample(
     src: &Path,
-    modes: &[&'static str],
+    mode: &'static str,
     cancel: &std::sync::atomic::AtomicBool,
     scratch_root: &Path,
+) -> io::Result<(u64, u64)> {
+    use std::sync::atomic::Ordering;
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::Error::other("Uji dibatalkan"));
+    }
+    let data = read_composite_sample(src, 4)?;
+    let measured = compress_buffer_in_dir(&data, &[mode], cancel, scratch_root, false, |_, _| {})?;
+    let m = measured
+        .first()
+        .ok_or_else(|| io::Error::other("Pengukuran sampel kosong"))?;
+    Ok((data.len() as u64, u64::from(m.size)))
+}
+
+/// Benchmark a composite byte buffer across all 4 WOF modes in logical display order
+/// (`LZX`, `XPRESS16K`, `XPRESS8K`, `XPRESS4K`) with full read-back verification.
+pub fn benchmark_buffer_cancellable(
+    data: &[u8],
+    cancel: &std::sync::atomic::AtomicBool,
+    on_step: impl FnMut(usize, &'static str),
 ) -> io::Result<Vec<Measurement>> {
-    samples_in_dir(
-        src,
-        modes,
-        cancel,
-        scratch_root,
-        false,
-        ESTIMATE_SAMPLE_BYTES,
-    )
+    if data.len() < ESTIMATE_SAMPLE_BYTES {
+        return Err(io::Error::other(
+            "Sampel pengujian terlalu kecil (<256 KiB)",
+        ));
+    }
+    let d = scratch_dir()?;
+    let res = compress_buffer_in_dir(data, &BENCHMARK_MODES, cancel, d.path(), true, on_step);
+    let _ = d.close();
+    res
 }
 
 fn samples_in_dir(
@@ -284,10 +357,7 @@ fn samples_in_dir(
     sample_bytes: usize,
 ) -> io::Result<Vec<Measurement>> {
     use std::io::{Read, Seek, SeekFrom};
-    use std::os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    };
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::sync::atomic::Ordering;
     if cancel.load(Ordering::Acquire) {
         return Err(io::Error::other("Uji dibatalkan"));
@@ -313,15 +383,40 @@ fn samples_in_dir(
     f.seek(SeekFrom::Start((m.len() - min_len) / 2))?;
     let mut data = vec![0; sample_bytes];
     f.read_exact(&mut data)?;
-    let mut results = vec![];
-    for &mode in modes {
+    compress_buffer_in_dir(
+        &data,
+        modes,
+        cancel,
+        scratch_root,
+        verify_content,
+        |_, _| {},
+    )
+}
+
+fn compress_buffer_in_dir(
+    data: &[u8],
+    modes: &[&'static str],
+    cancel: &std::sync::atomic::AtomicBool,
+    scratch_root: &Path,
+    verify_content: bool,
+    mut on_step: impl FnMut(usize, &'static str),
+) -> io::Result<Vec<Measurement>> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let sample_bytes = data.len();
+    let mut results = Vec::with_capacity(modes.len());
+    for (idx, &mode) in modes.iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
             return Err(io::Error::other(
                 "Uji dibatalkan; salinan sementara dibersihkan",
             ));
         }
-        let file = scratch_root.join(format!("{mode}.bin"));
-        std::fs::write(&file, &data)?;
+        on_step(idx, mode);
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file = scratch_root.join(format!("{mode}-{pid}-{seq}.bin"));
+        std::fs::write(&file, data)?;
         let start = std::time::Instant::now();
         let handle = std::fs::File::options()
             .read(true)
@@ -340,41 +435,41 @@ fn samples_in_dir(
                             "Metode atau isi salinan tidak terverifikasi",
                         ));
                     }
-                    let measured = unsafe {
-                        GetCompressedFileSizeW(wide(&file).as_ptr(), std::ptr::null_mut())
-                    };
-                    if measured == 0 || measured == u32::MAX {
+                    let Some(measured) = allocation(&file)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&v| v > 0)
+                    else {
                         let _ = std::fs::remove_file(&file);
-                        return Err(io::Error::other(format!("Ukuran tidak valid: {measured}")));
-                    }
+                        return Err(io::Error::other("Ukuran tidak valid"));
+                    };
                     measured
                 } else {
                     let measured = compressed_size_handle(handle.as_raw_handle())
-                        .and_then(|v| u32::try_from(v).ok());
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&v| v > 0);
                     drop(handle);
                     match measured {
-                        Some(v) if v > 0 && v != u32::MAX => v,
-                        _ => {
-                            let fallback = unsafe {
-                                GetCompressedFileSizeW(wide(&file).as_ptr(), std::ptr::null_mut())
-                            };
-                            if fallback == 0 || fallback == u32::MAX {
+                        Some(v) => v,
+                        None => {
+                            let Some(fallback) = allocation(&file)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .filter(|&v| v > 0)
+                            else {
                                 let _ = std::fs::remove_file(&file);
-                                return Err(io::Error::other(format!(
-                                    "Ukuran tidak valid: {fallback}"
-                                )));
-                            }
+                                return Err(io::Error::other("Ukuran tidak valid"));
+                            };
                             fallback
                         }
                     }
                 }
             }
             Err(e) => {
-                let is_plain = matches!(probe_handle(handle.as_raw_handle()), Ok(None));
+                let is_plain = crate::engine::is_wof_not_beneficial(&e)
+                    && matches!(probe_handle(handle.as_raw_handle()), Ok(None));
                 drop(handle);
                 if is_plain {
                     // WOF rejected compression as not beneficial (incompressible asset): 0% savings.
-                    sample_bytes as u32
+                    u32::try_from(sample_bytes).unwrap_or(u32::MAX)
                 } else {
                     let _ = std::fs::remove_file(&file);
                     return Err(e);
@@ -385,6 +480,58 @@ fn samples_in_dir(
         results.push(Measurement { mode, size, micros });
     }
     Ok(results)
+}
+
+#[test]
+fn only_wof_not_beneficial_errors_count_as_incompressible() {
+    assert!(crate::engine::is_wof_not_beneficial(&io::Error::new(
+        io::ErrorKind::Unsupported,
+        "WOF_NOT_BENEFICIAL"
+    )));
+    assert!(!crate::engine::is_wof_not_beneficial(&io::Error::new(
+        io::ErrorKind::Unsupported,
+        "filesystem does not support WOF"
+    )));
+    assert!(!crate::engine::is_wof_not_beneficial(&io::Error::other(
+        "WOF device I/O failed"
+    )));
+}
+
+#[test]
+fn composite_sample_reads_multiple_offsets() {
+    let t = tempfile::tempdir().unwrap();
+    // 18 MiB file with 4 distinct byte bands so we verify all 4 offsets are sampled
+    let p_big = t.path().join("big.pak");
+    let mut big = vec![0u8; 18 << 20];
+    big[..(4 << 20)].fill(11);
+    big[(4 << 20)..(9 << 20)].fill(22);
+    big[(9 << 20)..(14 << 20)].fill(33);
+    big[(14 << 20)..].fill(44);
+    std::fs::write(&p_big, &big).unwrap();
+    let buf4 = read_composite_sample(&p_big, 4).unwrap();
+    assert_eq!(buf4.len(), 4 * ESTIMATE_SAMPLE_BYTES);
+    assert_eq!(buf4[0], 11);
+    assert_eq!(buf4[ESTIMATE_SAMPLE_BYTES], 22);
+    assert_eq!(buf4[2 * ESTIMATE_SAMPLE_BYTES], 33);
+    assert_eq!(buf4[3 * ESTIMATE_SAMPLE_BYTES], 44);
+
+    // 3 MiB file -> 2 slices (512 KiB)
+    let p_mid = t.path().join("mid.pak");
+    let mut mid = vec![0u8; 3 << 20];
+    mid[..(1536 << 10)].fill(55);
+    mid[(1536 << 10)..].fill(66);
+    std::fs::write(&p_mid, &mid).unwrap();
+    let buf2 = read_composite_sample(&p_mid, 4).unwrap();
+    assert_eq!(buf2.len(), 2 * ESTIMATE_SAMPLE_BYTES);
+    assert_eq!(buf2[0], 55);
+    assert_eq!(buf2[ESTIMATE_SAMPLE_BYTES], 66);
+
+    // 512 KiB file -> 1 slice (256 KiB)
+    let p_small = t.path().join("small.pak");
+    std::fs::write(&p_small, vec![77u8; 512 << 10]).unwrap();
+    let buf1 = read_composite_sample(&p_small, 4).unwrap();
+    assert_eq!(buf1.len(), ESTIMATE_SAMPLE_BYTES);
+    assert_eq!(buf1[0], 77);
 }
 
 #[test]

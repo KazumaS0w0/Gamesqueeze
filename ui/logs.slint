@@ -247,7 +247,7 @@ export component LogsView inherits Rectangle {
             }
         }
 
-        ListView {
+        if root.logs.length > 0: ListView {
             x: 8px;
             y: 38px;
             width: parent.width - 16px;

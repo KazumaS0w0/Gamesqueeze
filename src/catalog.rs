@@ -139,11 +139,6 @@ pub(crate) fn dir_volume_and_id(path: &Path) -> Option<(u32, String)> {
     ))
 }
 
-#[allow(dead_code)]
-pub fn dir_identity(path: &Path) -> Option<String> {
-    dir_volume_and_id(path).map(|(_, id)| id)
-}
-
 fn format_fid(vol_serial: u32, file_id: i64) -> String {
     let raw = file_id as u64;
     let hi = (raw >> 32) as u32;
@@ -350,7 +345,7 @@ pub fn inspect(path: &Path) -> Game {
     inspect_with_exclusions(path, &[])
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn inspect_with_exclusions(path: &Path, excluded: &[String]) -> Game {
     inspect_with_cache(path, excluded, None, None, None, "LZX", false, 1, None).game
 }
@@ -874,6 +869,46 @@ fn process_dir_entries(
     }
 }
 
+fn compute_stale_cache_fids(
+    incomplete: bool,
+    wof_cache: Option<&HashMap<i64, crate::store::WofCacheEntry>>,
+    seen_cache_fids: &[i64],
+) -> Vec<i64> {
+    let mut stale_fids = Vec::new();
+    if !incomplete
+        && let Some(prev) = wof_cache
+        && !prev.is_empty()
+    {
+        let seen_set: HashSet<i64> = seen_cache_fids.iter().copied().collect();
+        for &fid in prev.keys() {
+            if !seen_set.contains(&fid) {
+                stale_fids.push(fid);
+            }
+        }
+    }
+    stale_fids
+}
+
+fn compute_stale_skipped_fids(
+    incomplete: bool,
+    wof_skipped: Option<&HashMap<(u32, i64), crate::store::WofSkippedEntry>>,
+    seen_skipped_fids: &[String],
+) -> Vec<String> {
+    let mut stale_skipped_fids = Vec::new();
+    if !incomplete
+        && let Some(prev) = wof_skipped
+        && !prev.is_empty()
+    {
+        let seen_set: HashSet<&str> = seen_skipped_fids.iter().map(String::as_str).collect();
+        for entry in prev.values() {
+            if !seen_set.contains(entry.fid.as_str()) {
+                stale_skipped_fids.push(entry.fid.clone());
+            }
+        }
+    }
+    stale_skipped_fids
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn inspect_with_cache(
     path: &Path,
@@ -969,126 +1004,141 @@ pub(crate) fn inspect_with_cache(
     }
 
     // Intra-game parallel subtree walk on SSD when a game has plenty of remaining subdirectories.
-    if use_parallel_ssd && !queue.is_empty() && !cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-        struct SharedQueue {
-            q: VecDeque<(PathBuf, PathBuf, bool)>,
-            active: usize,
-        }
-        let sq = Mutex::new(SharedQueue {
-            q: queue,
-            active: 0,
-        });
-        let cv = Condvar::new();
-        let shared_fids = Mutex::new(seen_fids);
-        let merged = Mutex::new(acc);
+    if use_parallel_ssd && !queue.is_empty() {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            acc.incomplete = true;
+        } else {
+            struct SharedQueue {
+                q: VecDeque<(PathBuf, PathBuf, bool)>,
+                active: usize,
+            }
+            struct ActiveGuard<'a> {
+                sq: &'a Mutex<SharedQueue>,
+                cv: &'a Condvar,
+                disarmed: bool,
+            }
+            impl Drop for ActiveGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.disarmed {
+                        let mut st = self.sq.lock().unwrap_or_else(|e| e.into_inner());
+                        st.active = st.active.saturating_sub(1);
+                        self.cv.notify_all();
+                    }
+                }
+            }
+            let sq = Mutex::new(SharedQueue {
+                q: queue,
+                active: 0,
+            });
+            let cv = Condvar::new();
+            let shared_fids = Mutex::new(seen_fids);
+            let merged = Mutex::new(acc);
+            let was_cancelled = AtomicBool::new(false);
 
-        std::thread::scope(|scope| {
-            for _ in 0..intra_threads {
-                scope.spawn(|| {
-                    let mut buf = vec![0u64; 8192];
-                    let mut local = WalkAcc::default();
-                    let mut subs = Vec::new();
-                    let mut mask = Vec::new();
-                    loop {
-                        let task = {
-                            let mut st = sq.lock().unwrap();
-                            loop {
-                                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                                    return;
+            std::thread::scope(|scope| {
+                for _ in 0..intra_threads {
+                    scope.spawn(|| {
+                        let mut buf = vec![0u64; 8192];
+                        let mut local = WalkAcc::default();
+                        let mut subs = Vec::new();
+                        let mut mask = Vec::new();
+                        loop {
+                            let task = {
+                                let mut st = sq.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                                        was_cancelled.store(true, Ordering::Release);
+                                        cv.notify_all();
+                                        break None;
+                                    }
+                                    if let Some(item) = st.q.pop_front() {
+                                        st.active += 1;
+                                        break Some(item);
+                                    }
+                                    if st.active == 0 {
+                                        break None;
+                                    }
+                                    st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                                 }
-                                if let Some(item) = st.q.pop_front() {
-                                    st.active += 1;
-                                    break Some(item);
-                                }
-                                if st.active == 0 {
-                                    break None;
-                                }
-                                st = cv.wait(st).unwrap();
-                            }
-                        };
-                        let Some((dir, rel_dir, dir_excluded)) = task else {
-                            break;
-                        };
-                        local.stats.dirs += 1;
-                        if let Some(entries) =
-                            read_dir_entries(&dir, &rel_dir, &mut buf, &mut local)
-                        {
-                            // Batch FileId deduplication ONCE per directory (zero per-file lock contention).
-                            mask.clear();
-                            mask.reserve(entries.len());
+                            };
+                            let Some((dir, rel_dir, dir_excluded)) = task else {
+                                break;
+                            };
+                            let mut active_guard = ActiveGuard {
+                                sq: &sq,
+                                cv: &cv,
+                                disarmed: false,
+                            };
+                            local.stats.dirs += 1;
+                            if let Some(entries) =
+                                read_dir_entries(&dir, &rel_dir, &mut buf, &mut local)
                             {
-                                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
-                                let mut fids = shared_fids.lock().unwrap();
-                                for e in &entries {
-                                    if (e.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                                        mask.push(true);
-                                    } else {
-                                        mask.push(e.file_id == 0 || fids.insert(e.file_id));
+                                // Batch FileId deduplication ONCE per directory (zero per-file lock contention).
+                                mask.clear();
+                                mask.reserve(entries.len());
+                                {
+                                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+                                    let mut fids =
+                                        shared_fids.lock().unwrap_or_else(|e| e.into_inner());
+                                    for e in &entries {
+                                        if (e.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                                            mask.push(true);
+                                        } else {
+                                            mask.push(e.file_id == 0 || fids.insert(e.file_id));
+                                        }
                                     }
                                 }
+                                subs.clear();
+                                process_dir_entries(
+                                    &dir,
+                                    &rel_dir,
+                                    dir_excluded,
+                                    entries,
+                                    Some(&mask),
+                                    vol_serial,
+                                    excluded,
+                                    wof_cache,
+                                    wof_skipped,
+                                    skip_method,
+                                    &mut local,
+                                    &mut subs,
+                                );
                             }
-                            subs.clear();
-                            process_dir_entries(
-                                &dir,
-                                &rel_dir,
-                                dir_excluded,
-                                entries,
-                                Some(&mask),
-                                vol_serial,
-                                excluded,
-                                wof_cache,
-                                wof_skipped,
-                                skip_method,
-                                &mut local,
-                                &mut subs,
-                            );
+                            let mut st = sq.lock().unwrap_or_else(|e| e.into_inner());
+                            let added = !subs.is_empty();
+                            for sub in subs.drain(..) {
+                                st.q.push_back(sub);
+                            }
+                            st.active = st.active.saturating_sub(1);
+                            active_guard.disarmed = true;
+                            if added
+                                || (st.q.is_empty() && st.active == 0)
+                                || was_cancelled.load(Ordering::Acquire)
+                            {
+                                cv.notify_all();
+                            }
                         }
-                        let mut st = sq.lock().unwrap();
-                        let added = !subs.is_empty();
-                        for sub in subs.drain(..) {
-                            st.q.push_back(sub);
+                        if was_cancelled.load(Ordering::Acquire) {
+                            local.incomplete = true;
                         }
-                        st.active = st.active.saturating_sub(1);
-                        if added || (st.q.is_empty() && st.active == 0) {
-                            cv.notify_all();
-                        }
-                    }
-                    merged.lock().unwrap().merge(local);
-                });
-            }
-        });
-        acc = merged.into_inner().unwrap();
-    }
-
-    // Compute stale wof_cache fids ONLY when walk completed cleanly and fewer cached fids were seen.
-    let mut stale_fids = Vec::new();
-    if !acc.incomplete
-        && let Some(prev) = wof_cache
-        && !prev.is_empty()
-        && acc.seen_cache_fids.len() < prev.len()
-    {
-        let seen_set: HashSet<i64> = acc.seen_cache_fids.iter().copied().collect();
-        for &fid in prev.keys() {
-            if !seen_set.contains(&fid) {
-                stale_fids.push(fid);
+                        merged
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .merge(local);
+                    });
+                }
+            });
+            acc = merged.into_inner().unwrap_or_else(|e| e.into_inner());
+            if was_cancelled.load(Ordering::Acquire) {
+                acc.incomplete = true;
             }
         }
     }
 
-    // Compute stale wof_skipped fids ONLY when walk completed cleanly and cached entries disappeared/changed.
-    let mut stale_skipped_fids = Vec::new();
-    if !acc.incomplete
-        && let Some(prev) = wof_skipped
-        && !prev.is_empty()
-        && acc.seen_skipped_fids.len() < prev.len()
-    {
-        let seen_set: HashSet<&str> = acc.seen_skipped_fids.iter().map(String::as_str).collect();
-        for entry in prev.values() {
-            if !seen_set.contains(entry.fid.as_str()) {
-                stale_skipped_fids.push(entry.fid.clone());
-            }
-        }
-    }
+    // Compute stale wof_cache and wof_skipped fids whenever the walk completed cleanly.
+    let stale_fids = compute_stale_cache_fids(acc.incomplete, wof_cache, &acc.seen_cache_fids);
+    let stale_skipped_fids =
+        compute_stale_skipped_fids(acc.incomplete, wof_skipped, &acc.seen_skipped_fids);
 
     acc.hints.sort();
     g.size = acc.size;
@@ -1492,4 +1542,92 @@ fn wof_skipped_excludes_incompressible_until_modified() {
     assert_eq!(out2.game.candidates, 1);
     assert_eq!(out2.game.skipped_incompressible, 0);
     assert_eq!(out2.wof_skipped_delta.stale_fids, vec![fid]);
+}
+
+#[test]
+fn cancelled_walk_marks_incomplete_and_preserves_cache() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    for d in 0..6 {
+        let sub = root.join(format!("sub_{d}"));
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("asset.pak"), vec![7u8; 70_000]).unwrap();
+    }
+    let mut prev_cache = HashMap::new();
+    prev_cache.insert(
+        42_001,
+        crate::store::WofCacheEntry {
+            logical: 70_000,
+            mtime: 100,
+            ctime: 100,
+            method: Some("LZX"),
+            allocated: 30_000,
+        },
+    );
+    let mut prev_skipped = HashMap::new();
+    prev_skipped.insert(
+        (1, 42_002),
+        crate::store::WofSkippedEntry {
+            fid: "1:0:42002".into(),
+            logical: 70_000,
+            mtime: 100,
+            method: "LZX",
+            recorded_at: 1_700_000_000,
+        },
+    );
+
+    let cancel = AtomicBool::new(true);
+    for threads in [1usize, 2usize] {
+        let out = inspect_with_cache(
+            &root,
+            &[],
+            None,
+            Some(&prev_cache),
+            Some(&prev_skipped),
+            "LZX",
+            false,
+            threads,
+            Some(&cancel),
+        );
+        assert!(
+            out.game.incomplete,
+            "threads={threads} must mark incomplete"
+        );
+        assert!(out.wof_delta.stale_fids.is_empty());
+        assert!(out.wof_skipped_delta.stale_fids.is_empty());
+    }
+    assert!(compute_stale_cache_fids(true, Some(&prev_cache), &[]).is_empty());
+    assert!(compute_stale_skipped_fids(true, Some(&prev_skipped), &[]).is_empty());
+}
+
+#[test]
+fn stale_fid_pruned_when_old_file_replaced_by_new_file() {
+    // 1 old fid removed while 1 new fid is added -> seen.len() == prev.len(), old fid must still prune
+    let mut prev_cache = HashMap::new();
+    prev_cache.insert(
+        101,
+        crate::store::WofCacheEntry {
+            logical: 100_000,
+            mtime: 10,
+            ctime: 10,
+            method: Some("LZX"),
+            allocated: 50_000,
+        },
+    );
+    let stale_cache = compute_stale_cache_fids(false, Some(&prev_cache), &[202]);
+    assert_eq!(stale_cache, vec![101]);
+
+    let mut prev_skipped = HashMap::new();
+    prev_skipped.insert(
+        (1, 101),
+        crate::store::WofSkippedEntry {
+            fid: "1:0:101".into(),
+            logical: 100_000,
+            mtime: 10,
+            method: "LZX",
+            recorded_at: 1_700_000_000,
+        },
+    );
+    let stale_skip = compute_stale_skipped_fids(false, Some(&prev_skipped), &["1:0:202".into()]);
+    assert_eq!(stale_skip, vec!["1:0:101".to_owned()]);
 }

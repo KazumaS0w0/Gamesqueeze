@@ -1,8 +1,12 @@
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
+
+fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 // Only the order of pending slots is shared. The worker exclusively owns the plans.
 struct Slots {
@@ -12,7 +16,7 @@ struct Slots {
 pub struct Order(Arc<Mutex<Slots>>);
 impl Order {
     pub fn shift(&self, index: usize, delta: i32) -> bool {
-        let mut slots = self.0.lock().unwrap();
+        let mut slots = lock_unpoison(&self.0);
         let Some(to) = index.checked_add_signed(delta as isize) else {
             return false;
         };
@@ -36,7 +40,7 @@ pub fn schedule<T>(items: Vec<T>) -> (Order, impl Iterator<Item = T> + use<T>) {
     (
         Order(slots.clone()),
         std::iter::from_fn(move || {
-            let mut slots = slots.lock().unwrap();
+            let mut slots = lock_unpoison(&slots);
             let id = *slots.ids.get(slots.claimed)?;
             slots.claimed += 1;
             items[id].take()
@@ -99,7 +103,7 @@ impl LiveQueue {
     }
 
     pub fn enqueue(&self, job: LiveJob) -> bool {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = lock_unpoison(&self.0);
         if inner.items.iter().any(|j| {
             j.game_id == job.game_id
                 && !matches!(j.state, LiveJobState::Done | LiveJobState::Failed)
@@ -119,7 +123,7 @@ impl LiveQueue {
     }
 
     pub fn remove_waiting(&self, game_id: &str) -> bool {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = lock_unpoison(&self.0);
         if let Some(pos) = inner.items.iter().position(|j| {
             j.game_id == game_id
                 && matches!(j.state, LiveJobState::Pending | LiveJobState::Deferred)
@@ -132,7 +136,7 @@ impl LiveQueue {
     }
 
     pub fn is_active(&self, game_id: &str) -> bool {
-        let inner = self.0.lock().unwrap();
+        let inner = lock_unpoison(&self.0);
         inner.items.iter().any(|j| {
             j.game_id == game_id
                 && matches!(j.state, LiveJobState::Preparing | LiveJobState::Running)
@@ -140,7 +144,7 @@ impl LiveQueue {
     }
 
     pub fn can_shift(&self, index: usize, delta: i32) -> bool {
-        let inner = self.0.lock().unwrap();
+        let inner = lock_unpoison(&self.0);
         let Some(to) = index.checked_add_signed(delta as isize) else {
             return false;
         };
@@ -153,7 +157,7 @@ impl LiveQueue {
     }
 
     pub fn shift(&self, index: usize, delta: i32) -> bool {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = lock_unpoison(&self.0);
         let Some(to) = index.checked_add_signed(delta as isize) else {
             return false;
         };
@@ -173,7 +177,7 @@ impl LiveQueue {
     /// runnable job. Jobs on busy HDDs (or busy SSDs when `defer_ssd` is enabled) are automatically
     /// marked `Deferred` so jobs on other physical drives run immediately without waiting.
     pub fn next_runnable(&self, busy_disks: &HashSet<String>, defer_ssd: bool) -> Option<LiveJob> {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = lock_unpoison(&self.0);
         let disk_blocked = |j: &LiveJob| -> bool {
             !j.disk_key.is_empty() && busy_disks.contains(&j.disk_key) && (j.is_hdd || defer_ssd)
         };
@@ -205,14 +209,14 @@ impl LiveQueue {
     }
 
     pub fn mark_running(&self, game_id: &str) {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = lock_unpoison(&self.0);
         if let Some(j) = inner.items.iter_mut().find(|j| j.game_id == game_id) {
             j.state = LiveJobState::Running;
         }
     }
 
     pub fn update_progress(&self, game_id: &str, progress: f32, note: String) {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = lock_unpoison(&self.0);
         if let Some(j) = inner.items.iter_mut().find(|j| j.game_id == game_id) {
             j.progress = progress.clamp(0.0, 1.0);
             j.note = note;
@@ -220,7 +224,7 @@ impl LiveQueue {
     }
 
     pub fn defer_job(&self, game_id: &str, reason: String) {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = lock_unpoison(&self.0);
         if let Some(j) = inner.items.iter_mut().find(|j| j.game_id == game_id) {
             j.state = LiveJobState::Deferred;
             j.progress = 0.0;
@@ -229,7 +233,7 @@ impl LiveQueue {
     }
 
     pub fn mark_done(&self, game_id: &str, summary: String) {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = lock_unpoison(&self.0);
         if let Some(pos) = inner.items.iter().position(|j| j.game_id == game_id) {
             let mut item = inner.items.remove(pos);
             item.state = LiveJobState::Done;
@@ -240,7 +244,7 @@ impl LiveQueue {
     }
 
     pub fn mark_failed(&self, game_id: &str, reason: String) {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = lock_unpoison(&self.0);
         if let Some(pos) = inner.items.iter().position(|j| j.game_id == game_id) {
             let mut item = inner.items.remove(pos);
             item.state = LiveJobState::Failed;
@@ -250,7 +254,7 @@ impl LiveQueue {
     }
 
     pub fn clear_finished(&self) -> usize {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = lock_unpoison(&self.0);
         let before = inner.items.len();
         inner
             .items
@@ -258,14 +262,14 @@ impl LiveQueue {
         before - inner.items.len()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn finish_job(&self, game_id: &str) {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = lock_unpoison(&self.0);
         inner.items.retain(|j| j.game_id != game_id);
     }
 
     pub fn clear_waiting(&self) {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = lock_unpoison(&self.0);
         inner.items.retain(|j| {
             matches!(
                 j.state,
@@ -278,9 +282,7 @@ impl LiveQueue {
     }
 
     pub fn active_count(&self) -> usize {
-        self.0
-            .lock()
-            .unwrap()
+        lock_unpoison(&self.0)
             .items
             .iter()
             .filter(|j| !matches!(j.state, LiveJobState::Done | LiveJobState::Failed))
@@ -288,9 +290,7 @@ impl LiveQueue {
     }
 
     pub fn finished_count(&self) -> usize {
-        self.0
-            .lock()
-            .unwrap()
+        lock_unpoison(&self.0)
             .items
             .iter()
             .filter(|j| matches!(j.state, LiveJobState::Done | LiveJobState::Failed))
@@ -298,21 +298,14 @@ impl LiveQueue {
     }
 
     pub fn has_deferred(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap()
+        lock_unpoison(&self.0)
             .items
             .iter()
             .any(|j| j.state == LiveJobState::Deferred)
     }
 
-    #[allow(dead_code)]
-    pub fn is_empty(&self) -> bool {
-        self.0.lock().unwrap().items.is_empty()
-    }
-
     pub fn snapshot(&self) -> Vec<LiveJob> {
-        self.0.lock().unwrap().items.clone()
+        lock_unpoison(&self.0).items.clone()
     }
 }
 

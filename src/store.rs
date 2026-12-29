@@ -200,92 +200,152 @@ CREATE TABLE IF NOT EXISTS icon_cache(
 );
 PRAGMA user_version=5;";
 
-pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
+const V6_SCHEMA_SQL: &str = "
+CREATE TABLE games_v6(
+    id TEXT PRIMARY KEY,
+    root BLOB NOT NULL,
+    title TEXT NOT NULL,
+    aliases TEXT NOT NULL,
+    build TEXT,
+    baseline_build TEXT,
+    generation INTEGER NOT NULL DEFAULT 0,
+    scanned INTEGER,
+    status TEXT NOT NULL
+);
+INSERT INTO games_v6(id,root,title,aliases,build,baseline_build,generation,scanned,status)
+    SELECT id,root,title,aliases,build,baseline_build,generation,scanned,status FROM games;
+DROP TABLE games;
+ALTER TABLE games_v6 RENAME TO games;
+CREATE INDEX IF NOT EXISTS games_root ON games(root);
+CREATE INDEX IF NOT EXISTS jobs_game_id ON jobs(game, id DESC);
+CREATE INDEX IF NOT EXISTS files_game_rel ON files(game, rel);
+CREATE INDEX IF NOT EXISTS jobs_drive_date ON jobs(drive_label, ended, started);
+CREATE INDEX IF NOT EXISTS events_job_state ON events(job, state);
+PRAGMA user_version=6;";
+
+const DB_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5000);
+
+fn configure_connection(db: &Connection) -> rusqlite::Result<()> {
+    db.busy_timeout(DB_BUSY_TIMEOUT)?;
     db.execute_batch("PRAGMA foreign_keys=ON")?;
-    let _ = db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
-    let tx = db.transaction()?;
-    let ver = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-    match ver {
-        0 => {
-            tx.execute_batch(include_str!("schema.sql"))?;
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS ds_evidence(
-                    game TEXT PRIMARY KEY REFERENCES games(id),
-                    generation INTEGER NOT NULL,
-                    complete INTEGER NOT NULL,
-                    checked_at INTEGER NOT NULL,
-                    files_json TEXT NOT NULL
-                 );",
-            )?;
-            tx.execute_batch(V3_SCHEMA_SQL)?;
-            tx.execute_batch(V4_SCHEMA_SQL)?;
-            tx.execute_batch(V5_SCHEMA_SQL)?;
-            crate::applog::ok(
-                crate::applog::Category::Storage,
-                Some("SQLite"),
-                "Basis data baru dibuat (skema v5, mode WAL)",
-                None,
-            );
-        }
-        1 => {
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS ds_evidence(
-                    game TEXT PRIMARY KEY REFERENCES games(id),
-                    generation INTEGER NOT NULL,
-                    complete INTEGER NOT NULL,
-                    checked_at INTEGER NOT NULL,
-                    files_json TEXT NOT NULL
-                 );",
-            )?;
-            tx.execute_batch(V3_SCHEMA_SQL)?;
-            tx.execute_batch(V4_SCHEMA_SQL)?;
-            tx.execute_batch(V5_SCHEMA_SQL)?;
-            crate::applog::ok(
-                crate::applog::Category::Storage,
-                Some("SQLite"),
-                "Migrasi skema basis data v1 → v5 selesai",
-                None,
-            );
-        }
-        2 => {
-            tx.execute_batch(V3_SCHEMA_SQL)?;
-            tx.execute_batch(V4_SCHEMA_SQL)?;
-            tx.execute_batch(V5_SCHEMA_SQL)?;
-            crate::applog::ok(
-                crate::applog::Category::Storage,
-                Some("SQLite"),
-                "Migrasi skema basis data v2 → v5 selesai (wof_cache + game_cache + wof_skipped + icon_cache)",
-                None,
-            );
-        }
-        3 => {
-            tx.execute_batch(V4_SCHEMA_SQL)?;
-            tx.execute_batch(V5_SCHEMA_SQL)?;
-            crate::applog::ok(
-                crate::applog::Category::Storage,
-                Some("SQLite"),
-                "Migrasi skema basis data v3 → v5 selesai (wof_skipped + icon_cache)",
-                None,
-            );
-        }
-        4 => {
-            tx.execute_batch(V5_SCHEMA_SQL)?;
-            crate::applog::ok(
-                crate::applog::Category::Storage,
-                Some("SQLite"),
-                "Migrasi skema basis data v4 → v5 selesai (icon_cache + metadata ikon)",
-                None,
-            );
-        }
-        5 => (),
-        _ => return Err(rusqlite::Error::InvalidQuery),
+    let _ = db.execute_batch("PRAGMA journal_mode=WAL;");
+    let _ = db.execute_batch("PRAGMA synchronous=NORMAL;");
+    Ok(())
+}
+
+pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
+    configure_connection(db)?;
+    let initial_ver = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+    if initial_ver == 6 {
+        return Ok(());
     }
-    tx.commit()
+    if !(0..=5).contains(&initial_ver) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    // Rebuilding `games` (v6) to drop the UNIQUE constraint on `root` requires
+    // disabling foreign_keys outside the transaction per SQLite ALTER TABLE protocol.
+    db.execute_batch("PRAGMA foreign_keys=OFF")?;
+    let res = (|| -> rusqlite::Result<()> {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ver = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+        match ver {
+            0 => {
+                tx.execute_batch(include_str!("schema.sql"))?;
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS ds_evidence(
+                        game TEXT PRIMARY KEY REFERENCES games(id),
+                        generation INTEGER NOT NULL,
+                        complete INTEGER NOT NULL,
+                        checked_at INTEGER NOT NULL,
+                        files_json TEXT NOT NULL
+                     );",
+                )?;
+                tx.execute_batch(V3_SCHEMA_SQL)?;
+                tx.execute_batch(V4_SCHEMA_SQL)?;
+                tx.execute_batch(V5_SCHEMA_SQL)?;
+                tx.execute_batch(V6_SCHEMA_SQL)?;
+                crate::applog::ok(
+                    crate::applog::Category::Storage,
+                    Some("SQLite"),
+                    "Basis data baru dibuat (skema v6, mode WAL)",
+                    None,
+                );
+            }
+            1 => {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS ds_evidence(
+                        game TEXT PRIMARY KEY REFERENCES games(id),
+                        generation INTEGER NOT NULL,
+                        complete INTEGER NOT NULL,
+                        checked_at INTEGER NOT NULL,
+                        files_json TEXT NOT NULL
+                     );",
+                )?;
+                tx.execute_batch(V3_SCHEMA_SQL)?;
+                tx.execute_batch(V4_SCHEMA_SQL)?;
+                tx.execute_batch(V5_SCHEMA_SQL)?;
+                tx.execute_batch(V6_SCHEMA_SQL)?;
+                crate::applog::ok(
+                    crate::applog::Category::Storage,
+                    Some("SQLite"),
+                    "Migrasi skema basis data v1 → v6 selesai",
+                    None,
+                );
+            }
+            2 => {
+                tx.execute_batch(V3_SCHEMA_SQL)?;
+                tx.execute_batch(V4_SCHEMA_SQL)?;
+                tx.execute_batch(V5_SCHEMA_SQL)?;
+                tx.execute_batch(V6_SCHEMA_SQL)?;
+                crate::applog::ok(
+                    crate::applog::Category::Storage,
+                    Some("SQLite"),
+                    "Migrasi skema basis data v2 → v6 selesai",
+                    None,
+                );
+            }
+            3 => {
+                tx.execute_batch(V4_SCHEMA_SQL)?;
+                tx.execute_batch(V5_SCHEMA_SQL)?;
+                tx.execute_batch(V6_SCHEMA_SQL)?;
+                crate::applog::ok(
+                    crate::applog::Category::Storage,
+                    Some("SQLite"),
+                    "Migrasi skema basis data v3 → v6 selesai",
+                    None,
+                );
+            }
+            4 => {
+                tx.execute_batch(V5_SCHEMA_SQL)?;
+                tx.execute_batch(V6_SCHEMA_SQL)?;
+                crate::applog::ok(
+                    crate::applog::Category::Storage,
+                    Some("SQLite"),
+                    "Migrasi skema basis data v4 → v6 selesai",
+                    None,
+                );
+            }
+            5 => {
+                tx.execute_batch(V6_SCHEMA_SQL)?;
+                crate::applog::ok(
+                    crate::applog::Category::Storage,
+                    Some("SQLite"),
+                    "Migrasi skema basis data v5 → v6 selesai (index performa + reinstall-safe root)",
+                    None,
+                );
+            }
+            6 => (),
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        }
+        tx.commit()
+    })();
+    let _ = db.execute_batch("PRAGMA foreign_keys=ON");
+    res
 }
 
 pub fn recent_game_jobs(db: &Connection, game_id: &str, limit: usize) -> Vec<String> {
     let en = crate::metrics::is_english();
-    let Ok(mut stmt) = db.prepare(
+    let Ok(mut stmt) = db.prepare_cached(
         "SELECT datetime(started,'unixepoch','localtime'), action, coalesce(method,''), state
          FROM jobs WHERE game=? ORDER BY id DESC LIMIT ?",
     ) else {
@@ -325,7 +385,7 @@ fn b01_store() {
     let ver: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
     for tbl in [
         "games",
         "files",
@@ -353,24 +413,27 @@ fn b01_store() {
 /// Remove orphan duplicate `games` rows left by older builds that inserted raw UTF-8
 /// device paths as `games.id` during estimate caching. Preserves all rows with jobs/files.
 pub fn cleanup_corrupt_games(db: &Connection) -> rusqlite::Result<usize> {
-    db.execute(
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
         "DELETE FROM samples WHERE game LIKE '\\\\?\\%'
          AND game NOT IN (SELECT game FROM jobs)
          AND game NOT IN (SELECT game FROM files)",
         [],
     )?;
-    db.execute(
+    tx.execute(
         "DELETE FROM ds_evidence WHERE game LIKE '\\\\?\\%'
          AND game NOT IN (SELECT game FROM jobs)
          AND game NOT IN (SELECT game FROM files)",
         [],
     )?;
-    db.execute(
+    let removed = tx.execute(
         "DELETE FROM games WHERE id LIKE '\\\\?\\%'
          AND id NOT IN (SELECT game FROM jobs)
          AND id NOT IN (SELECT game FROM files)",
         [],
-    )
+    )?;
+    tx.commit()?;
+    Ok(removed)
 }
 
 /// Remove stale `games` rows whose folders still exist on an online drive (not offline drives)
@@ -431,34 +494,41 @@ pub fn load_all_wof_cache(db: &Connection) -> HashMap<String, HashMap<i64, WofCa
     else {
         return out;
     };
-    let Ok(rows) = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, i64>(6)?,
-        ))
-    }) else {
+    let Ok(mut rows) = stmt.query([]) else {
         return out;
     };
-    for row in rows.flatten() {
-        let (game, fid, logical, mtime, ctime, method_opt, allocated) = row;
-        let method = method_opt
-            .as_deref()
+    while let Ok(Some(r)) = rows.next() {
+        let Some(game) = r.get_ref(0).ok().and_then(|v| v.as_str().ok()) else {
+            continue;
+        };
+        let (Ok(fid), Ok(logical), Ok(mtime), Ok(ctime), Ok(allocated)) = (
+            r.get::<_, i64>(1),
+            r.get::<_, i64>(2),
+            r.get::<_, i64>(3),
+            r.get::<_, i64>(4),
+            r.get::<_, i64>(6),
+        ) else {
+            continue;
+        };
+        let method = r
+            .get_ref(5)
+            .ok()
+            .and_then(|v| v.as_str_or_null().ok().flatten())
             .and_then(|s| crate::compact::MODES.iter().copied().find(|m| *m == s));
-        out.entry(game).or_default().insert(
-            fid,
-            WofCacheEntry {
-                logical: u64::try_from(logical).unwrap_or(0),
-                mtime,
-                ctime,
-                method,
-                allocated: u64::try_from(allocated).unwrap_or(0),
-            },
-        );
+        let entry = WofCacheEntry {
+            logical: u64::try_from(logical).unwrap_or(0),
+            mtime,
+            ctime,
+            method,
+            allocated: u64::try_from(allocated).unwrap_or(0),
+        };
+        if let Some(map) = out.get_mut(game) {
+            map.insert(fid, entry);
+        } else {
+            let mut map = HashMap::new();
+            map.insert(fid, entry);
+            out.insert(game.to_owned(), map);
+        }
     }
     out
 }
@@ -474,38 +544,44 @@ pub fn load_all_wof_skipped(
     else {
         return out;
     };
-    let Ok(rows) = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, i64>(5)?,
-        ))
-    }) else {
+    let Ok(mut rows) = stmt.query([]) else {
         return out;
     };
-    for row in rows.flatten() {
-        let (game, fid, logical, mtime, method_s, recorded_at) = row;
+    while let Ok(Some(r)) = rows.next() {
+        let Some(game) = r.get_ref(0).ok().and_then(|v| v.as_str().ok()) else {
+            continue;
+        };
+        let (Ok(fid), Ok(logical), Ok(mtime), Ok(recorded_at)) = (
+            r.get::<_, String>(1),
+            r.get::<_, i64>(2),
+            r.get::<_, i64>(3),
+            r.get::<_, i64>(5),
+        ) else {
+            continue;
+        };
         let Some(key) = parse_fid_key(&fid) else {
             continue;
         };
-        let method = crate::compact::MODES
-            .iter()
-            .copied()
-            .find(|m| *m == method_s)
+        let method = r
+            .get_ref(4)
+            .ok()
+            .and_then(|v| v.as_str().ok())
+            .and_then(|s| crate::compact::MODES.iter().copied().find(|m| *m == s))
             .unwrap_or("LZX");
-        out.entry(game).or_default().insert(
-            key,
-            WofSkippedEntry {
-                fid,
-                logical,
-                mtime,
-                method,
-                recorded_at,
-            },
-        );
+        let entry = WofSkippedEntry {
+            fid,
+            logical,
+            mtime,
+            method,
+            recorded_at,
+        };
+        if let Some(map) = out.get_mut(game) {
+            map.insert(key, entry);
+        } else {
+            let mut map = HashMap::new();
+            map.insert(key, entry);
+            out.insert(game.to_owned(), map);
+        }
     }
     out
 }
@@ -516,28 +592,28 @@ pub fn load_game_wof_skipped_map(
     game_id: &str,
 ) -> HashMap<String, WofSkippedEntry> {
     let mut out = HashMap::new();
-    let Ok(mut stmt) =
-        db.prepare("SELECT fid, logical, mtime, method, recorded_at FROM wof_skipped WHERE game=?")
-    else {
+    let Ok(mut stmt) = db.prepare_cached(
+        "SELECT fid, logical, mtime, method, recorded_at FROM wof_skipped WHERE game=?",
+    ) else {
         return out;
     };
-    let Ok(rows) = stmt.query_map([game_id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, i64>(4)?,
-        ))
-    }) else {
+    let Ok(mut rows) = stmt.query([game_id]) else {
         return out;
     };
-    for row in rows.flatten() {
-        let (fid, logical, mtime, method_s, recorded_at) = row;
-        let method = crate::compact::MODES
-            .iter()
-            .copied()
-            .find(|m| *m == method_s)
+    while let Ok(Some(r)) = rows.next() {
+        let (Ok(fid), Ok(logical), Ok(mtime), Ok(recorded_at)) = (
+            r.get::<_, String>(0),
+            r.get::<_, i64>(1),
+            r.get::<_, i64>(2),
+            r.get::<_, i64>(4),
+        ) else {
+            continue;
+        };
+        let method = r
+            .get_ref(3)
+            .ok()
+            .and_then(|v| v.as_str().ok())
+            .and_then(|s| crate::compact::MODES.iter().copied().find(|m| *m == s))
             .unwrap_or("LZX");
         out.insert(
             fid.clone(),
@@ -559,10 +635,42 @@ pub fn load_game_wof_skipped_by_fid(
     game_id: &str,
 ) -> HashMap<(u32, i64), WofSkippedEntry> {
     let mut out = HashMap::new();
-    for entry in load_game_wof_skipped_map(db, game_id).into_values() {
-        if let Some(key) = parse_fid_key(&entry.fid) {
-            out.insert(key, entry);
-        }
+    let Ok(mut stmt) = db.prepare_cached(
+        "SELECT fid, logical, mtime, method, recorded_at FROM wof_skipped WHERE game=?",
+    ) else {
+        return out;
+    };
+    let Ok(mut rows) = stmt.query([game_id]) else {
+        return out;
+    };
+    while let Ok(Some(r)) = rows.next() {
+        let (Ok(fid), Ok(logical), Ok(mtime), Ok(recorded_at)) = (
+            r.get::<_, String>(0),
+            r.get::<_, i64>(1),
+            r.get::<_, i64>(2),
+            r.get::<_, i64>(4),
+        ) else {
+            continue;
+        };
+        let Some(key) = parse_fid_key(&fid) else {
+            continue;
+        };
+        let method = r
+            .get_ref(3)
+            .ok()
+            .and_then(|v| v.as_str().ok())
+            .and_then(|s| crate::compact::MODES.iter().copied().find(|m| *m == s))
+            .unwrap_or("LZX");
+        out.insert(
+            key,
+            WofSkippedEntry {
+                fid,
+                logical,
+                mtime,
+                method,
+                recorded_at,
+            },
+        );
     }
     out
 }
@@ -571,21 +679,28 @@ pub fn load_game_wof_skipped_by_fid(
 pub fn load_all_last_methods(db: &Connection) -> HashMap<String, &'static str> {
     let mut out = HashMap::new();
     let Ok(mut stmt) = db.prepare(
-        "SELECT DISTINCT game, method FROM files WHERE baseline IS NOT NULL AND method IS NOT NULL",
+        "SELECT game, method FROM files WHERE baseline IS NOT NULL AND method IS NOT NULL
+         ORDER BY game, mtime DESC, fid ASC",
     ) else {
         return out;
     };
-    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-    else {
+    let Ok(mut rows) = stmt.query([]) else {
         return out;
     };
-    for (game, method_s) in rows.flatten() {
-        if let Some(m) = crate::compact::MODES
-            .iter()
-            .copied()
-            .find(|m| *m == method_s)
+    while let Ok(Some(r)) = rows.next() {
+        let Some(game) = r.get_ref(0).ok().and_then(|v| v.as_str().ok()) else {
+            continue;
+        };
+        if out.contains_key(game) {
+            continue;
+        }
+        if let Some(m) = r
+            .get_ref(1)
+            .ok()
+            .and_then(|v| v.as_str().ok())
+            .and_then(|s| crate::compact::MODES.iter().copied().find(|m| *m == s))
         {
-            out.entry(game).or_insert(m);
+            out.insert(game.to_owned(), m);
         }
     }
     out
@@ -637,7 +752,7 @@ fn save_game_cache(db: &Connection, g: &crate::catalog::Game) -> rusqlite::Resul
         .icon_exe
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
-    db.execute(
+    let mut stmt = db.prepare_cached(
         "INSERT INTO game_cache(
             game, size_bytes, allocated_bytes, saved_bytes, wof_count, wof_logical,
             candidates_count, eligible_bytes, incomplete, block_reason, managed, restore,
@@ -664,29 +779,29 @@ fn save_game_cache(db: &Connection, g: &crate::catalog::Game) -> rusqlite::Resul
             app_id=coalesce(excluded.app_id, game_cache.app_id),
             launch_exe=coalesce(excluded.launch_exe, game_cache.launch_exe),
             icon_exe=coalesce(excluded.icon_exe, game_cache.icon_exe)",
-        rusqlite::params![
-            g.id,
-            clamp_i64(g.size),
-            clamp_i64(g.allocated),
-            clamp_i64(g.saved),
-            i64::try_from(g.wof).unwrap_or(i64::MAX),
-            clamp_i64(g.wof_logical),
-            i64::try_from(g.candidates).unwrap_or(i64::MAX),
-            clamp_i64(g.eligible),
-            i64::from(g.incomplete),
-            g.block_reason,
-            i64::from(g.managed),
-            i64::from(g.restore),
-            g.estimate.map(clamp_i64),
-            clamp_i64(g.covered),
-            i64::try_from(g.update_info.changed_files).unwrap_or(i64::MAX),
-            i64::from(g.update_info.build_only),
-            g.update_info.last_method,
-            g.app_id,
-            launch_exe,
-            icon_exe,
-        ],
     )?;
+    stmt.execute(rusqlite::params![
+        g.id,
+        clamp_i64(g.size),
+        clamp_i64(g.allocated),
+        clamp_i64(g.saved),
+        i64::try_from(g.wof).unwrap_or(i64::MAX),
+        clamp_i64(g.wof_logical),
+        i64::try_from(g.candidates).unwrap_or(i64::MAX),
+        clamp_i64(g.eligible),
+        i64::from(g.incomplete),
+        g.block_reason,
+        i64::from(g.managed),
+        i64::from(g.restore),
+        g.estimate.map(clamp_i64),
+        clamp_i64(g.covered),
+        i64::try_from(g.update_info.changed_files).unwrap_or(i64::MAX),
+        i64::from(g.update_info.build_only),
+        g.update_info.last_method,
+        g.app_id,
+        launch_exe,
+        icon_exe,
+    ])?;
     Ok(())
 }
 
@@ -792,19 +907,19 @@ pub fn save_estimates_batch(
         return Ok(());
     }
     let tx = db.transaction()?;
+    let mut upd_cache =
+        tx.prepare_cached("UPDATE game_cache SET estimate_bytes=?, covered_bytes=? WHERE game=?")?;
     for (game_id, fp, res_opt) in items {
         if let Some(res) = res_opt {
             crate::estimate::save_cache(&tx, game_id, fp, method, *res)?;
             let covered = i64::try_from(res.covered).unwrap_or(i64::MAX);
             let est = i64::try_from(res.potential).unwrap_or(i64::MAX);
-            let _ = tx.execute(
-                "UPDATE game_cache SET estimate_bytes=?, covered_bytes=? WHERE game=?",
-                rusqlite::params![est, covered, game_id],
-            );
+            let _ = upd_cache.execute(rusqlite::params![est, covered, game_id]);
         } else {
             crate::estimate::save_unmeasurable(&tx, game_id, fp, method)?;
         }
     }
+    drop(upd_cache);
     tx.commit()
 }
 
@@ -891,20 +1006,22 @@ pub fn save_game(db: &Connection, g: &crate::catalog::Game, generation: i64) -> 
         .flat_map(u16::to_le_bytes)
         .collect();
     let aliases = serde_json::to_string(&g.aliases)?;
-    db.execute(
+    let status = if g.offline { "offline" } else { "local" };
+    // If a game was reinstalled at the same path with a new NTFS FileId, retire any older row
+    // occupying that root so historical jobs remain intact without duplicating the Library entry.
+    if !g.offline {
+        let mut retire_stmt =
+            db.prepare_cached("UPDATE games SET status='replaced' WHERE root=? AND id!=?")?;
+        retire_stmt.execute(rusqlite::params![&root, &g.id])?;
+    }
+    let mut upsert_stmt = db.prepare_cached(
         "INSERT INTO games(id,root,title,aliases,build,generation,scanned,status) VALUES(?,?,?,?,?,?,unixepoch(),?)
          ON CONFLICT(id) DO UPDATE SET root=excluded.root, title=excluded.title, aliases=excluded.aliases,
          build=coalesce(excluded.build,games.build), generation=excluded.generation, scanned=excluded.scanned, status=excluded.status",
-        rusqlite::params![
-            g.id,
-            root,
-            g.title,
-            aliases,
-            g.build,
-            generation,
-            if g.offline { "offline" } else { "local" }
-        ],
     )?;
+    upsert_stmt.execute(rusqlite::params![
+        g.id, root, g.title, aliases, g.build, generation, status
+    ])?;
     Ok(())
 }
 
@@ -914,7 +1031,7 @@ pub fn cached_offline_games(
 ) -> Vec<crate::catalog::Game> {
     use std::os::windows::ffi::OsStringExt;
     let Ok(mut stmt) =
-        db.prepare("SELECT id, root, title, aliases, build, baseline_build FROM games")
+        db.prepare("SELECT id, root, title, aliases, build FROM games WHERE status != 'replaced'")
     else {
         return Vec::new();
     };
@@ -925,14 +1042,13 @@ pub fn cached_offline_games(
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
         ))
     }) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for row in rows.flatten() {
-        let (id, root_bytes, title, aliases_json, build, _baseline_build) = row;
+        let (id, root_bytes, title, aliases_json, build) = row;
         if active_ids.contains(&id) || root_bytes.len() % 2 != 0 {
             continue;
         }
@@ -989,11 +1105,46 @@ pub fn load_cached_snapshot(db: &Connection) -> (Vec<crate::catalog::Game>, Stri
     use std::os::windows::ffi::OsStringExt;
     let stamp: String = db
         .query_row(
-            "SELECT coalesce(strftime('%H.%M', max(scanned), 'unixepoch', 'localtime'), '') FROM games",
+            "SELECT coalesce(strftime('%H.%M', max(scanned), 'unixepoch', 'localtime'), '') FROM games WHERE status != 'replaced'",
             [],
             |r| r.get(0),
         )
         .unwrap_or_default();
+
+    // Load top-3 recent jobs for ALL games in a single window query (eliminates N+1 queries).
+    let en = crate::metrics::is_english();
+    let mut recent_by_game: HashMap<String, Vec<String>> = HashMap::new();
+    if let Ok(mut jstmt) = db.prepare(
+        "SELECT game, ts, action, method, state FROM (
+            SELECT game,
+                   datetime(started,'unixepoch','localtime') AS ts,
+                   action,
+                   coalesce(method,'') AS method,
+                   state,
+                   ROW_NUMBER() OVER (PARTITION BY game ORDER BY id DESC) AS rn
+            FROM jobs
+         ) WHERE rn <= 3 ORDER BY game, rn ASC",
+    ) && let Ok(jrows) = jstmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    }) {
+        for (gid, ts, act, method, st) in jrows.flatten() {
+            let a = loc_job_action(&act, en);
+            let s = loc_job_state(&st, en);
+            let line = if method.is_empty() {
+                format!("{ts} · {a} · {s}")
+            } else {
+                format!("{ts} · {a} {method} · {s}")
+            };
+            recent_by_game.entry(gid).or_default().push(line);
+        }
+    }
+
     let Ok(mut stmt) = db.prepare(
         "SELECT g.id, g.root, g.title, g.aliases, g.build, g.status,
                 coalesce(c.size_bytes, 0), coalesce(c.allocated_bytes, 0), coalesce(c.saved_bytes, 0),
@@ -1003,103 +1154,59 @@ pub fn load_cached_snapshot(db: &Connection) -> (Vec<crate::catalog::Game>, Stri
                 coalesce(c.managed, 0), coalesce(c.restore, 0),
                 c.estimate_bytes, coalesce(c.covered_bytes, 0),
                 coalesce(c.update_changed, 0), coalesce(c.update_build_only, 0), c.update_last_method,
-                c.app_id, c.launch_exe, c.icon_exe
+                c.app_id, c.launch_exe, c.icon_exe,
+                d.complete, d.checked_at, d.files_json
          FROM games g
          LEFT JOIN game_cache c ON c.game = g.id
+         LEFT JOIN ds_evidence d ON d.game = g.id
+         WHERE g.status != 'replaced'
          ORDER BY coalesce(c.size_bytes, 0) DESC, g.title COLLATE NOCASE",
     ) else {
         return (Vec::new(), stamp);
     };
-    type CacheRow = (
-        String,
-        Vec<u8>,
-        String,
-        String,
-        Option<String>,
-        String,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        Option<String>,
-        i64,
-        i64,
-        Option<i64>,
-        i64,
-        i64,
-        i64,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-    let Ok(rows) = stmt.query_map([], |r| -> rusqlite::Result<CacheRow> {
-        Ok((
-            r.get(0)?,
-            r.get(1)?,
-            r.get(2)?,
-            r.get(3)?,
-            r.get(4)?,
-            r.get(5)?,
-            r.get(6)?,
-            r.get(7)?,
-            r.get(8)?,
-            r.get(9)?,
-            r.get(10)?,
-            r.get(11)?,
-            r.get(12)?,
-            r.get(13)?,
-            r.get(14)?,
-            r.get(15)?,
-            r.get(16)?,
-            r.get(17)?,
-            r.get(18)?,
-            r.get(19)?,
-            r.get(20)?,
-            r.get(21)?,
-            r.get(22)?,
-            r.get(23)?,
-            r.get(24)?,
-        ))
-    }) else {
+    let Ok(mut rows) = stmt.query([]) else {
         return (Vec::new(), stamp);
     };
     let mut out = Vec::new();
-    for row in rows.flatten() {
-        let (
-            id,
-            root_bytes,
-            title,
-            aliases_json,
-            build,
-            status,
-            size_bytes,
-            allocated_bytes,
-            saved_bytes,
-            wof_count,
-            wof_logical,
-            candidates_count,
-            eligible_bytes,
-            incomplete,
-            cached_block_reason,
-            managed,
-            restore,
-            estimate_bytes,
-            covered_bytes,
-            update_changed,
-            update_build_only,
-            update_last_method,
-            app_id,
-            launch_exe,
-            icon_exe,
-        ) = row;
+    while let Ok(Some(r)) = rows.next() {
+        let Ok(id) = r.get::<_, String>(0) else {
+            continue;
+        };
+        let Ok(root_bytes) = r.get::<_, Vec<u8>>(1) else {
+            continue;
+        };
         if !root_bytes.len().is_multiple_of(2) {
             continue;
         }
+        let Ok(title) = r.get::<_, String>(2) else {
+            continue;
+        };
+        let aliases_json: String = r.get(3).unwrap_or_default();
+        let build: Option<String> = r.get(4).unwrap_or(None);
+        let status: String = r.get(5).unwrap_or_default();
+        let size_bytes: i64 = r.get(6).unwrap_or(0);
+        let allocated_bytes: i64 = r.get(7).unwrap_or(0);
+        let saved_bytes: i64 = r.get(8).unwrap_or(0);
+        let wof_count: i64 = r.get(9).unwrap_or(0);
+        let wof_logical: i64 = r.get(10).unwrap_or(0);
+        let candidates_count: i64 = r.get(11).unwrap_or(0);
+        let eligible_bytes: i64 = r.get(12).unwrap_or(0);
+        let incomplete: i64 = r.get(13).unwrap_or(0);
+        let cached_block_reason: Option<String> = r.get(14).unwrap_or(None);
+        let managed: i64 = r.get(15).unwrap_or(0);
+        let restore: i64 = r.get(16).unwrap_or(0);
+        let estimate_bytes: Option<i64> = r.get(17).unwrap_or(None);
+        let covered_bytes: i64 = r.get(18).unwrap_or(0);
+        let update_changed: i64 = r.get(19).unwrap_or(0);
+        let update_build_only: i64 = r.get(20).unwrap_or(0);
+        let update_last_method: Option<String> = r.get(21).unwrap_or(None);
+        let app_id: Option<String> = r.get(22).unwrap_or(None);
+        let launch_exe: Option<String> = r.get(23).unwrap_or(None);
+        let icon_exe: Option<String> = r.get(24).unwrap_or(None);
+        let ds_complete: Option<i64> = r.get(25).unwrap_or(None);
+        let ds_checked_at: Option<i64> = r.get(26).unwrap_or(None);
+        let ds_files_json: Option<String> = r.get(27).unwrap_or(None);
+
         let words: Vec<u16> = root_bytes
             .as_chunks::<2>()
             .0
@@ -1126,7 +1233,7 @@ pub fn load_cached_snapshot(db: &Connection) -> (Vec<crate::catalog::Game>, Stri
         let offline = status == "offline" || !path.exists();
         let block_reason = if offline {
             Some(
-                if crate::metrics::is_english() {
+                if en {
                     "Offline drive or folder unreachable"
                 } else {
                     "Drive offline atau folder tidak terjangkau"
@@ -1170,13 +1277,13 @@ pub fn load_cached_snapshot(db: &Connection) -> (Vec<crate::catalog::Game>, Stri
             icon_exe: icon_exe.filter(|s| !s.is_empty()).map(PathBuf::from),
             ..Default::default()
         };
-        if let Ok(Some((complete, checked_at, files))) =
-            crate::direct_storage::load_evidence(db, &id)
+        if let (Some(comp), Some(checked), Some(json)) = (ds_complete, ds_checked_at, ds_files_json)
         {
+            let files: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
             g.hints = files.clone();
-            g.ds = crate::direct_storage::classify(files, None, complete, Some(checked_at));
+            g.ds = crate::direct_storage::classify(files, None, comp != 0, Some(checked));
         }
-        g.recent_jobs = recent_game_jobs(db, &id, 3);
+        g.recent_jobs = recent_by_game.remove(&id).unwrap_or_default();
         out.push(g);
     }
     (out, stamp)
@@ -1247,7 +1354,10 @@ pub fn recover_interrupted(db: &Connection) -> rusqlite::Result<usize> {
         .flatten()
         .collect();
     drop(stmt);
-    let mut count = 0usize;
+    if stale.is_empty() {
+        return Ok(0);
+    }
+    let mut updates: Vec<(i64, String, String)> = Vec::with_capacity(stale.len());
     for (job_id, root_bytes, action) in stale {
         let mut reason =
             "Aplikasi berhenti sebelum pekerjaan selesai; pindai ulang untuk verifikasi."
@@ -1261,11 +1371,10 @@ pub fn recover_interrupted(db: &Connection) -> rusqlite::Result<usize> {
                 .collect();
             let root = PathBuf::from(std::ffi::OsString::from_wide(&words));
             let last_rel: Option<String> = db
-                .query_row(
+                .prepare_cached(
                     "SELECT detail FROM events WHERE job=? AND state='started' ORDER BY id DESC LIMIT 1",
-                    [job_id],
-                    |r| r.get(0),
-                )
+                )?
+                .query_row([job_id], |r| r.get(0))
                 .ok();
             if let Some(rel) = last_rel {
                 let candidate = root.join(&rel);
@@ -1277,10 +1386,19 @@ pub fn recover_interrupted(db: &Connection) -> rusqlite::Result<usize> {
                 }
             }
         }
-        count += db.execute(
-            "UPDATE jobs SET state='Terputus', ended=unixepoch(), reason=coalesce(reason,?) WHERE id=?",
-            rusqlite::params![reason, job_id],
-        )?;
+        updates.push((job_id, action, reason));
+    }
+    let tx = db.unchecked_transaction()?;
+    let mut upd_stmt = tx.prepare_cached(
+        "UPDATE jobs SET state='Terputus', ended=unixepoch(), reason=coalesce(reason,?) WHERE id=?",
+    )?;
+    let mut count = 0usize;
+    for (job_id, _, reason) in &updates {
+        count += upd_stmt.execute(rusqlite::params![reason, job_id])?;
+    }
+    drop(upd_stmt);
+    tx.commit()?;
+    for (job_id, action, reason) in updates {
         crate::applog::warn(
             crate::applog::Category::Storage,
             Some("JOB_RECOVERED"),
@@ -1325,22 +1443,6 @@ fn d09_recover() {
     assert_eq!(recover_interrupted(&db).unwrap(), 0);
 }
 
-pub fn remove_manual_conn(db: &Connection, path: &Path) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    let bytes: Vec<u8> = path
-        .as_os_str()
-        .encode_wide()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    db.execute("DELETE FROM manual WHERE root=?", [bytes])?;
-    Ok(())
-}
-
-pub fn remove_manual(path: &Path) -> Result<()> {
-    let db = connect()?;
-    remove_manual_conn(&db, path)
-}
-
 pub fn reset_preferences(db: &Connection) -> rusqlite::Result<()> {
     db.execute("DELETE FROM settings", [])?;
     Ok(())
@@ -1369,7 +1471,7 @@ pub fn bool_setting(db: &Connection, key: &str, default: bool) -> bool {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn set_bool_setting(db: &Connection, key: &str, value: bool) -> rusqlite::Result<()> {
     set_setting(db, key, if value { "1" } else { "0" })
 }
@@ -1398,7 +1500,8 @@ fn norm_setting_key(p: &Path) -> String {
     p.canonicalize()
         .unwrap_or_else(|_| p.to_owned())
         .to_string_lossy()
-        .to_ascii_lowercase()
+        .trim_end_matches('\\')
+        .to_lowercase()
 }
 
 pub fn custom_scan_roots(db: &Connection) -> Vec<PathBuf> {
@@ -1406,20 +1509,24 @@ pub fn custom_scan_roots(db: &Connection) -> Vec<PathBuf> {
 }
 
 pub fn add_custom_scan_root(db: &Connection, dir: &Path) -> rusqlite::Result<Vec<PathBuf>> {
-    let mut list = custom_scan_roots(db);
+    let tx = db.unchecked_transaction()?;
+    let mut list = custom_scan_roots(&tx);
     let key = norm_setting_key(dir);
     if !list.iter().any(|p| norm_setting_key(p) == key) {
         list.push(dir.to_owned());
-        save_path_list_setting(db, "custom_scan_roots", &list)?;
+        save_path_list_setting(&tx, "custom_scan_roots", &list)?;
     }
+    tx.commit()?;
     Ok(list)
 }
 
 pub fn remove_custom_scan_root(db: &Connection, dir: &Path) -> rusqlite::Result<Vec<PathBuf>> {
+    let tx = db.unchecked_transaction()?;
     let key = norm_setting_key(dir);
-    let mut list = custom_scan_roots(db);
+    let mut list = custom_scan_roots(&tx);
     list.retain(|p| norm_setting_key(p) != key);
-    save_path_list_setting(db, "custom_scan_roots", &list)?;
+    save_path_list_setting(&tx, "custom_scan_roots", &list)?;
+    tx.commit()?;
     Ok(list)
 }
 
@@ -1431,19 +1538,21 @@ pub fn forced_games(db: &Connection) -> std::collections::HashSet<String> {
 }
 
 pub fn add_forced_game(db: &Connection, dir: &Path) -> rusqlite::Result<()> {
-    let mut list = path_list_setting(db, "forced_games");
+    let tx = db.unchecked_transaction()?;
+    let mut list = path_list_setting(&tx, "forced_games");
     let key = norm_setting_key(dir);
     if !list.iter().any(|p| norm_setting_key(p) == key) {
         list.push(dir.to_owned());
-        save_path_list_setting(db, "forced_games", &list)?;
+        save_path_list_setting(&tx, "forced_games", &list)?;
     }
     // Remove from ignored if previously ignored
-    let mut ign = path_list_setting(db, "ignored_folders");
+    let mut ign = path_list_setting(&tx, "ignored_folders");
     let prev_len = ign.len();
     ign.retain(|p| norm_setting_key(p) != key);
     if ign.len() != prev_len {
-        save_path_list_setting(db, "ignored_folders", &ign)?;
+        save_path_list_setting(&tx, "ignored_folders", &ign)?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1455,18 +1564,20 @@ pub fn ignored_folders(db: &Connection) -> std::collections::HashSet<String> {
 }
 
 pub fn add_ignored_folder(db: &Connection, dir: &Path) -> rusqlite::Result<()> {
-    let mut list = path_list_setting(db, "ignored_folders");
+    let tx = db.unchecked_transaction()?;
+    let mut list = path_list_setting(&tx, "ignored_folders");
     let key = norm_setting_key(dir);
     if !list.iter().any(|p| norm_setting_key(p) == key) {
         list.push(dir.to_owned());
-        save_path_list_setting(db, "ignored_folders", &list)?;
+        save_path_list_setting(&tx, "ignored_folders", &list)?;
     }
-    let mut forced = path_list_setting(db, "forced_games");
+    let mut forced = path_list_setting(&tx, "forced_games");
     let prev_len = forced.len();
     forced.retain(|p| norm_setting_key(p) != key);
     if forced.len() != prev_len {
-        save_path_list_setting(db, "forced_games", &forced)?;
+        save_path_list_setting(&tx, "forced_games", &forced)?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1502,7 +1613,7 @@ fn v3_to_v4_backfills_wof_skipped() {
     let ver: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
 
     let all = load_all_wof_skipped(&db);
     let gmap = &all["g1"];
@@ -1591,7 +1702,7 @@ fn custom_roots_and_overrides_in_v3_settings() {
     let ver: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
     let tmp = tempfile::tempdir().unwrap();
     let a = tmp.path().join("KoleksiA");
     let b = tmp.path().join("GameB");
@@ -1654,7 +1765,7 @@ fn v4_to_v5_icon_cache_and_metadata_roundtrip() {
     let ver: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
 
     let dir = tempfile::tempdir().unwrap();
     let game_dir = dir.path().join("Moonlighter");
@@ -1719,12 +1830,11 @@ pub fn load(add: Option<&Path>) -> Result<Vec<PathBuf>> {
 pub fn connect() -> Result<Connection> {
     let mut db =
         Connection::open_with_flags(location()?, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    db.execute_batch("PRAGMA foreign_keys=ON")?;
-    let _ = db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+    configure_connection(&db)?;
     let ver = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-    if (1..=4).contains(&ver) {
+    if (0..=5).contains(&ver) {
         migrate(&mut db)?;
-    } else if ver != 5 {
+    } else if ver != 6 {
         return Err("Versi database tidak cocok".into());
     }
     Ok(db)
@@ -1753,34 +1863,37 @@ pub fn machine_fingerprint() -> String {
 /// inherited schedule/machine authorizations so identities must be re-validated.
 pub fn verify_portable_machine(db: &Connection, current_id: &str) -> rusqlite::Result<bool> {
     use rusqlite::OptionalExtension;
-    let prev: Option<String> = db
+    let tx = db.unchecked_transaction()?;
+    let prev: Option<String> = tx
         .query_row(
             "SELECT value FROM settings WHERE key='portable_machine'",
             [],
             |r| r.get(0),
         )
         .optional()?;
-    match prev {
+    let same = match prev {
         Some(old) if old != current_id => {
-            db.execute(
+            tx.execute(
                 "DELETE FROM settings WHERE key LIKE 'schedule_%' OR key='first_tray_hint'",
                 [],
             )?;
-            db.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO settings(key,value) VALUES('portable_machine',?)",
                 [current_id],
             )?;
-            Ok(false)
+            false
         }
         None => {
-            db.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO settings(key,value) VALUES('portable_machine',?)",
                 [current_id],
             )?;
-            Ok(true)
+            true
         }
-        Some(_) => Ok(true),
-    }
+        Some(_) => true,
+    };
+    tx.commit()?;
+    Ok(same)
 }
 
 #[test]
@@ -1872,8 +1985,8 @@ pub fn manual_folders(db: &mut Connection, add: Option<&Path>) -> Result<Vec<Pat
         .query_map([], |r| r.get::<_, Vec<u8>>(0))?
     {
         let b = row?;
-        if b.len() % 2 != 0 {
-            return Err("Path rusak".into());
+        if !b.len().is_multiple_of(2) {
+            continue;
         }
         let words = b
             .as_chunks::<2>()
@@ -1889,7 +2002,10 @@ pub fn manual_folders(db: &mut Connection, add: Option<&Path>) -> Result<Vec<Pat
 
 fn folders(file: &Path, add: Option<&Path>) -> Result<Vec<PathBuf>> {
     let mut db = Connection::open(file)?;
-    migrate(&mut db).map_err(|_| "Versi basis data tidak didukung")?;
+    migrate(&mut db).map_err(|e| match e {
+        rusqlite::Error::InvalidQuery => "Versi basis data tidak didukung".to_owned(),
+        other => format!("Gagal membuka basis data: {other}"),
+    })?;
     manual_folders(&mut db, add)
 }
 #[test]
@@ -1981,7 +2097,7 @@ pub fn history(db: &Connection) -> Result<Vec<HistoryEntry>> {
             });
         }
         if let (Some(b), Some(a)) = (before, after) {
-            let delta = b - a;
+            let delta = i128::from(b) - i128::from(a);
             let lbl = if delta >= 0 {
                 if en {
                     format!("Saved {}", crate::metrics::iec(delta as u128))
@@ -1989,12 +2105,9 @@ pub fn history(db: &Connection) -> Result<Vec<HistoryEntry>> {
                     format!("Hemat {}", crate::metrics::iec(delta as u128))
                 }
             } else if en {
-                format!("Grew {}", crate::metrics::iec(delta.unsigned_abs() as u128))
+                format!("Grew {}", crate::metrics::iec(delta.unsigned_abs()))
             } else {
-                format!(
-                    "Bertambah {}",
-                    crate::metrics::iec(delta.unsigned_abs() as u128)
-                )
+                format!("Bertambah {}", crate::metrics::iec(delta.unsigned_abs()))
             };
             parts.push(format!(
                 "{} → {} ({lbl})",
@@ -2063,42 +2176,40 @@ pub fn job_detail(db: &Connection, job_id: i64) -> Result<JobBreakdown> {
             format!(" {method}")
         }
     );
+    // Aggregate accurate counts across ALL events of this job (never truncated by LIMIT 200),
+    // and exclude skipped (WOF_NOT_BENEFICIAL) fids from failed_count.
+    let (verified_count, skipped_count, failed_count): (usize, usize, usize) = db.query_row(
+        "SELECT
+            (SELECT count(DISTINCT fid) FROM events WHERE job=?1 AND state='verified' AND fid IS NOT NULL),
+            (SELECT count(*) FROM events WHERE job=?1 AND state='skipped'),
+            (SELECT count(DISTINCT s.fid) FROM events s
+             WHERE s.job=?1 AND s.state='started' AND s.fid IS NOT NULL
+               AND NOT EXISTS(
+                   SELECT 1 FROM events done
+                   WHERE done.job=?1 AND done.fid=s.fid AND done.state IN ('verified','skipped')
+               ))",
+        [job_id],
+        |r| {
+            Ok((
+                usize::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                usize::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                usize::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+            ))
+        },
+    )?;
     let mut stmt =
-        db.prepare("SELECT fid, state, detail FROM events WHERE job=? ORDER BY id ASC LIMIT 200")?;
-    let mut verified_fids = std::collections::HashSet::new();
-    let mut started_fids = Vec::new();
-    let mut skipped_count = 0usize;
+        db.prepare("SELECT state, detail FROM events WHERE job=? ORDER BY id ASC LIMIT 200")?;
     let mut lines = Vec::new();
     let rows = stmt.query_map([job_id], |r| {
-        Ok((
-            r.get::<_, Option<String>>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
-    for row in rows.flatten() {
-        let (fid, st, det) = row;
-        if st == "verified" {
-            if let Some(id) = fid {
-                verified_fids.insert(id);
-            }
-        } else if st == "started" {
-            if let Some(id) = fid {
-                started_fids.push(id);
-            }
-        } else if st == "skipped" {
-            skipped_count += 1;
-        }
+    for (st, det) in rows.flatten() {
         lines.push(format!("[{st}] {det}"));
     }
-    let failed_count = started_fids
-        .into_iter()
-        .filter(|id| !verified_fids.contains(id))
-        .count();
     let text = if en {
         format!(
             "{header}\n\nSummary: {} succeeded · {} skipped · {} failed\n\nFile breakdown ({} entries):\n{}",
-            verified_fids.len(),
+            verified_count,
             skipped_count,
             failed_count,
             lines.len(),
@@ -2111,7 +2222,7 @@ pub fn job_detail(db: &Connection, job_id: i64) -> Result<JobBreakdown> {
     } else {
         format!(
             "{header}\n\nRingkasan: {} sukses · {} dilewati · {} gagal\n\nRincian berkas ({} catatan):\n{}",
-            verified_fids.len(),
+            verified_count,
             skipped_count,
             failed_count,
             lines.len(),
@@ -2255,4 +2366,90 @@ pub fn trend_for_drive(db: &Connection, drive: Option<&str>) -> Result<(bool, Ve
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok((has_any, list))
+}
+
+#[cfg(test)]
+mod s1_s2_regression_tests {
+    use super::*;
+
+    #[test]
+    fn s1_reinstall_same_root_does_not_fail_unique_and_keeps_history() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut g_old = crate::catalog::Game {
+            id: "100:0:1".into(),
+            title: "CyberGame".into(),
+            platform: "Steam".into(),
+            aliases: vec!["Steam".into()],
+            path: dir.path().to_owned(),
+            ..Default::default()
+        };
+        save_scan_batch(&mut db, std::slice::from_ref(&g_old), &[], &[], 1, false).unwrap();
+        // Attach a historical job to the old NTFS FileId
+        db.execute(
+            "INSERT INTO jobs(game,batch,action,state,started) VALUES('100:0:1','b1','Kompresi','Selesai',10)",
+            [],
+        )
+        .unwrap();
+
+        // Game reinstalled at the EXACT same folder path -> new NTFS FileId
+        g_old.id = "100:0:2".into();
+        save_scan_batch(&mut db, std::slice::from_ref(&g_old), &[], &[], 2, false).unwrap();
+
+        // Snapshot shows only the active reinstalled row (no duplicate), while old job remains in history
+        let (snap, _) = load_cached_snapshot(&db);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].id, "100:0:2");
+        assert_eq!(history(&db).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn s2_job_detail_excludes_skipped_and_handles_over_200_events() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
+        db.execute_batch(
+            "INSERT INTO games(id,root,title,aliases,status) VALUES('g1',x'0100','BigGame','[]','local');
+             INSERT INTO jobs(id,game,batch,action,method,state,started) VALUES(1,'g1','b','Kompresi','LZX','Selesai',100);",
+        )
+        .unwrap();
+        // Insert 150 verified files (300 events > LIMIT 200) + 2 skipped files + 1 truly failed file
+        for i in 0..150 {
+            let fid = format!("1:0:{i}");
+            db.execute(
+                "INSERT INTO events(job,at,fid,state,detail) VALUES(1,100,?,'started','a.pak'),(1,101,?,'verified','a.pak')",
+                rusqlite::params![fid, fid],
+            )
+            .unwrap();
+        }
+        for i in 200..202 {
+            let fid = format!("1:0:{i}");
+            db.execute(
+                "INSERT INTO events(job,at,fid,state,detail) VALUES(1,100,?,'started','dense.pak'),(1,101,?,'skipped','dense.pak')",
+                rusqlite::params![fid, fid],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO events(job,at,fid,state,detail) VALUES(1,100,'1:0:999','started','locked.pak')",
+            [],
+        )
+        .unwrap();
+
+        let breakdown = job_detail(&db, 1).unwrap();
+        assert_eq!(breakdown.failed_count, 1);
+        assert!(
+            breakdown.text.contains("150 sukses · 2 dilewati · 1 gagal")
+                || breakdown
+                    .text
+                    .contains("150 succeeded · 2 skipped · 1 failed")
+        );
+    }
+
+    #[test]
+    fn s3_norm_setting_key_strips_trailing_backslash() {
+        let a = norm_setting_key(Path::new(r"Z:\NoSuchDir\Game\"));
+        let b = norm_setting_key(Path::new(r"z:\nosuchdir\game"));
+        assert_eq!(a, b);
+    }
 }

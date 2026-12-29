@@ -10,7 +10,7 @@
 
 **Bebaskan puluhan gigabyte dari koleksi game PC Anda — secara transparan, aman, dan native di Windows NTFS.**
 
-[![Rilis v1.0.0](https://img.shields.io/github/v/release/KazumaS0w0/Gamesqueeze?label=Rilis&color=84cc16&style=flat-square)](https://github.com/KazumaS0w0/Gamesqueeze/releases/latest)
+[![Rilis v1.0.1](https://img.shields.io/github/v/release/KazumaS0w0/Gamesqueeze?label=Rilis&color=84cc16&style=flat-square)](https://github.com/KazumaS0w0/Gamesqueeze/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0ea5e9?style=flat-square)](#instalasi)
 [![Teknologi](https://img.shields.io/badge/Dibuat%20dengan-Rust%20%2B%20Slint-f97316?style=flat-square)](#membangun-dari-sumber)
 [![Mesin](https://img.shields.io/badge/Mesin-NTFS%20WOF%20(LZX%20%2F%20XPRESS)-a855f7?style=flat-square)](#cara-kerja)
@@ -150,7 +150,7 @@ Verifikasi SHA-256 berjalan murni di memori (RAM) secara streaming:
 ## Instalasi
 
 ### Opsi 1 — Installer Windows *(Disarankan)*
-1. Unduh **`GameSqueeze-1.0.0-Setup.exe`** dari [GitHub Releases](https://github.com/KazumaS0w0/Gamesqueeze/releases/latest).
+1. Unduh **`GameSqueeze-1.0.1-Setup.exe`** dari [GitHub Releases](https://github.com/KazumaS0w0/Gamesqueeze/releases/latest).
 2. Jalankan installer — lokasi pemasangan default berada di **`C:\Program Files\GameSqueeze`**.
 3. Dilengkapi shortcut Start Menu, opsi shortcut Desktop, opsi autostart system tray (`--tray`), serta uninstaller resmi Windows (Add/Remove Programs).
 
@@ -187,7 +187,7 @@ cargo test --locked
 # Bangun biner rilis teroptimasi
 cargo build --release --locked
 
-# Bangun installer Windows x64 (hasil di dist\GameSqueeze-1.0.0-Setup.exe)
+# Bangun installer Windows x64 (hasil di dist\GameSqueeze-1.0.1-Setup.exe)
 iscc installer\GameSqueeze.iss
 ```
 

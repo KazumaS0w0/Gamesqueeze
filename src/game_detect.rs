@@ -336,35 +336,51 @@ pub fn is_background_utility_root(root: &Path) -> bool {
 /// Pemeriksaan cepat (read-only, hanya level teratas + 1 level subfolder umum):
 /// mengembalikan `true` jika folder memiliki `.exe` dan SEMUA `.exe` utamanya termasuk `NON_GAME_EXES`.
 pub fn has_only_non_game_root_exes(dir: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return false;
-    };
+    const COMMON_EXE_SUBDIRS: [&str; 10] = [
+        "binaries", "bin", "x64", "x86", "x86_64", "win64", "win32", "game", "shipping", "retail",
+    ];
+    let mut dirs_to_check = vec![dir.to_owned()];
     let mut found_exe = false;
-    for entry in rd.flatten().take(64) {
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
+    let mut idx = 0usize;
+    while idx < dirs_to_check.len() {
+        let cur = dirs_to_check[idx].clone();
+        let is_root = idx == 0;
+        idx += 1;
+        let Ok(rd) = fs::read_dir(&cur) else {
             continue;
         };
-        if !ft.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let low = name.to_ascii_lowercase();
-        if !low.ends_with(".exe") {
-            continue;
-        }
-        if low.contains("unins")
-            || low.contains("crash")
-            || low.contains("redist")
-            || low.contains("setup")
-        {
-            continue;
-        }
-        found_exe = true;
-        if !is_non_game_exe(&path) {
-            return false;
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let low = name.to_ascii_lowercase();
+            if ft.is_dir() {
+                if is_root && COMMON_EXE_SUBDIRS.contains(&low.as_str()) {
+                    dirs_to_check.push(path);
+                }
+                continue;
+            }
+            if !ft.is_file() || !low.ends_with(".exe") {
+                continue;
+            }
+            if low.contains("unins")
+                || low.contains("crash")
+                || low.contains("redist")
+                || low.contains("setup")
+            {
+                continue;
+            }
+            found_exe = true;
+            if !is_non_game_exe(&path) {
+                return false;
+            }
         }
     }
     found_exe
@@ -454,9 +470,12 @@ pub fn scan_pe_game_imports(exe_path: &Path) -> Vec<String> {
         return Vec::new();
     }
 
-    // Read first 4 KiB for DOS + NT + section headers
-    let head_len = (file_len.min(4096)) as usize;
-    let mut hdr = vec![0u8; head_len];
+    const MAX_HEADER_CAP: usize = 65_536;
+    let max_head = file_len.min(MAX_HEADER_CAP as u64) as usize;
+
+    // Read initial 4 KiB first, then extend up to SizeOfHeaders / section table end (capped 64 KiB).
+    let init_len = max_head.min(4096);
+    let mut hdr = vec![0u8; init_len];
     if f.read_exact(&mut hdr).is_err() {
         return Vec::new();
     }
@@ -464,24 +483,70 @@ pub fn scan_pe_game_imports(exe_path: &Path) -> Vec<String> {
         return Vec::new();
     }
     let pe_off = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]) as usize;
-    if pe_off + 24 > hdr.len() || &hdr[pe_off..pe_off + 4] != b"PE\0\0" {
+    let Some(opt_off) = pe_off.checked_add(24) else {
+        return Vec::new();
+    };
+    let min_nt_need = opt_off.saturating_add(128).min(max_head);
+    if min_nt_need > hdr.len() {
+        let prev = hdr.len();
+        hdr.resize(min_nt_need, 0);
+        if f.read_exact(&mut hdr[prev..]).is_err() {
+            return Vec::new();
+        }
+    }
+    if opt_off.checked_add(2).is_none_or(|end| end > hdr.len())
+        || &hdr[pe_off..pe_off + 4] != b"PE\0\0"
+    {
         return Vec::new();
     }
     let num_sections = u16::from_le_bytes([hdr[pe_off + 6], hdr[pe_off + 7]]) as usize;
     let opt_size = u16::from_le_bytes([hdr[pe_off + 20], hdr[pe_off + 21]]) as usize;
-    let opt_off = pe_off + 24;
-    if opt_off + 2 > hdr.len() {
-        return Vec::new();
-    }
     let magic = u16::from_le_bytes([hdr[opt_off], hdr[opt_off + 1]]);
     let dd_rel = match magic {
-        0x10B => 96,  // PE32
-        0x20B => 112, // PE32+
+        0x10B => 96usize,  // PE32
+        0x20B => 112usize, // PE32+
         _ => return Vec::new(),
     };
-    // DataDirectory[1] is Import Table (offset +8 from start of DataDirectory)
+    if opt_size < dd_rel + 16 {
+        return Vec::new();
+    }
+
+    let size_of_headers = opt_off
+        .checked_add(64)
+        .filter(|&end| end <= hdr.len())
+        .map(|_| {
+            u32::from_le_bytes([
+                hdr[opt_off + 60],
+                hdr[opt_off + 61],
+                hdr[opt_off + 62],
+                hdr[opt_off + 63],
+            ]) as usize
+        })
+        .unwrap_or(0);
+    let sec_start = opt_off.saturating_add(opt_size);
+    let sec_end = sec_start.saturating_add(num_sections.min(256).saturating_mul(40));
+    let want_hdr = sec_end.max(size_of_headers).min(max_head);
+    if want_hdr > hdr.len() {
+        let prev = hdr.len();
+        hdr.resize(want_hdr, 0);
+        if f.read_exact(&mut hdr[prev..]).is_err() {
+            return Vec::new();
+        }
+    }
+
+    // Validate NumberOfRvaAndSizes >= 2 and read DataDirectory[1] (Import Table)
+    let num_rva_off = opt_off + dd_rel - 4;
     let imp_dd_off = opt_off + dd_rel + 8;
-    if imp_dd_off + 8 > hdr.len() {
+    if imp_dd_off.checked_add(8).is_none_or(|end| end > hdr.len()) {
+        return Vec::new();
+    }
+    let num_rva_and_sizes = u32::from_le_bytes([
+        hdr[num_rva_off],
+        hdr[num_rva_off + 1],
+        hdr[num_rva_off + 2],
+        hdr[num_rva_off + 3],
+    ]);
+    if num_rva_and_sizes < 2 {
         return Vec::new();
     }
     let import_rva = u32::from_le_bytes([
@@ -494,24 +559,26 @@ pub fn scan_pe_game_imports(exe_path: &Path) -> Vec<String> {
         return Vec::new();
     }
 
-    let sec_start = opt_off + opt_size;
-    let mut sections: Vec<(u32, u32, u32)> = Vec::new(); // (vaddr, vsize_or_raw, raw_ptr)
-    for i in 0..num_sections.min(64) {
-        let s = sec_start + i * 40;
-        if s + 40 > hdr.len() {
+    let mut sections: Vec<(u32, u32, u32)> = Vec::new(); // (vaddr, raw_size, raw_ptr)
+    for i in 0..num_sections.min(256) {
+        let Some(s) = sec_start.checked_add(i * 40) else {
+            break;
+        };
+        if s.checked_add(40).is_none_or(|end| end > hdr.len()) {
             break;
         }
-        let vsize = u32::from_le_bytes([hdr[s + 8], hdr[s + 9], hdr[s + 10], hdr[s + 11]]);
         let vaddr = u32::from_le_bytes([hdr[s + 12], hdr[s + 13], hdr[s + 14], hdr[s + 15]]);
         let rsize = u32::from_le_bytes([hdr[s + 16], hdr[s + 17], hdr[s + 18], hdr[s + 19]]);
         let rptr = u32::from_le_bytes([hdr[s + 20], hdr[s + 21], hdr[s + 22], hdr[s + 23]]);
-        sections.push((vaddr, vsize.max(rsize), rptr));
+        if rsize > 0 && rptr > 0 {
+            sections.push((vaddr, rsize, rptr));
+        }
     }
 
     let rva_to_off = |rva: u32| -> Option<u64> {
-        for &(va, sz, rp) in &sections {
-            if rva >= va && rva < va.saturating_add(sz) {
-                return Some(u64::from(rp) + u64::from(rva - va));
+        for &(va, rsize, rptr) in &sections {
+            if rsize > 0 && rptr > 0 && rva >= va && (rva - va) < rsize {
+                return Some(u64::from(rptr) + u64::from(rva - va));
             }
         }
         None
@@ -531,30 +598,54 @@ pub fn scan_pe_game_imports(exe_path: &Path) -> Vec<String> {
         return Vec::new();
     }
 
-    let mut found = Vec::new();
-    let mut seen = HashSet::new();
-    let mut name_buf = [0u8; 64];
+    let mut name_offs: Vec<u64> = Vec::new();
     for desc in imp_buf.as_chunks::<20>().0 {
         let name_rva = u32::from_le_bytes([desc[12], desc[13], desc[14], desc[15]]);
         let first_thunk = u32::from_le_bytes([desc[16], desc[17], desc[18], desc[19]]);
         if name_rva == 0 && first_thunk == 0 {
             break;
         }
-        let Some(noff) = rva_to_off(name_rva) else {
-            continue;
-        };
-        if noff >= file_len {
-            continue;
+        if let Some(noff) = rva_to_off(name_rva)
+            && noff < file_len
+        {
+            name_offs.push(noff);
         }
-        let nlen = (file_len - noff).min(name_buf.len() as u64) as usize;
-        if f.seek(SeekFrom::Start(noff)).is_err() || f.read_exact(&mut name_buf[..nlen]).is_err() {
-            continue;
+    }
+    if name_offs.is_empty() {
+        return Vec::new();
+    }
+    name_offs.sort_unstable();
+    name_offs.dedup();
+
+    // Read imported DLL names via a batched 8 KiB sliding window (typically 1 seek + 1 read total)
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut win = vec![0u8; 8192];
+    let mut win_start: u64 = u64::MAX;
+    let mut win_len: usize = 0;
+
+    for noff in name_offs {
+        let need_refill = win_start == u64::MAX
+            || noff < win_start
+            || noff >= win_start.saturating_add(win_len as u64)
+            || ((win_start.saturating_add(win_len as u64) - noff) < 64
+                && win_start.saturating_add(win_len as u64) < file_len);
+        if need_refill {
+            let want = (file_len - noff).min(win.len() as u64) as usize;
+            if want == 0
+                || f.seek(SeekFrom::Start(noff)).is_err()
+                || f.read_exact(&mut win[..want]).is_err()
+            {
+                continue;
+            }
+            win_start = noff;
+            win_len = want;
         }
-        let end = name_buf[..nlen]
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(nlen);
-        let Ok(dll) = std::str::from_utf8(&name_buf[..end]) else {
+        let rel = (noff - win_start) as usize;
+        let slice_end = (rel + 64).min(win_len);
+        let slice = &win[rel..slice_end];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        let Ok(dll) = std::str::from_utf8(&slice[..end]) else {
             continue;
         };
         let lower = dll.to_ascii_lowercase();
@@ -607,7 +698,7 @@ pub fn classify_folder(dir: &Path, strict: bool) -> Classification {
     let mut exes: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
     let mut setup_exes = 0usize;
     let mut setup_bins = 0usize;
-    let mut non_game_hit: Option<&'static str> = None;
+    let mut non_game_hit: Option<(&'static str, usize)> = None;
     let mut has_electron_asar = false;
     let mut has_chrome_elf = false;
     let mut has_chromium_runtime = false;
@@ -748,8 +839,8 @@ pub fn classify_folder(dir: &Path, strict: bool) -> Classification {
                 continue;
             }
             dir_files_seen += 1;
-            if dir_files_seen > 350 {
-                // Still allow small metadata probes? No, move on so sibling dirs get scanned!
+            let is_core_bin = fl.ends_with(".exe") || fl.ends_with(".dll");
+            if dir_files_seen > 2000 && !is_core_bin {
                 continue;
             }
             visited_entries += 1;
@@ -818,8 +909,10 @@ pub fn classify_folder(dir: &Path, strict: bool) -> Classification {
             }
 
             // Known non-game desktop apps / toolchains / Electron / Chromium / VS Code IDE forks
-            if let Some((_, reason)) = NON_GAME_EXES.iter().find(|(exe, _)| *exe == fl) {
-                non_game_hit = Some(*reason);
+            if let Some((_, reason)) = NON_GAME_EXES.iter().find(|(exe, _)| *exe == fl)
+                && non_game_hit.is_none_or(|(_, prev_depth)| depth < prev_depth)
+            {
+                non_game_hit = Some((*reason, depth));
             }
             if fl == "app.asar" {
                 has_electron_asar = true;
@@ -1131,12 +1224,6 @@ pub fn classify_folder(dir: &Path, strict: bool) -> Classification {
     }
 
     // Layer 1 hard-reject checks
-    if let Some(reason) = non_game_hit
-        && !has_engine_sig
-    {
-        return reject(reason, "App", total_bytes);
-    }
-
     if has_vscode_ide && !has_engine_sig {
         return reject(
             "IDE / editor kode Electron (VS Code / Antigravity / fork)",
@@ -1174,7 +1261,18 @@ pub fn classify_folder(dir: &Path, strict: bool) -> Classification {
         );
     }
 
-    let main_exe = crate::icons::pick_best_exe(&exes);
+    // When a known non-game utility (e.g. tools/ffmpeg.exe) only appears in a deeper subfolder,
+    // prefer non-utility executables so a large bundled helper binary cannot mask the main game exe.
+    let main_exe = if !non_game_hit.is_some_and(|(_, d)| d == 0) {
+        let non_util_exes: Vec<(PathBuf, PathBuf, u64)> = exes
+            .iter()
+            .filter(|(full, _, _)| !is_non_game_exe(full))
+            .cloned()
+            .collect();
+        crate::icons::pick_best_exe(&non_util_exes).or_else(|| crate::icons::pick_best_exe(&exes))
+    } else {
+        crate::icons::pick_best_exe(&exes)
+    };
     if main_exe.is_none() {
         if media_bytes > 0 && media_bytes * 10 >= total_bytes * 6 {
             return reject(
@@ -1211,10 +1309,19 @@ pub fn classify_folder(dir: &Path, strict: bool) -> Classification {
 
     // Layer 2: PE Import Table read-only check on the main executable
     let mut has_pe_import = false;
+    let mut has_pe_3d = false;
+    let mut has_pe_3d_modern = false;
     if let Some(ref exe) = main_exe {
         let imports = scan_pe_game_imports(exe);
         if !imports.is_empty() {
             has_pe_import = true;
+            has_pe_3d_modern = imports.iter().any(|i| {
+                matches!(
+                    i.as_str(),
+                    "d3d12.dll" | "d3d11.dll" | "dxgi.dll" | "vulkan-1.dll"
+                )
+            });
+            has_pe_3d = has_pe_3d_modern || imports.iter().any(|i| i == "opengl32.dll");
             let strong_pe = imports.iter().any(|i| {
                 matches!(
                     i.as_str(),
@@ -1263,9 +1370,34 @@ pub fn classify_folder(dir: &Path, strict: bool) -> Classification {
         }
     }
 
+    // Hard-reject known non-game executables when the main executable itself is a non-game app,
+    // or when no strong game evidence (engine signature, game middleware, or 3D PE imports) exists.
+    let main_exe_non_game = main_exe
+        .as_ref()
+        .and_then(|p| p.file_name()?.to_str())
+        .and_then(|n| {
+            let low = n.to_ascii_lowercase();
+            NON_GAME_EXES
+                .iter()
+                .find(|(exe, _)| *exe == low)
+                .map(|(_, reason)| *reason)
+        });
+    if let Some(reason) = main_exe_non_game
+        && !has_engine_sig
+    {
+        return reject(reason, "App", total_bytes);
+    }
+    if let Some((reason, _)) = non_game_hit
+        && !has_engine_sig
+        && !has_game_mw
+        && !has_pe_3d
+    {
+        return reject(reason, "App", total_bytes);
+    }
+
     // Minimum size sanity check (prevents tiny utility/config/save folders from false positives)
-    let min_bytes: u64 = if has_engine_sig { 15 << 20 } else { 50 << 20 };
-    if total_bytes < min_bytes && !has_engine_sig && middleware_hits.is_empty() && !has_pe_import {
+    const MIN_BYTES: u64 = 50 << 20;
+    if total_bytes < MIN_BYTES && !has_engine_sig && middleware_hits.is_empty() && !has_pe_import {
         return reject(
             "Ukuran terlalu kecil (< 50 MiB) tanpa sidik jari engine game",
             "Kecil",
@@ -1302,8 +1434,14 @@ pub fn classify_folder(dir: &Path, strict: bool) -> Classification {
         score += 15;
     }
 
-    // Layer 3: Electron / Chromium desktop app penalty for remaining edge cases with game middleware
-    if (has_electron_asar || has_chrome_elf || has_chromium_runtime) && !has_engine_sig {
+    // Layer 3: Electron / Chromium desktop app penalty for remaining edge cases with game middleware.
+    // Skip penalty when strong game middleware AND modern 3D PE imports (DX11/12/Vulkan) are present,
+    // as many modern games bundle CEF for in-game browsers/overlays.
+    let has_cef_game_proof = has_game_mw && has_pe_3d_modern && !has_electron_asar;
+    if (has_electron_asar || has_chrome_elf || has_chromium_runtime)
+        && !has_engine_sig
+        && !has_cef_game_proof
+    {
         score -= 55;
         if score < 35 {
             return reject(
@@ -1537,7 +1675,32 @@ fn norm_detect_key(p: &Path) -> String {
     p.canonicalize()
         .unwrap_or_else(|_| p.to_owned())
         .to_string_lossy()
-        .to_ascii_lowercase()
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+fn is_candidate_game_child(child: &Path) -> bool {
+    let Some(cname) = child.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let clower = cname.to_ascii_lowercase();
+    if SYSTEM_DIR_NAMES.iter().any(|&s| s == clower) || is_internal_subdir_name(&clower) {
+        return false;
+    }
+    if has_direct_game_root_markers(child) {
+        return true;
+    }
+    let Ok(rd) = fs::read_dir(child) else {
+        return false;
+    };
+    rd.flatten().take(64).any(|e| {
+        e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
+            && e.file_name().to_str().is_some_and(|n| {
+                let l = n.to_ascii_lowercase();
+                matches!(l.as_str(), "bin" | "binaries" | "engine" | "x64" | "win64")
+                    || l.ends_with("_data")
+            })
+    })
 }
 
 /// Scan a user-selected custom folder (or auto-discovered collection root):
@@ -1559,6 +1722,7 @@ pub fn scan_custom_root(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let is_drive_root = root.file_name().is_none();
+    let children = direct_child_dirs(root);
 
     if !is_drive_root {
         let self_key = norm_detect_key(root);
@@ -1571,9 +1735,19 @@ pub fn scan_custom_root(
             return report;
         }
 
-        // Only short-circuit as a single game when `root` is NOT a known collection container
-        // AND directly exhibits root-level game markers.
-        if !is_collection_name(&root_name) && has_direct_game_root_markers(root) {
+        // Only short-circuit as a single game when `root` is NOT a known collection container,
+        // does not already contain multiple candidate game subfolders, AND directly exhibits
+        // root-level game markers.
+        let looks_like_multi_game_root = children
+            .iter()
+            .filter(|c| is_candidate_game_child(c))
+            .take(2)
+            .count()
+            >= 2;
+        if !is_collection_name(&root_name)
+            && !looks_like_multi_game_root
+            && has_direct_game_root_markers(root)
+        {
             let self_cls = classify_folder(root, strict);
             if self_cls.verdict == Verdict::Game {
                 report.games.push(self_cls);
@@ -1581,8 +1755,6 @@ pub fn scan_custom_root(
             }
         }
     }
-
-    let children = direct_child_dirs(root);
 
     // If `root` has no direct markers and is not a collection/drive root, check whether its children
     // are just internal game subdirectories (e.g. `Cyberpunk 2077/{bin,archive,engine}` or `Elden Ring/Game`).
@@ -1635,6 +1807,7 @@ pub fn scan_custom_root(
         }
 
         // Depth-2 expansion for wrapper category folders (e.g. `D:\Games\RPG\Witcher 3` or `D:\Games\Non-Steam\Hades`)
+        let mut cached_grandchildren: Option<Vec<PathBuf>> = None;
         let child_is_wrapper = is_collection_name(&cname)
             || (!has_direct_game_root_markers(&child) && {
                 let grand = direct_child_dirs(&child);
@@ -1646,17 +1819,21 @@ pub fn scan_custom_root(
                             .is_some_and(|n| !is_internal_subdir_name(n))
                     })
                     .count();
-                non_int >= 1
+                let is_wrap = non_int >= 1
                     && !grand.iter().any(|g| {
                         g.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
                             let l = n.to_ascii_lowercase();
                             l == "bin" || l == "binaries" || l == "engine" || l.ends_with("_data")
                         })
-                    })
+                    });
+                if is_wrap {
+                    cached_grandchildren = Some(grand);
+                }
+                is_wrap
             });
 
         if child_is_wrapper {
-            let grandchildren = direct_child_dirs(&child);
+            let grandchildren = cached_grandchildren.unwrap_or_else(|| direct_child_dirs(&child));
             let mut sub_games = Vec::new();
             let mut sub_review = Vec::new();
             let mut sub_skipped = Vec::new();
@@ -2013,5 +2190,180 @@ mod tests {
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join("Moonlighter.exe"), b"MZ").unwrap();
         assert!(!has_only_non_game_root_exes(&game));
+
+        // Common binary subdir (Binaries/) and >64 root files must not trigger false positive
+        let big = tmp.path().join("LargeRootGame");
+        fs::create_dir_all(big.join("Binaries")).unwrap();
+        for i in 0..80 {
+            fs::write(big.join(format!("aaa_{i:03}.txt")), b"x").unwrap();
+        }
+        fs::write(big.join("ffmpeg.exe"), b"MZ").unwrap();
+        fs::write(big.join("Binaries").join("RealGame.exe"), b"MZ").unwrap();
+        assert!(!has_only_non_game_root_exes(&big));
+    }
+
+    fn build_minimal_pe64(
+        imports: &[&str],
+        bss_only_section: bool,
+        num_rva_and_sizes: u32,
+        extra_dummy_sections: usize,
+    ) -> Vec<u8> {
+        let pe_off = 0x80usize;
+        let opt_size = 240usize; // standard PE32+ optional header with 16 data directories
+        let num_sections = 1 + extra_dummy_sections;
+        let sec_start = pe_off + 24 + opt_size;
+        let headers_end = sec_start + num_sections * 40;
+        let raw_ptr = headers_end.div_ceil(0x200) * 0x200;
+
+        let mut idata = Vec::new();
+        let desc_table_size = (imports.len() + 1) * 20;
+        let mut name_offsets = Vec::new();
+        let mut cursor = desc_table_size;
+        for dll in imports {
+            name_offsets.push(cursor as u32);
+            cursor += dll.len() + 1;
+        }
+        let sec_va: u32 = 0x2000;
+        for &noff in &name_offsets {
+            let mut desc = [0u8; 20];
+            desc[12..16].copy_from_slice(&(sec_va + noff).to_le_bytes());
+            desc[16..20].copy_from_slice(&(sec_va + 4).to_le_bytes());
+            idata.extend_from_slice(&desc);
+        }
+        idata.extend_from_slice(&[0u8; 20]); // null terminator descriptor
+        for dll in imports {
+            idata.extend_from_slice(dll.as_bytes());
+            idata.push(0);
+        }
+        if idata.len() < 0x200 {
+            idata.resize(0x200, 0);
+        }
+
+        let mut buf = vec![0u8; raw_ptr + idata.len()];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        buf[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        buf[pe_off + 6..pe_off + 8].copy_from_slice(&(num_sections as u16).to_le_bytes());
+        buf[pe_off + 20..pe_off + 22].copy_from_slice(&(opt_size as u16).to_le_bytes());
+
+        let opt_off = pe_off + 24;
+        buf[opt_off..opt_off + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        buf[opt_off + 60..opt_off + 64].copy_from_slice(&(raw_ptr as u32).to_le_bytes());
+        buf[opt_off + 108..opt_off + 112].copy_from_slice(&num_rva_and_sizes.to_le_bytes());
+        // DataDirectory[1] = Import Table at opt_off + 112 + 8
+        buf[opt_off + 120..opt_off + 124].copy_from_slice(&sec_va.to_le_bytes());
+        buf[opt_off + 124..opt_off + 128].copy_from_slice(&(desc_table_size as u32).to_le_bytes());
+
+        // Dummy sections before the real import section (tests >4 KiB section table)
+        for i in 0..extra_dummy_sections {
+            let s = sec_start + i * 40;
+            buf[s..s + 5].copy_from_slice(b".dum\0");
+            let dummy_va = 0x10_0000u32 + (i as u32) * 0x1000;
+            buf[s + 8..s + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+            buf[s + 12..s + 16].copy_from_slice(&dummy_va.to_le_bytes());
+        }
+
+        // Import section header
+        let s = sec_start + extra_dummy_sections * 40;
+        buf[s..s + 6].copy_from_slice(b".idata");
+        buf[s + 8..s + 12].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualSize
+        buf[s + 12..s + 16].copy_from_slice(&sec_va.to_le_bytes()); // VirtualAddress
+        if bss_only_section {
+            // BSS section: RawSize = 0, PointerToRawData = 0
+            buf[s + 16..s + 20].copy_from_slice(&0u32.to_le_bytes());
+            buf[s + 20..s + 24].copy_from_slice(&0u32.to_le_bytes());
+        } else {
+            buf[s + 16..s + 20].copy_from_slice(&(idata.len() as u32).to_le_bytes());
+            buf[s + 20..s + 24].copy_from_slice(&(raw_ptr as u32).to_le_bytes());
+        }
+        buf[raw_ptr..raw_ptr + idata.len()].copy_from_slice(&idata);
+        buf
+    }
+
+    #[test]
+    fn game_with_bundled_ffmpeg_and_cef_not_false_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Game with steam_api64.dll + DX12 PE Game.exe + tools/ffmpeg.exe (even larger than Game.exe)
+        let g1 = tmp.path().join("ActionRPG");
+        fs::create_dir_all(g1.join("tools")).unwrap();
+        let pe = build_minimal_pe64(&["d3d12.dll", "xinput1_4.dll"], false, 16, 0);
+        fs::write(g1.join("Game.exe"), &pe).unwrap();
+        fs::write(g1.join("steam_api64.dll"), vec![0u8; 4096]).unwrap();
+        fs::write(g1.join("tools").join("ffmpeg.exe"), vec![0u8; 512 * 1024]).unwrap();
+        let c1 = classify_folder(&g1, false);
+        assert_eq!(
+            c1.verdict,
+            Verdict::Game,
+            "bundled ffmpeg must not kill game: {c1:?}"
+        );
+        assert_eq!(
+            c1.main_exe.as_deref().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("Game.exe"))
+        );
+
+        // Modern game with in-game CEF browser + steam_api64.dll + DX11 PE
+        let g2 = tmp.path().join("OnlineTitle");
+        fs::create_dir_all(&g2).unwrap();
+        let pe_dx11 = build_minimal_pe64(&["d3d11.dll", "xinput1_4.dll"], false, 16, 0);
+        fs::write(g2.join("Game.exe"), &pe_dx11).unwrap();
+        fs::write(g2.join("steam_api64.dll"), vec![0u8; 4096]).unwrap();
+        fs::write(g2.join("libcef.dll"), vec![0u8; 4096]).unwrap();
+        fs::write(g2.join("icudtl.dat"), vec![0u8; 4096]).unwrap();
+        let c2 = classify_folder(&g2, false);
+        assert_eq!(
+            c2.verdict,
+            Verdict::Game,
+            "CEF in-game browser must not kill game: {c2:?}"
+        );
+
+        // Non-standard collection root with stray .exe + 2 game subfolders must not short-circuit
+        let vault = tmp.path().join("MyVault");
+        let sub1 = vault.join("GameOne");
+        let sub2 = vault.join("GameTwo");
+        fs::create_dir_all(&sub1).unwrap();
+        fs::create_dir_all(&sub2).unwrap();
+        fs::write(vault.join("BackupTool.exe"), vec![0u8; 4096]).unwrap();
+        fs::write(sub1.join("GameOne.exe"), vec![0u8; 4096]).unwrap();
+        fs::write(sub1.join("UnityPlayer.dll"), vec![0u8; 4096]).unwrap();
+        fs::write(sub2.join("GameTwo.exe"), vec![0u8; 4096]).unwrap();
+        fs::write(sub2.join("UnityPlayer.dll"), vec![0u8; 4096]).unwrap();
+        let rep = scan_custom_root(&vault, false, &HashSet::new(), &HashSet::new());
+        assert_eq!(
+            rep.games.len(),
+            2,
+            "must list both games separately: {rep:?}"
+        );
+    }
+
+    #[test]
+    fn pe_import_scanner_handles_truncated_bss_and_large_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Valid PE with >4 KiB section table (110 dummy sections -> 4832 B headers > 4 KiB)
+        let big_hdr = tmp.path().join("many_sections.exe");
+        let pe_big = build_minimal_pe64(&["vulkan-1.dll", "steam_api64.dll"], false, 16, 110);
+        fs::write(&big_hdr, &pe_big).unwrap();
+        let imports = scan_pe_game_imports(&big_hdr);
+        assert!(imports.contains(&"vulkan-1.dll".to_string()), "{imports:?}");
+        assert!(
+            imports.contains(&"steam_api64.dll".to_string()),
+            "{imports:?}"
+        );
+
+        // 2. BSS-only section (rsize == 0, rptr == 0) must not map RVAs to file offset 0
+        let bss_pe = tmp.path().join("bss.exe");
+        fs::write(&bss_pe, build_minimal_pe64(&["d3d12.dll"], true, 16, 0)).unwrap();
+        assert!(scan_pe_game_imports(&bss_pe).is_empty());
+
+        // 3. NumberOfRvaAndSizes < 2 must be rejected cleanly
+        let few_dd = tmp.path().join("few_dd.exe");
+        fs::write(&few_dd, build_minimal_pe64(&["d3d12.dll"], false, 1, 0)).unwrap();
+        assert!(scan_pe_game_imports(&few_dd).is_empty());
+
+        // 4. Truncated header must return empty without panic
+        let trunc = tmp.path().join("trunc.exe");
+        fs::write(&trunc, &pe_big[..300]).unwrap();
+        assert!(scan_pe_game_imports(&trunc).is_empty());
     }
 }

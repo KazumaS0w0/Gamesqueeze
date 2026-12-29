@@ -21,6 +21,7 @@ impl Lang {
         }
     }
 
+    #[cfg(test)]
     pub fn game_count(self, n: usize) -> String {
         match self {
             Self::Id => format!("{n} game"),
@@ -34,6 +35,7 @@ impl Lang {
         }
     }
 
+    #[cfg(test)]
     pub fn format_decimal(self, value: f64, unit: &str) -> String {
         let s = format!("{value:.1} {unit}");
         match self {

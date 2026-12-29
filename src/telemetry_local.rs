@@ -112,6 +112,42 @@ pub fn read_volume_io_bytes(drive: &str) -> Option<(u64, u64)> {
     any.then_some((total_r, total_w))
 }
 
+struct VolumeIoCache {
+    drive: String,
+    at: std::time::Instant,
+    value: Option<(u64, u64)>,
+}
+
+/// Cached wrapper over `read_volume_io_bytes` (~400 ms TTL) so concurrent 1s ticks from
+/// `monitor.rs` and `telemetry_local.rs` only issue a single `IOCTL_DISK_PERFORMANCE` call.
+pub(crate) fn cached_volume_io_bytes(drive: &str) -> Option<(u64, u64)> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<VolumeIoCache>>> =
+        std::sync::OnceLock::new();
+    let key = drive
+        .trim()
+        .trim_start_matches(r"\\?\")
+        .to_ascii_uppercase();
+    let now = std::time::Instant::now();
+    let mutex = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    {
+        let guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.as_ref()
+            && entry.drive == key
+            && now.saturating_duration_since(entry.at) < std::time::Duration::from_millis(400)
+        {
+            return entry.value;
+        }
+    }
+    let val = read_volume_io_bytes(drive);
+    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(VolumeIoCache {
+        drive: key,
+        at: now,
+        value: val,
+    });
+    val
+}
+
 #[derive(Default)]
 struct History {
     previous: Option<(f64, [Option<u64>; 3])>,
@@ -152,7 +188,7 @@ impl History {
         disk_io: Option<(u64, u64)>,
         proc_fallback: [Option<u64>; 3],
         cores: usize,
-    ) {
+    ) -> bool {
         let prev_proc = self.previous.replace((time, proc_fallback));
 
         // 1. CPU %: prefer real system CPU (captures wof.sys + NTFS kernel work), fallback to process CPU
@@ -219,12 +255,13 @@ impl History {
         };
 
         if cpu_val.is_none() && read_val.is_none() && write_val.is_none() {
-            return;
+            return false;
         }
         if self.points.len() == 60 {
             self.points.pop_front();
         }
         self.points.push_back([cpu_val, read_val, write_val]);
+        true
     }
 
     fn peak(&self, index: usize) -> f64 {
@@ -283,19 +320,32 @@ fn label(index: usize, value: Option<f64>) -> String {
 
 pub fn bind(ui: &crate::AppWindow) {
     use slint::ComponentHandle;
+    struct BindState {
+        history: History,
+        charts_populated: bool,
+        last_metric: i32,
+    }
     let weak = ui.as_weak();
-    let state = std::cell::RefCell::new(History::default());
+    let state = std::cell::RefCell::new(BindState {
+        history: History::default(),
+        charts_populated: false,
+        last_metric: -1,
+    });
     let start = std::time::Instant::now();
     let cores = std::thread::available_parallelism().map_or(0, usize::from);
     ui.on_sample_load(move |active| {
         let Some(u) = weak.upgrade() else { return };
-        let mut history = state.borrow_mut();
+        let mut st = state.borrow_mut();
         if active {
             let drv = u.get_active_job_drive().to_string();
             let sys_cpu = read_system_cpu_ticks();
-            let disk_io = read_volume_io_bytes(&drv);
-            let proc_fb = read();
-            history.push_live(
+            let disk_io = cached_volume_io_bytes(&drv);
+            let proc_fb = if sys_cpu.is_none() || disk_io.is_none() {
+                read()
+            } else {
+                [None; 3]
+            };
+            let pushed = st.history.push_live(
                 start.elapsed().as_secs_f64(),
                 &drv,
                 sys_cpu,
@@ -303,18 +353,53 @@ pub fn bind(ui: &crate::AppWindow) {
                 proc_fb,
                 cores,
             );
+            let latest = st.history.points.back().copied().unwrap_or([None; 3]);
+            u.set_cpu_value(label(0, latest[0]).into());
+            u.set_read_value(label(1, latest[1]).into());
+            u.set_write_value(label(2, latest[2]).into());
+            u.set_read_peak(format!("{:.0} MiB/s", st.history.peak(1)).into());
+            u.set_write_peak(format!("{:.0} MiB/s", st.history.peak(2)).into());
+            let metric = u.get_metric();
+            if pushed && st.history.points.len() == 1 {
+                u.set_cpu_chart(st.history.series(0));
+                u.set_read_chart(st.history.series(1));
+                u.set_write_chart(st.history.series(2));
+                st.charts_populated = true;
+                st.last_metric = metric;
+            } else if !st.history.points.is_empty() && (pushed || metric != st.last_metric) {
+                match metric {
+                    1 => {
+                        u.set_cpu_chart(st.history.series(0));
+                        st.charts_populated = true;
+                    }
+                    2 => {
+                        u.set_read_chart(st.history.series(1));
+                        st.charts_populated = true;
+                    }
+                    3 => {
+                        u.set_write_chart(st.history.series(2));
+                        st.charts_populated = true;
+                    }
+                    _ => {}
+                }
+                st.last_metric = metric;
+            }
         } else {
-            *history = History::default();
+            st.history = History::default();
+            st.last_metric = -1;
+            if st.charts_populated {
+                let empty = crate::rows(Vec::new());
+                u.set_cpu_chart(empty.clone());
+                u.set_read_chart(empty.clone());
+                u.set_write_chart(empty);
+                st.charts_populated = false;
+            }
+            u.set_cpu_value(label(0, None).into());
+            u.set_read_value(label(1, None).into());
+            u.set_write_value(label(2, None).into());
+            u.set_read_peak(format!("{:.0} MiB/s", st.history.peak(1)).into());
+            u.set_write_peak(format!("{:.0} MiB/s", st.history.peak(2)).into());
         }
-        let latest = history.points.back().copied().unwrap_or([None; 3]);
-        u.set_cpu_chart(history.series(0));
-        u.set_read_chart(history.series(1));
-        u.set_write_chart(history.series(2));
-        u.set_cpu_value(label(0, latest[0]).into());
-        u.set_read_value(label(1, latest[1]).into());
-        u.set_write_value(label(2, latest[2]).into());
-        u.set_read_peak(format!("{:.0} MiB/s", history.peak(1)).into());
-        u.set_write_peak(format!("{:.0} MiB/s", history.peak(2)).into());
     });
 }
 

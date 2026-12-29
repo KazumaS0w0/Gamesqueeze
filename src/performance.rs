@@ -12,9 +12,43 @@ fn worker_priority() {
             apply(mode).unwrap();
             assert_eq!(unsafe { GetThreadPriority(GetCurrentThread()) }, expected);
         }
+        {
+            let _guard = PriorityGuard::apply(0).unwrap();
+            assert_eq!(
+                unsafe { GetThreadPriority(GetCurrentThread()) },
+                THREAD_PRIORITY_IDLE
+            );
+        }
+        assert_eq!(
+            unsafe { GetThreadPriority(GetCurrentThread()) },
+            THREAD_PRIORITY_NORMAL
+        );
     })
     .join()
     .unwrap();
+}
+
+/// RAII guard that lowers/sets the current thread's scheduling priority and
+/// restores `THREAD_PRIORITY_NORMAL` automatically on drop.
+pub struct PriorityGuard {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl PriorityGuard {
+    pub fn apply(mode: i32) -> std::io::Result<Self> {
+        apply(mode)?;
+        Ok(Self {
+            _not_send: std::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for PriorityGuard {
+    fn drop(&mut self) {
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        }
+    }
 }
 
 pub fn apply(mode: i32) -> std::io::Result<()> {

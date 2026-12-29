@@ -4,7 +4,6 @@ import { Action, Hint, Label, Panel } from "types.slint";
 export component ShutdownModal inherits Rectangle {
     in-out property <int> seconds: 60;
     callback cancel();
-    callback trigger-now();
 
     background: #99000000;
 

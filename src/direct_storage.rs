@@ -61,7 +61,7 @@ pub enum Confidence {
 }
 
 impl Confidence {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn badge(self) -> &'static str {
         self.badge_localized(false)
     }
@@ -152,8 +152,11 @@ pub fn parse_sources(json_text: &str) -> Vec<DocSource> {
     out
 }
 
-pub fn bundled_sources() -> Vec<DocSource> {
-    parse_sources(include_str!("../data/directstorage.json"))
+pub fn bundled_sources() -> &'static [DocSource] {
+    static CACHE: std::sync::OnceLock<Vec<DocSource>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| parse_sources(include_str!("../data/directstorage.json")))
+        .as_slice()
 }
 
 pub fn match_source(

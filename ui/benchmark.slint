@@ -1,0 +1,791 @@
+import { Theme } from "theme.slint";
+import { Action, BenchmarkRow, GameBadge, Hint, Label, MonoLabel, Panel, Row } from "types.slint";
+import { ScrollView } from "std-widgets.slint";
+
+component BenchChip inherits Rectangle {
+    in property <string> text;
+    // 0 = neutral, 1 = lime (smart), 2 = positive/cyan (fastest/smallest), 3 = amber (DS)
+    in property <int> tone: 0;
+
+    height: 20px;
+    border-radius: 5px;
+    border-width: 1px;
+    background: root.tone == 1 ? Theme.lime-badge
+        : root.tone == 2 ? Theme.cyan-bg
+        : root.tone == 3 ? Theme.warning-bg
+        : Theme.control;
+    border-color: root.tone == 1 ? Theme.accent-border
+        : root.tone == 2 ? Theme.cyan-border
+        : root.tone == 3 ? Theme.warning-border
+        : Theme.border;
+
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        alignment: center;
+        Text {
+            vertical-alignment: center;
+            font-size: 10px;
+            font-weight: 700;
+            color: root.tone == 1 ? Theme.accent
+                : root.tone == 2 ? Theme.cyan
+                : root.tone == 3 ? Theme.warning
+                : Theme.muted;
+            text: root.text;
+        }
+    }
+}
+
+export component BenchmarkView inherits Panel {
+    in property <[Row]> bench-games;
+    in-out property <int> bench-game-idx: 0;
+    in property <[BenchmarkRow]> bench-results;
+    in property <string> bench-target-info: "";
+    in property <string> bench-progress-text: "";
+    in property <float> bench-progress: 0.0;
+    in property <string> bench-error: "";
+    in property <string> advice: "";
+    in property <int> bench-recommended-method: -1;
+    in property <bool> bench-skip-advice: false;
+    in property <string> bench-target-game-key: "";
+    in property <bool> bench-target-game-ds: false;
+    in property <int> bench-run-seq: 0;
+    in property <bool> busy: false;
+    in property <bool> testing: false;
+    in property <bool> still: false;
+
+    callback benchmark-file();
+    callback benchmark-selected-game(string);
+    callback cancel-benchmark();
+    callback apply-method(int);
+    callback compress-game(string, int, bool);
+
+    private property <bool> picker-open: false;
+    private property <bool> ds-armed: false;
+    private property <int> safe-idx: root.bench-games.length > 0
+        ? clamp(root.bench-game-idx, 0, root.bench-games.length - 1)
+        : 0;
+    private property <Row> current-game: root.bench-games.length > 0
+        ? root.bench-games[root.safe-idx]
+        : { name: "" };
+    private property <int> selected-method: root.bench-recommended-method >= 0 ? root.bench-recommended-method : 1;
+    changed bench-run-seq => {
+        root.selected-method = root.bench-recommended-method >= 0 ? root.bench-recommended-method : 1;
+        root.ds-armed = false;
+    }
+    changed bench-recommended-method => {
+        if root.bench-recommended-method >= 0 {
+            root.selected-method = root.bench-recommended-method;
+        }
+    }
+    changed bench-target-game-key => {
+        root.ds-armed = false;
+    }
+    private property <string> selected-method-label:
+        root.selected-method == 1 ? "LZX ★"
+        : root.selected-method == 3 ? "XPRESS16K"
+        : root.selected-method == 2 ? "XPRESS8K"
+        : "XPRESS4K";
+    private property <bool> narrow: root.width < 760px;
+
+    clip: true;
+
+    scroll := ScrollView {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        content-width: max(300px, self.width - 14px);
+        content-height: body.preferred-height;
+
+        body := VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: scroll.content-width;
+            padding: 18px;
+            spacing: 12px;
+
+            // Header
+            VerticalLayout {
+                spacing: 3px;
+                Label {
+                    font-size: 17px;
+                    font-weight: 700;
+                    text: @tr("" => "Bandingkan 4 metode kompresi WOF");
+                }
+                Text {
+                    font-size: 12px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                    text: @tr("" => "Menguji salinan sementara multi-titik pada folder scratch tanpa mengubah file asli. Pilih game dari Library atau pilih 1 file aset (.pak/.ucas/.rpf).");
+                }
+            }
+
+            // TARGET PICKER CARD
+            Rectangle {
+                border-radius: 10px;
+                border-width: 1px;
+                background: Theme.canvas;
+                border-color: Theme.border;
+
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            font-size: 10px;
+                            font-weight: 700;
+                            letter-spacing: 0.8px;
+                            color: Theme.subtle;
+                            text: @tr("" => "TARGET PENGUJIAN");
+                        }
+                        if root.bench-games.length > 0: MonoLabel {
+                            font-size: 11px;
+                            color: Theme.subtle;
+                            text: (root.safe-idx + 1) + " / " + root.bench-games.length + " " + @tr("" => "game siap uji");
+                        }
+                    }
+
+                    // Game Selector Row (Prev | Game Dropdown Button | Next)
+                    if root.bench-games.length > 0: HorizontalLayout {
+                        spacing: 6px;
+
+                        Action {
+                            width: 32px;
+                            height: 36px;
+                            caption: "‹";
+                            busy: root.busy || root.bench-games.length <= 1;
+                            run => {
+                                root.bench-game-idx = root.safe-idx > 0 ? root.safe-idx - 1 : root.bench-games.length - 1;
+                            }
+                        }
+
+                        // Clickable Game Pill (opens/closes quick picker list)
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 36px;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: root.picker-open ? Theme.accent-border : pick-t.has-hover ? Theme.line : Theme.border;
+                            background: pick-t.has-hover ? Theme.hover : Theme.panel;
+                            animate background, border-color { duration: root.still ? 0ms : 130ms; }
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 8px;
+
+                                GameBadge {
+                                    y: 5px;
+                                    size: 26px;
+                                    icon: root.current-game.icon;
+                                    has-icon: root.current-game.has-icon;
+                                    monogram: root.current-game.monogram;
+                                    tone: root.current-game.monogram-tone;
+                                }
+                                Label {
+                                    horizontal-stretch: 1;
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    text: root.current-game.name;
+                                }
+                                if root.current-game.can-override: BenchChip {
+                                    y: 8px;
+                                    text: "⚠ DS";
+                                    tone: 3;
+                                }
+                                MonoLabel {
+                                    font-size: 11.5px;
+                                    color: Theme.muted;
+                                    text: root.current-game.drive-label + " · " + root.current-game.size;
+                                }
+                                Path {
+                                    y: 14px;
+                                    width: 8px;
+                                    height: 8px;
+                                    viewbox-width: 8;
+                                    viewbox-height: 8;
+                                    stroke-width: 1.5px;
+                                    stroke-line-cap: round;
+                                    stroke-line-join: round;
+                                    stroke: Theme.muted;
+                                    commands: root.picker-open ? "M 1.5 5.5 L 4 2.5 L 6.5 5.5" : "M 1.5 2.5 L 4 5.5 L 6.5 2.5";
+                                }
+                            }
+
+                            accessible-role: button;
+                            accessible-label: @tr("" => "Pilih game dari Library");
+                            accessible-action-default => {
+                                if !root.busy { root.picker-open = !root.picker-open; }
+                            }
+
+                            pick-t := TouchArea {
+                                enabled: !root.busy;
+                                mouse-cursor: pointer;
+                                clicked => { root.picker-open = !root.picker-open; }
+                            }
+                        }
+
+                        Action {
+                            width: 32px;
+                            height: 36px;
+                            caption: "›";
+                            busy: root.busy || root.bench-games.length <= 1;
+                            run => {
+                                root.bench-game-idx = mod(root.safe-idx + 1, root.bench-games.length);
+                            }
+                        }
+                    }
+
+                    // Expandable Quick Game List (shows up to 8 visible rows with scroll if needed)
+                    if root.picker-open && root.bench-games.length > 0: Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        background: Theme.panel;
+                        height: min(210px, root.bench-games.length * 34px + 8px);
+                        clip: true;
+
+                        ScrollView {
+                            width: parent.width;
+                            height: parent.height;
+                            content-width: max(200px, self.width - 12px);
+                            content-height: root.bench-games.length * 34px + 8px;
+
+                            VerticalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                padding: 4px;
+                                spacing: 2px;
+
+                                for g[idx] in root.bench-games: Rectangle {
+                                    height: 32px;
+                                    border-radius: 6px;
+                                    background: idx == root.safe-idx ? Theme.lime-nav : gi-t.has-hover ? Theme.card-hi : transparent;
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+                                        Label {
+                                            horizontal-stretch: 1;
+                                            font-size: 12px;
+                                            font-weight: idx == root.safe-idx ? 700 : 500;
+                                            color: idx == root.safe-idx ? Theme.accent : Theme.text;
+                                            text: g.name;
+                                        }
+                                        if g.can-override: BenchChip {
+                                            y: 6px;
+                                            text: "⚠ DS";
+                                            tone: 3;
+                                        }
+                                        MonoLabel {
+                                            font-size: 11px;
+                                            color: Theme.muted;
+                                            text: g.drive-label + " · " + g.size;
+                                        }
+                                    }
+
+                                    gi-t := TouchArea {
+                                        enabled: !root.busy;
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.bench-game-idx = idx;
+                                            root.picker-open = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Action Buttons Row
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: LayoutAlignment.start;
+
+                        if root.bench-games.length > 0: Action {
+                            width: 162px;
+                            height: 34px;
+                            primary: true;
+                            busy: root.busy;
+                            caption: @tr("" => "Uji game ini");
+                            run => {
+                                root.picker-open = false;
+                                root.benchmark-selected-game(root.current-game.key);
+                            }
+                        }
+                        Action {
+                            width: 158px;
+                            height: 34px;
+                            primary: root.bench-games.length == 0;
+                            busy: root.busy;
+                            caption: @tr("" => "Pilih file aset…");
+                            run => {
+                                root.picker-open = false;
+                                root.benchmark-file();
+                            }
+                        }
+                        if root.testing: Action {
+                            width: 110px;
+                            height: 34px;
+                            danger: true;
+                            caption: @tr("" => "Batal uji");
+                            run => { root.cancel-benchmark(); }
+                        }
+                    }
+
+                    if root.bench-target-info != "": Text {
+                        font-size: 11.5px;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                        text: root.bench-target-info;
+                    }
+                }
+            }
+
+            // LIVE PROGRESS CARD (while running)
+            if root.testing: Rectangle {
+                border-radius: 10px;
+                border-width: 1px;
+                background: Theme.accent-bg;
+                border-color: Theme.accent-border;
+
+                VerticalLayout {
+                    padding: 13px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            font-size: 12.5px;
+                            font-weight: 700;
+                            color: Theme.accent;
+                            text: root.bench-progress-text != ""
+                                ? root.bench-progress-text
+                                : @tr("" => "Menguji 4 metode kompresi…");
+                        }
+                        MonoLabel {
+                            font-size: 12px;
+                            font-weight: 700;
+                            color: Theme.accent;
+                            text: round(clamp(root.bench-progress, 0.0, 1.0) * 100) + "%";
+                        }
+                    }
+
+                    Rectangle {
+                        height: 6px;
+                        border-radius: 3px;
+                        background: Theme.track;
+                        clip: true;
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width * clamp(root.bench-progress, 0.06, 1.0);
+                            height: parent.height;
+                            border-radius: 3px;
+                            background: Theme.accent;
+                            animate width {
+                                duration: root.still ? 0ms : 180ms;
+                                easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ERROR / CANCELLED BANNER
+            if root.bench-error != "" && !root.testing: Rectangle {
+                border-radius: 10px;
+                border-width: 1px;
+                background: Theme.warning-bg;
+                border-color: Theme.warning-border;
+
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Text {
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: Theme.warning;
+                        text: "!";
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        font-size: 12px;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        text: root.bench-error;
+                    }
+                }
+            }
+
+            // SMART RECOMMENDATION + DIRECT ACTIONS CARD
+            if root.bench-results.length > 0 && !root.testing && root.advice != "": Rectangle {
+                border-radius: 10px;
+                border-width: 1px;
+                background: root.bench-skip-advice ? Theme.warning-bg : Theme.accent-bg;
+                border-color: root.bench-skip-advice ? Theme.warning-border : Theme.accent-border;
+
+                VerticalLayout {
+                    padding: 13px;
+                    spacing: 9px;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 3px;
+                            Text {
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                color: root.bench-skip-advice ? Theme.warning : Theme.accent;
+                                text: root.bench-skip-advice
+                                    ? @tr("" => "SARAN: LEWATI KOMPRESI")
+                                    : @tr("" => "REKOMENDASI SMART");
+                            }
+                            Text {
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                                text: root.advice;
+                            }
+                        }
+                    }
+
+                    if !root.bench-skip-advice: HorizontalLayout {
+                        spacing: 8px;
+                        alignment: LayoutAlignment.start;
+
+                        Action {
+                            width: 178px;
+                            height: 32px;
+                            primary: true;
+                            busy: root.busy;
+                            caption: @tr("" => "Terapkan") + " " + root.selected-method-label;
+                            run => { root.apply-method(root.selected-method); }
+                        }
+                        if root.bench-target-game-key != "": Action {
+                            width: 218px;
+                            height: 32px;
+                            warning-solid: root.bench-target-game-ds && root.ds-armed;
+                            warning: root.bench-target-game-ds && !root.ds-armed;
+                            busy: root.busy;
+                            caption: root.bench-target-game-ds
+                                ? (root.ds-armed ? @tr("" => "Yakin? (DS)") + " · " + root.selected-method-label : @tr("" => "Kompres ⚠ (DS)") + " · " + root.selected-method-label)
+                                : @tr("" => "Kompres game ini") + " (" + root.selected-method-label + ")";
+                            run => {
+                                if root.bench-target-game-ds && !root.ds-armed {
+                                    root.ds-armed = true;
+                                } else {
+                                    root.ds-armed = false;
+                                    root.compress-game(root.bench-target-game-key, root.selected-method, root.bench-target-game-ds);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4-METHOD COMPARISON RESULTS CARD
+            if root.bench-results.length > 0 && !root.testing: Rectangle {
+                border-radius: 10px;
+                border-width: 1px;
+                background: Theme.canvas;
+                border-color: Theme.border;
+                clip: true;
+
+                VerticalLayout {
+                    spacing: 0px;
+
+                    // Table Header (exact same column geometry as rows below!)
+                    Rectangle {
+                        height: 32px;
+                        background: Theme.thead;
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 12px;
+
+                            Text {
+                                width: root.narrow ? 118px : 176px;
+                                vertical-alignment: center;
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                color: Theme.subtle;
+                                text: @tr("" => "METODE");
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                color: Theme.subtle;
+                                text: @tr("" => "PENGHEMATAN (HIJAU = LEBIH HEMAT)");
+                            }
+                            Text {
+                                width: root.narrow ? 148px : 186px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                color: Theme.subtle;
+                                text: @tr("" => "SEBELUM → SESUDAH");
+                            }
+                            Text {
+                                width: root.narrow ? 76px : 92px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                color: Theme.subtle;
+                                text: @tr("" => "KECEPATAN");
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border; }
+
+                    for r[idx] in root.bench-results: Rectangle {
+                        property <bool> is-sel: root.selected-method == r.method-id;
+                        height: 64px;
+                        background: is-sel ? Theme.lime-nav
+                            : row-t.has-hover ? Theme.card-hi
+                            : mod(idx, 2) == 1 ? Theme.zebra
+                            : transparent;
+                        animate background { duration: root.still ? 0ms : 130ms; }
+
+                        if idx > 0: Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: 1px;
+                            background: Theme.border;
+                        }
+
+                        if is-sel: Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: 3px;
+                            height: parent.height;
+                            background: Theme.accent;
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 12px;
+
+                            // Col 1: Method Name + Badges + Tagline
+                            VerticalLayout {
+                                width: root.narrow ? 118px : 176px;
+                                alignment: center;
+                                spacing: 3px;
+
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    alignment: LayoutAlignment.start;
+                                    MonoLabel {
+                                        font-size: 12.5px;
+                                        font-weight: 700;
+                                        color: is-sel ? Theme.accent : Theme.text;
+                                        text: r.name;
+                                    }
+                                    if r.is-recommended && !root.narrow: BenchChip {
+                                        text: @tr("" => "★ Smart");
+                                        tone: 1;
+                                    }
+                                    if !r.is-recommended && r.is-fastest && !root.narrow: BenchChip {
+                                        text: @tr("" => "Tercepat");
+                                        tone: 2;
+                                    }
+                                    if !r.is-recommended && !r.is-fastest && r.is-smallest && !root.narrow: BenchChip {
+                                        text: @tr("" => "Terhemat");
+                                        tone: 1;
+                                    }
+                                }
+                                Text {
+                                    font-size: 10.5px;
+                                    color: Theme.subtle;
+                                    overflow: elide;
+                                    text: r.tagline;
+                                }
+                            }
+
+                            // Col 2: Savings Progress Bar (Green = MORE savings!) + %
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 5px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        y: 5px;
+                                        height: 8px;
+                                        border-radius: 4px;
+                                        background: Theme.track;
+                                        clip: true;
+                                        Rectangle {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: r.saving-ratio > 0.005 ? max(4px, parent.width * clamp(r.saving-ratio, 0.0, 1.0)) : 0px;
+                                            height: parent.height;
+                                            border-radius: 4px;
+                                            background: r.is-recommended || is-sel ? Theme.accent : Theme.positive;
+                                            animate width {
+                                                duration: root.still ? 0ms : 260ms;
+                                                easing: cubic-bezier(0.16, 1.0, 0.3, 1.0);
+                                            }
+                                        }
+                                    }
+                                    MonoLabel {
+                                        width: 48px;
+                                        horizontal-alignment: right;
+                                        font-size: 12.5px;
+                                        font-weight: 700;
+                                        color: r.saving-ratio > 0.03 ? (r.is-recommended || is-sel ? Theme.accent : Theme.positive) : Theme.muted;
+                                        text: r.saving-pct;
+                                    }
+                                }
+                                MonoLabel {
+                                    font-size: 10.5px;
+                                    color: Theme.subtle;
+                                    text: @tr("" => "Sampel:") + " " + r.sample-before-after;
+                                }
+                            }
+
+                            // Col 3: Projected Before -> After + Saved Bytes
+                            VerticalLayout {
+                                width: root.narrow ? 148px : 186px;
+                                alignment: center;
+                                spacing: 3px;
+
+                                MonoLabel {
+                                    horizontal-alignment: right;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: Theme.text;
+                                    text: r.proj-before-after;
+                                }
+                                MonoLabel {
+                                    horizontal-alignment: right;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: r.saving-ratio > 0.03 ? Theme.accent : Theme.subtle;
+                                    text: r.proj-saved;
+                                }
+                            }
+
+                            // Col 4: Speed (MiB/s) + Duration (ms)
+                            VerticalLayout {
+                                width: root.narrow ? 76px : 92px;
+                                alignment: center;
+                                spacing: 3px;
+
+                                MonoLabel {
+                                    horizontal-alignment: right;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: r.is-fastest ? Theme.cyan : Theme.text;
+                                    text: r.speed-label;
+                                }
+                                MonoLabel {
+                                    horizontal-alignment: right;
+                                    font-size: 10.5px;
+                                    color: Theme.subtle;
+                                    text: r.duration-label;
+                                }
+                            }
+                        }
+
+                        accessible-role: button;
+                        accessible-label: r.name + " " + r.saving-pct;
+                        accessible-action-default => { root.selected-method = r.method-id; }
+
+                        row-t := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.selected-method = r.method-id; }
+                        }
+                    }
+                }
+            }
+
+            // EMPTY STATE (4-method quick guide before running first test)
+            if root.bench-results.length == 0 && !root.testing: Rectangle {
+                border-radius: 10px;
+                border-width: 1px;
+                background: Theme.canvas;
+                border-color: Theme.border;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    Text {
+                        font-size: 10px;
+                        font-weight: 700;
+                        letter-spacing: 0.8px;
+                        color: Theme.subtle;
+                        text: @tr("" => "YANG AKAN DIBANDINGKAN");
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        for info in [
+                            { title: "LZX ★", desc: @tr("" => "Hemat maksimal (~35–55%), ideal untuk SSD modern.") },
+                            { title: "XPRESS16K", desc: @tr("" => "Hemat besar dengan proses kompresi jauh lebih cepat.") },
+                            { title: "XPRESS8K", desc: @tr("" => "Seimbang antara hemat ruang dan beban CPU ringan.") },
+                            { title: "XPRESS4K", desc: @tr("" => "Tercepat dengan beban CPU paling rendah saat bermain.") }
+                        ]: Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            background: Theme.panel;
+                            border-color: Theme.border;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 4px;
+                                MonoLabel {
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: info.title == "LZX ★" ? Theme.accent : Theme.text;
+                                    text: info.title;
+                                }
+                                Text {
+                                    font-size: 11px;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                    text: info.desc;
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        font-size: 11.5px;
+                        color: Theme.subtle;
+                        wrap: word-wrap;
+                        text: @tr("" => "Pilih game di atas lalu klik 'Uji game ini' untuk mengukur rasio hemat nyata, proyeksi ukuran sebelum → sesudah, dan kecepatan MiB/s keempat metode sekaligus.");
+                    }
+                }
+            }
+        }
+    }
+}

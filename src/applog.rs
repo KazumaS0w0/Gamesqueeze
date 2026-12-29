@@ -1,11 +1,12 @@
 use std::{
+    cell::Cell,
     collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -442,6 +443,12 @@ fn rotate_if_oversized(dir: &Path, date: &str, max_bytes: u64) -> io::Result<()>
     if meta.len() < max_bytes {
         return Ok(());
     }
+    // Atomically move the active log to a staging name FIRST so a sharing violation / AV lock
+    // never destroys existing .1/.2/.3 backups.
+    let staging = dir.join(format!("gamesqueeze-{date}.rotating.log"));
+    let _ = fs::remove_file(&staging);
+    fs::rename(&active, &staging)?;
+
     let oldest = dir.join(format!("gamesqueeze-{date}.{MAX_ROTATED_BACKUPS}.log"));
     let _ = fs::remove_file(&oldest);
     for idx in (1..MAX_ROTATED_BACKUPS).rev() {
@@ -452,8 +459,20 @@ fn rotate_if_oversized(dir: &Path, date: &str, max_bytes: u64) -> io::Result<()>
         }
     }
     let first_backup = dir.join(format!("gamesqueeze-{date}.1.log"));
-    let _ = fs::rename(&active, &first_backup);
+    fs::rename(&staging, &first_backup)?;
     Ok(())
+}
+
+fn daily_sort_key(name: &str) -> (&str, u32) {
+    let stem = name
+        .strip_prefix("gamesqueeze-")
+        .and_then(|s| s.strip_suffix(".log"))
+        .unwrap_or(name);
+    if let Some((date_part, num_part)) = stem.split_once('.') {
+        (date_part, num_part.parse::<u32>().unwrap_or(u32::MAX))
+    } else {
+        (stem, 0)
+    }
 }
 
 fn prune_old_logs(dir: &Path, today_ordinal: i64, keep_daily: usize, keep_crashes: usize) {
@@ -474,8 +493,12 @@ fn prune_old_logs(dir: &Path, today_ordinal: i64, keep_daily: usize, keep_crashe
             crash_files.push((name, path));
         }
     }
-    // Descending sort by ISO filename keeps newest files first.
-    daily_files.sort_by(|a, b| b.0.cmp(&a.0));
+    // Sort newest date first, and within the same date: active (.log = 0) before .1 before .2 before .3.
+    daily_files.sort_by(|a, b| {
+        let (da, na) = daily_sort_key(&a.0);
+        let (db, nb) = daily_sort_key(&b.0);
+        db.cmp(da).then_with(|| na.cmp(&nb))
+    });
     for (idx, (name, path)) in daily_files.into_iter().enumerate() {
         let date_part = name
             .strip_prefix("gamesqueeze-")
@@ -540,6 +563,7 @@ struct LoggerState {
     active_date: String,
     writer: Option<BufWriter<File>>,
     bytes_written: u64,
+    rotation_retry_at: u64,
     next_seq: u64,
     entries: VecDeque<LogEntry>,
     unread_errors: usize,
@@ -552,28 +576,40 @@ impl LoggerState {
             active_date: String::new(),
             writer: None,
             bytes_written: 0,
+            rotation_retry_at: MAX_LOG_FILE_BYTES,
             next_seq: 1,
             entries: VecDeque::with_capacity(256),
             unread_errors: 0,
         }
     }
 
-    fn ensure_writer(&mut self, date: &str) {
+    fn ensure_writer(&mut self, date: &str, day_ordinal: i64) {
         let Some(dir) = self.dir.clone() else {
             return;
         };
-        let need_rotate = self.bytes_written >= MAX_LOG_FILE_BYTES;
-        if self.writer.is_some() && self.active_date == date && !need_rotate {
+        let date_changed = self.active_date != date;
+        let need_rotate = self.bytes_written >= self.rotation_retry_at;
+        if self.writer.is_some() && !date_changed && !need_rotate {
             return;
         }
         if let Some(mut w) = self.writer.take() {
             let _ = w.flush();
         }
         let _ = fs::create_dir_all(&dir);
-        let _ = rotate_if_oversized(&dir, date, MAX_LOG_FILE_BYTES);
+        if date_changed && !self.active_date.is_empty() {
+            prune_old_logs(&dir, day_ordinal, KEEP_DAILY_FILES, KEEP_CRASH_FILES);
+            self.rotation_retry_at = MAX_LOG_FILE_BYTES;
+        }
+        let rot_ok = rotate_if_oversized(&dir, date, MAX_LOG_FILE_BYTES).is_ok();
         let path = daily_file_path(&dir, date);
         if let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) {
             self.bytes_written = file.metadata().map(|m| m.len()).unwrap_or(0);
+            self.rotation_retry_at = if rot_ok {
+                MAX_LOG_FILE_BYTES
+            } else {
+                // Active log was temporarily locked (e.g. AV scanner): back off 1 MiB before retry.
+                self.bytes_written.saturating_add(1024 * 1024)
+            };
             self.active_date = date.to_owned();
             self.writer = Some(BufWriter::new(file));
         }
@@ -604,14 +640,14 @@ impl LoggerState {
         };
         self.next_seq += 1;
         if level == Level::Error {
-            self.unread_errors += 1;
+            self.unread_errors = (self.unread_errors + 1).min(MAX_RING_ENTRIES);
         }
         if self.entries.len() >= MAX_RING_ENTRIES {
             self.entries.pop_front();
         }
         self.entries.push_back(entry.clone());
 
-        self.ensure_writer(&stamp.date);
+        self.ensure_writer(&stamp.date, stamp.day_ordinal);
         if let Some(w) = self.writer.as_mut() {
             let line = format_log_line(&entry);
             if writeln!(w, "{line}").is_ok() {
@@ -628,12 +664,20 @@ impl LoggerState {
 
 type UiNotifier = Box<dyn Fn() + Send + Sync>;
 static STATE: OnceLock<Mutex<LoggerState>> = OnceLock::new();
+static LOG_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static NOTIFIER: OnceLock<Mutex<Option<UiNotifier>>> = OnceLock::new();
-static LOG_VERSION: AtomicU64 = AtomicU64::new(0);
 static NOTIFY_PENDING: AtomicBool = AtomicBool::new(false);
 
 fn state() -> &'static Mutex<LoggerState> {
     STATE.get_or_init(|| Mutex::new(LoggerState::new()))
+}
+
+fn lock_state() -> MutexGuard<'static, LoggerState> {
+    state().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn log_dir_slot() -> &'static Mutex<Option<PathBuf>> {
+    LOG_DIR.get_or_init(|| Mutex::new(None))
 }
 
 fn notifier_slot() -> &'static Mutex<Option<UiNotifier>> {
@@ -641,11 +685,11 @@ fn notifier_slot() -> &'static Mutex<Option<UiNotifier>> {
 }
 
 fn notify_ui() {
-    LOG_VERSION.fetch_add(1, Ordering::Release);
-    if !NOTIFY_PENDING.swap(true, Ordering::AcqRel)
-        && let Ok(guard) = notifier_slot().lock()
-        && let Some(cb) = guard.as_ref()
-    {
+    let guard = notifier_slot().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(cb) = guard.as_ref() else {
+        return;
+    };
+    if !NOTIFY_PENDING.swap(true, Ordering::AcqRel) {
         cb();
     }
 }
@@ -656,15 +700,15 @@ pub fn ack_ui_notify() {
 }
 
 pub fn set_ui_notifier(cb: impl Fn() + Send + Sync + 'static) {
-    if let Ok(mut guard) = notifier_slot().lock() {
-        *guard = Some(Box::new(cb));
-    }
+    let mut guard = notifier_slot().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(Box::new(cb));
+    NOTIFY_PENDING.store(false, Ordering::Release);
 }
 
 pub fn clear_ui_notifier() {
-    if let Ok(mut guard) = notifier_slot().lock() {
-        *guard = None;
-    }
+    let mut guard = notifier_slot().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+    NOTIFY_PENDING.store(false, Ordering::Release);
 }
 
 /// Initialize persistent file logging in `dir`, prune stale log files (>14 days),
@@ -673,21 +717,27 @@ pub fn init(dir: PathBuf) {
     let stamp = local_now();
     let _ = fs::create_dir_all(&dir);
     prune_old_logs(&dir, stamp.day_ordinal, KEEP_DAILY_FILES, KEEP_CRASH_FILES);
-    let today_path = daily_file_path(&dir, &stamp.date);
-    if let Ok(mut st) = state().lock() {
-        let mut seq = 1u64;
-        let (rehydrated, panic_unread) = rehydrate_tail(&today_path, &mut seq);
-        st.dir = Some(dir);
-        st.entries = rehydrated;
-        st.next_seq = seq;
-        st.unread_errors = panic_unread;
-        st.ensure_writer(&stamp.date);
+    {
+        let mut d = log_dir_slot().lock().unwrap_or_else(|e| e.into_inner());
+        *d = Some(dir.clone());
     }
-    LOG_VERSION.fetch_add(1, Ordering::Release);
+    let today_path = daily_file_path(&dir, &stamp.date);
+    let mut st = lock_state();
+    let mut seq = 1u64;
+    let (rehydrated, panic_unread) = rehydrate_tail(&today_path, &mut seq);
+    st.dir = Some(dir);
+    st.entries = rehydrated;
+    st.next_seq = seq;
+    st.unread_errors = panic_unread.min(MAX_RING_ENTRIES);
+    st.rotation_retry_at = MAX_LOG_FILE_BYTES;
+    st.ensure_writer(&stamp.date, stamp.day_ordinal);
 }
 
 pub fn current_dir() -> Option<PathBuf> {
-    state().lock().ok().and_then(|st| st.dir.clone())
+    log_dir_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 pub fn record(
@@ -698,7 +748,8 @@ pub fn record(
     message: impl Into<String>,
     detail: Option<String>,
 ) {
-    if let Ok(mut st) = state().lock() {
+    {
+        let mut st = lock_state();
         st.push(
             level,
             category,
@@ -745,6 +796,37 @@ pub fn error(
     record(Level::Error, category, code, target, message, detail);
 }
 
+fn contains_ci(haystack: &str, needle_lower: &str, needle_is_ascii: bool) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_is_ascii && haystack.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        let hb = haystack.as_bytes();
+        return hb.len() >= nb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+/// Fast zero-clone summary counts for badge/header updates when the Logs page is not open.
+pub fn counts() -> LogCounts {
+    let st = lock_state();
+    let mut c = LogCounts {
+        total: st.entries.len(),
+        unread_errors: st.unread_errors,
+        ..Default::default()
+    };
+    for entry in &st.entries {
+        match entry.level {
+            Level::Error => c.errors += 1,
+            Level::Warn => c.warns += 1,
+            Level::Ok => c.oks += 1,
+            Level::Info => c.infos += 1,
+        }
+    }
+    c
+}
+
 /// Return matching log entries ordered newest-first for immediate UI inspection.
 pub fn snapshot_filtered(
     level_filter: i32,
@@ -754,10 +836,9 @@ pub fn snapshot_filtered(
     let want_level = Level::from_filter(level_filter);
     let want_cat = Category::from_filter(category_filter);
     let q = query.trim().to_lowercase();
+    let q_ascii = q.is_ascii();
 
-    let Ok(st) = state().lock() else {
-        return (Vec::new(), LogCounts::default());
-    };
+    let st = lock_state();
     let mut counts = LogCounts {
         total: st.entries.len(),
         unread_errors: st.unread_errors,
@@ -778,21 +859,21 @@ pub fn snapshot_filtered(
             continue;
         }
         if !q.is_empty() {
-            let hit = entry.message.to_lowercase().contains(&q)
+            let hit = contains_ci(&entry.message, &q, q_ascii)
                 || entry
                     .target
                     .as_deref()
-                    .is_some_and(|s| s.to_lowercase().contains(&q))
+                    .is_some_and(|s| contains_ci(s, &q, q_ascii))
                 || entry
                     .code
                     .as_deref()
-                    .is_some_and(|s| s.to_lowercase().contains(&q))
+                    .is_some_and(|s| contains_ci(s, &q, q_ascii))
                 || entry
                     .detail
                     .as_deref()
-                    .is_some_and(|s| s.to_lowercase().contains(&q))
-                || entry.category.code_str().to_lowercase().contains(&q)
-                || entry.level.code_str().to_lowercase().contains(&q);
+                    .is_some_and(|s| contains_ci(s, &q, q_ascii))
+                || contains_ci(entry.category.code_str(), &q, q_ascii)
+                || contains_ci(entry.level.code_str(), &q, q_ascii);
             if !hit {
                 continue;
             }
@@ -803,14 +884,13 @@ pub fn snapshot_filtered(
 }
 
 pub fn mark_errors_read() {
-    if let Ok(mut st) = state().lock() {
-        st.unread_errors = 0;
-    }
+    lock_state().unread_errors = 0;
 }
 
 /// Clear only the in-memory session view and unread error badge; on-disk daily audit logs stay intact.
 pub fn clear_session_view() {
-    if let Ok(mut st) = state().lock() {
+    {
+        let mut st = lock_state();
         st.entries.clear();
         st.unread_errors = 0;
     }
@@ -820,8 +900,23 @@ pub fn clear_session_view() {
 /// Install a panic hook that synchronously flushes both the daily `.log` and a dedicated
 /// `crash-YYYY-MM-DD-HHMMSS.log` with location, thread name, and full Rust backtrace.
 pub fn install_panic_hook() {
+    thread_local! {
+        static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+    }
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
+        if IN_PANIC_HOOK.with(|f| f.replace(true)) {
+            prev(panic_info);
+            return;
+        }
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                IN_PANIC_HOOK.with(|f| f.set(false));
+            }
+        }
+        let _guard = ResetGuard;
+
         let payload = panic_info
             .payload()
             .downcast_ref::<&str>()
@@ -846,32 +941,40 @@ pub fn install_panic_hook() {
         let msg = format!("Application panic: {payload}");
         let stamp = local_now();
 
-        if let Ok(mut st) = state().lock() {
-            let entry = st.push(
-                Level::Error,
-                Category::App,
-                Some("PANIC"),
-                Some(&location),
-                msg.clone(),
-                Some(detail.clone()),
-                true,
-            );
-            if let Some(dir) = &st.dir {
-                let crash_path = dir.join(format!("crash-{}.log", stamp.compact));
-                if let Ok(mut f) = File::create(crash_path) {
-                    let report = format!(
-                        "GameSqueeze Crash Report · v{}\nTimestamp : {}\nThread    : {}\nLocation  : {}\nMessage   : {}\n\nBacktrace:\n{}\n\nLog Line:\n{}\n",
-                        env!("CARGO_PKG_VERSION"),
-                        stamp.full,
-                        thread_name,
-                        location,
-                        payload,
-                        bt,
-                        format_log_line(&entry),
-                    );
-                    let _ = f.write_all(report.as_bytes());
-                    let _ = f.sync_all();
-                }
+        let log_line = match state().try_lock() {
+            Ok(mut st) => {
+                let entry = st.push(
+                    Level::Error,
+                    Category::App,
+                    Some("PANIC"),
+                    Some(&location),
+                    msg.clone(),
+                    Some(detail.clone()),
+                    true,
+                );
+                format_log_line(&entry)
+            }
+            Err(_) => format!(
+                "{} | ERROR | APP      | [PANIC] {} :: {}",
+                stamp.full, location, msg
+            ),
+        };
+        let dir = log_dir_slot().try_lock().ok().and_then(|g| g.clone());
+        if let Some(dir) = dir {
+            let crash_path = dir.join(format!("crash-{}.log", stamp.compact));
+            if let Ok(mut f) = File::create(crash_path) {
+                let report = format!(
+                    "GameSqueeze Crash Report · v{}\nTimestamp : {}\nThread    : {}\nLocation  : {}\nMessage   : {}\n\nBacktrace:\n{}\n\nLog Line:\n{}\n",
+                    env!("CARGO_PKG_VERSION"),
+                    stamp.full,
+                    thread_name,
+                    location,
+                    payload,
+                    bt,
+                    log_line,
+                );
+                let _ = f.write_all(report.as_bytes());
+                let _ = f.sync_all();
             }
         }
         prev(panic_info);
@@ -901,22 +1004,30 @@ pub fn copy_to_clipboard(text: &str) -> io::Result<()> {
         }
         let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
         if hmem.is_null() {
+            let err = io::Error::last_os_error();
             CloseClipboard();
-            return Err(io::Error::last_os_error());
+            return Err(err);
         }
         let ptr = GlobalLock(hmem);
         if ptr.is_null() {
+            let err = io::Error::last_os_error();
             GlobalFree(hmem);
             CloseClipboard();
-            return Err(io::Error::last_os_error());
+            return Err(err);
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
         GlobalUnlock(hmem);
-        EmptyClipboard();
-        if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+        if EmptyClipboard() == 0 {
+            let err = io::Error::last_os_error();
             GlobalFree(hmem);
             CloseClipboard();
-            return Err(io::Error::last_os_error());
+            return Err(err);
+        }
+        if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+            let err = io::Error::last_os_error();
+            GlobalFree(hmem);
+            CloseClipboard();
+            return Err(err);
         }
         CloseClipboard();
     }
@@ -1078,5 +1189,46 @@ mod tests {
         );
         assert_eq!(st.unread_errors, 1);
         assert_eq!(st.entries.len(), 3);
+    }
+
+    #[test]
+    fn s1_notifier_not_latched_before_registration() {
+        use std::sync::{Arc, atomic::AtomicUsize};
+        clear_ui_notifier();
+        // Logging before UI notifier is registered must NOT latch NOTIFY_PENDING = true
+        notify_ui();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h2 = hits.clone();
+        set_ui_notifier(move || {
+            h2.fetch_add(1, Ordering::SeqCst);
+        });
+        notify_ui();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // Coalesces until acknowledged
+        notify_ui();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        ack_ui_notify();
+        notify_ui();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        clear_ui_notifier();
+    }
+
+    #[test]
+    fn s4_prune_removes_oldest_rotation_first() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "gamesqueeze-2026-12-26.log",
+            "gamesqueeze-2026-12-26.1.log",
+            "gamesqueeze-2026-12-26.2.log",
+            "gamesqueeze-2026-12-26.3.log",
+        ] {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let today = parse_date_ordinal("2026-12-26").unwrap();
+        prune_old_logs(dir.path(), today, 2, 10);
+        assert!(dir.path().join("gamesqueeze-2026-12-26.log").exists());
+        assert!(dir.path().join("gamesqueeze-2026-12-26.1.log").exists());
+        assert!(!dir.path().join("gamesqueeze-2026-12-26.2.log").exists());
+        assert!(!dir.path().join("gamesqueeze-2026-12-26.3.log").exists());
     }
 }

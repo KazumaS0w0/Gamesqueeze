@@ -50,7 +50,7 @@ fn command(path: &Path) -> io::Result<String> {
 }
 fn state(k: &RegKey, expected: &str) -> io::Result<bool> {
     match k.get_value::<String, _>(NAME) {
-        Ok(s) if s == expected => Ok(true),
+        Ok(s) if s.eq_ignore_ascii_case(expected) => Ok(true),
         Ok(_) => Err(io::Error::other(
             "Entri GameSqueeze menunjuk ke instalasi lain",
         )),
@@ -164,10 +164,43 @@ fn claim(name: &str, silent: bool) -> io::Result<Option<OwnedHandle>> {
     }
 }
 
+pub struct InstanceGuard {
+    event: OwnedHandle,
+    _mutex: Option<OwnedHandle>,
+}
+
+fn create_app_mutex(name: &str) -> Option<OwnedHandle> {
+    let key = name.encode_utf16().chain([0]).collect::<Vec<_>>();
+    unsafe {
+        let h = CreateMutexW(std::ptr::null(), 0, key.as_ptr());
+        if h.is_null() {
+            None
+        } else {
+            Some(OwnedHandle::from_raw_handle(h))
+        }
+    }
+}
+
 use crate::{AppWindow, DesktopTray, store};
 use slint::{CloseRequestResponse, ComponentHandle, PlatformError};
-pub fn instance(silent: bool) -> io::Result<Option<OwnedHandle>> {
-    claim(r"Local\GameSqueeze.Show.v1", silent)
+pub fn instance_with_retry(silent: bool, after_update: bool) -> io::Result<Option<InstanceGuard>> {
+    let attempts = if after_update { 50 } else { 1 };
+    for i in 0..attempts {
+        match claim(r"Local\GameSqueeze.Show.v1", silent || after_update)? {
+            Some(event) => {
+                let mutex = create_app_mutex(r"Local\GameSqueeze.Mutex.v1");
+                return Ok(Some(InstanceGuard {
+                    event,
+                    _mutex: mutex,
+                }));
+            }
+            None if i + 1 < attempts => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
 }
 #[test]
 fn saved_theme() {
@@ -222,6 +255,11 @@ fn e03_settings() {
     assert!(!pref(&db, "scan_on_open", true, None).unwrap());
 }
 
+fn url_matches_allowed(url: &str, prefix: &str) -> bool {
+    url.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+}
+
 pub fn open_external_url(url: &str) -> bool {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://")
@@ -229,8 +267,9 @@ pub fn open_external_url(url: &str) -> bool {
     {
         return false;
     }
-    let allowed = trimmed.starts_with(crate::self_update::REPO_URL)
-        || trimmed.starts_with("https://github.com/microsoft/DirectStorage");
+    let allowed = url_matches_allowed(trimmed, crate::self_update::REPO_URL)
+        || url_matches_allowed(trimmed, "https://github.com/microsoft/DirectStorage")
+        || url_matches_allowed(trimmed, "https://slint.dev");
     if !allowed {
         return false;
     }
@@ -259,6 +298,38 @@ fn j14_notify() {
     assert!(!should_notify(false, 1));
     assert!(should_notify(true, 1));
     assert!(!should_notify(true, 3));
+}
+
+#[test]
+fn s2_balloon_nul_and_url_allowlist() {
+    let mut buf = [0xFFFFu16; 8];
+    copy_utf16_nul(&mut buf, "1234567890");
+    assert_eq!(buf[7], 0);
+    // Surrogate pair (😀 = 2 UTF-16 units) must never be split at limit boundary
+    let mut sbuf = [0xFFFFu16; 4];
+    copy_utf16_nul(&mut sbuf, "ab😀");
+    assert_eq!(&sbuf[..3], &[b'a' as u16, b'b' as u16, 0]);
+
+    assert!(url_matches_allowed(
+        crate::self_update::REPO_URL,
+        crate::self_update::REPO_URL
+    ));
+    assert!(url_matches_allowed(
+        "https://github.com/KazumaS0w0/Gamesqueeze/releases",
+        crate::self_update::REPO_URL
+    ));
+    assert!(!url_matches_allowed(
+        "https://github.com/KazumaS0w0/Gamesqueeze-evil",
+        crate::self_update::REPO_URL
+    ));
+    assert!(url_matches_allowed(
+        "https://slint.dev",
+        "https://slint.dev"
+    ));
+    assert!(!url_matches_allowed(
+        "https://slint.dev.evil.com",
+        "https://slint.dev"
+    ));
 }
 
 pub const ICON_ICO: &[u8] = include_bytes!("../assets/gamesqueeze.ico");
@@ -352,6 +423,26 @@ fn f05_icon_ico() {
     );
 }
 
+fn copy_utf16_nul(dst: &mut [u16], text: &str) {
+    if dst.is_empty() {
+        return;
+    }
+    let limit = dst.len() - 1;
+    let mut i = 0usize;
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        if i + encoded.len() > limit {
+            break;
+        }
+        for &unit in encoded.iter() {
+            dst[i] = unit;
+            i += 1;
+        }
+    }
+    dst[i] = 0;
+}
+
 pub fn notify_balloon(title: &str, body: &str) {
     use windows_sys::Win32::{
         Foundation::HWND,
@@ -394,15 +485,9 @@ pub fn notify_balloon(title: &str, body: &str) {
         data.uFlags = NIF_INFO | NIF_TIP | if !hicon.is_null() { NIF_ICON } else { 0 };
         data.hIcon = hicon;
         data.dwInfoFlags = NIIF_INFO;
-        for (dst, ch) in data.szTip.iter_mut().zip("GameSqueeze".encode_utf16()) {
-            *dst = ch;
-        }
-        for (dst, ch) in data.szInfoTitle.iter_mut().zip(title.encode_utf16()) {
-            *dst = ch;
-        }
-        for (dst, ch) in data.szInfo.iter_mut().zip(body.encode_utf16()) {
-            *dst = ch;
-        }
+        copy_utf16_nul(&mut data.szTip, "GameSqueeze");
+        copy_utf16_nul(&mut data.szInfoTitle, &title);
+        copy_utf16_nul(&mut data.szInfo, &body);
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
         if added {
             std::thread::sleep(std::time::Duration::from_secs(4));
@@ -479,6 +564,7 @@ unsafe extern "system" fn taskbar_wnd_proc(
 }
 
 struct TaskbarWatcher {
+    hwnd_raw: usize,
     thread_id: u32,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -501,7 +587,7 @@ impl TaskbarWatcher {
         if let Ok(mut guard) = TASKBAR_CALLBACK.lock() {
             *guard = Some(Box::new(on_restart));
         }
-        let (tx, rx) = mpsc::channel::<u32>();
+        let (tx, rx) = mpsc::channel::<(usize, u32)>();
         let handle = std::thread::spawn(move || {
             let class_name: Vec<u16> = "GameSqueezeTaskbarWatcher\0".encode_utf16().collect();
             let wc = WNDCLASSW {
@@ -531,7 +617,7 @@ impl TaskbarWatcher {
                 )
             };
             let tid = unsafe { GetCurrentThreadId() };
-            let _ = tx.send(if hwnd.is_null() { 0 } else { tid });
+            let _ = tx.send((hwnd as usize, if hwnd.is_null() { 0 } else { tid }));
             if hwnd.is_null() {
                 return;
             }
@@ -546,12 +632,13 @@ impl TaskbarWatcher {
                 windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
             }
         });
-        let tid = rx.recv().ok()?;
-        if tid == 0 {
+        let (hwnd_raw, tid) = rx.recv().ok()?;
+        if tid == 0 || hwnd_raw == 0 {
             let _ = handle.join();
             return None;
         }
         Some(Self {
+            hwnd_raw,
             thread_id: tid,
             handle: Some(handle),
         })
@@ -560,11 +647,19 @@ impl TaskbarWatcher {
 
 impl Drop for TaskbarWatcher {
     fn drop(&mut self) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            PostMessageW, PostThreadMessageW, WM_CLOSE, WM_QUIT,
+        };
         if let Ok(mut guard) = TASKBAR_CALLBACK.lock() {
             *guard = None;
         }
-        if self.thread_id != 0 {
+        if self.hwnd_raw != 0 {
+            unsafe {
+                if PostMessageW(self.hwnd_raw as _, WM_CLOSE, 0, 0) == 0 && self.thread_id != 0 {
+                    PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+                }
+            }
+        } else if self.thread_id != 0 {
             unsafe {
                 PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
             }
@@ -613,128 +708,172 @@ fn default_method(db: &rusqlite::Connection, update: Option<i32>) -> rusqlite::R
     )
 }
 
+fn load_all_settings(db: &rusqlite::Connection) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    if let Ok(mut stmt) = db.prepare("SELECT key, value FROM settings")
+        && let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    {
+        for (k, v) in rows.flatten() {
+            map.insert(k, v);
+        }
+    }
+    map
+}
+
+fn map_bool(map: &std::collections::HashMap<String, String>, key: &str, default: bool) -> bool {
+    match map.get(key).map(String::as_str) {
+        Some("1") | Some("true") => true,
+        Some("0") | Some("false") => false,
+        _ => default,
+    }
+}
+
+fn map_i32(
+    map: &std::collections::HashMap<String, String>,
+    key: &str,
+    default: i32,
+    lo: i32,
+    hi: i32,
+) -> i32 {
+    map.get(key)
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(default)
+        .clamp(lo, hi)
+}
+
 fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::error::Error>> {
     if update.is_none() {
         store::load(None)?;
     }
     let db = store::connect()?;
-    db.busy_timeout(std::time::Duration::from_millis(50))?;
-    if update == Some(18) {
-        store::reset_preferences(&db)?;
+    // Apply only the single requested mutation (if any), then hydrate all preferences in ONE SELECT.
+    match update {
+        Some(18) => store::reset_preferences(&db)?,
+        Some(i @ 7..=11) => {
+            let _ = theme(&db, Some(i - 7))?;
+        }
+        Some(i @ 3..=6) => {
+            let _ = crate::performance::preference(&db, Some(i - 3))?;
+        }
+        Some(28) => {
+            let _ = default_method(&db, Some(4))?;
+        }
+        Some(i @ 12..=15) => {
+            let _ = default_method(&db, Some(i - 12))?;
+        }
+        Some(16) => {
+            let _ = pref(&db, "scan_on_open", true, Some(!ui.get_scan_on_open()))?;
+        }
+        Some(17) => {
+            let _ = pref(&db, "auto_estimate", true, Some(!ui.get_auto_estimate()))?;
+        }
+        Some(19) => {
+            let _ = pref(&db, "notify_done", true, Some(!ui.get_notify_done()))?;
+        }
+        Some(29) => {
+            let _ = pref(
+                &db,
+                "skip_precompressed_media",
+                true,
+                Some(!ui.get_skip_media()),
+            )?;
+        }
+        Some(30) => {
+            let _ = pref(&db, "detect_strict", false, Some(!ui.get_detect_strict()))?;
+        }
+        Some(31) => {
+            let _ = pref(&db, "defer_busy_ssd", false, Some(!ui.get_defer_busy_ssd()))?;
+        }
+        Some(32) => {
+            let _ = pref(&db, "verify_full", false, Some(!ui.get_verify_full()))?;
+        }
+        Some(33) => {
+            let _ = pref(&db, "auto_update", true, Some(!ui.get_auto_update()))?;
+        }
+        Some(37) => {
+            let _ = pref(
+                &db,
+                "auto_scan_non_launcher",
+                true,
+                Some(!ui.get_auto_scan_non_launcher()),
+            )?;
+        }
+        Some(34) => {
+            let _ = pref(&db, "tutorial_dismissed", false, Some(true))?;
+        }
+        Some(35) => {
+            let _ = pref(&db, "tutorial_dismissed", false, Some(false))?;
+        }
+        Some(36) => {
+            let en = ui.get_lang_code().eq_ignore_ascii_case("en");
+            notify_balloon(
+                if en {
+                    "GameSqueeze · Notification Test"
+                } else {
+                    "GameSqueeze · Uji Notifikasi"
+                },
+                if en {
+                    "Cyber Frontier 2099: saved 20.0 GiB (29%) · 68.0 → 48.0 GiB · LZX · Integrity verified ✓"
+                } else {
+                    "Cyber Frontier 2099: hemat 20,0 GiB (29%) · 68,0 → 48,0 GiB · LZX · Integritas terverifikasi ✓"
+                },
+            );
+        }
+        Some(20) => {
+            let current_lang = store::get_setting(&db, "lang")
+                .map(|s| crate::i18n::Lang::from_code(&s))
+                .unwrap_or_default();
+            let next = match current_lang {
+                crate::i18n::Lang::Id => crate::i18n::Lang::En,
+                crate::i18n::Lang::En => crate::i18n::Lang::Id,
+            };
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('lang',?)",
+                [next.code()],
+            )?;
+        }
+        Some(i @ 24..=27) => {
+            let mut sched = crate::schedule::load_rule(&db);
+            match i {
+                24 => sched.enabled = !sched.enabled,
+                25 => sched.hour = (sched.hour + 1) % 24,
+                26 => sched.require_ac = !sched.require_ac,
+                27 => sched.require_idle = !sched.require_idle,
+                _ => (),
+            }
+            let _ = crate::schedule::save_rule(&db, &sched);
+        }
+        Some(1) => {
+            let _ = pref(&db, "close_to_tray", true, Some(!ui.get_minimize()))?;
+        }
+        Some(i @ 21..=23) => {
+            let _ = motion_mode(&db, Some(i - 21))?;
+        }
+        Some(2) => {
+            let _ = pref(&db, "reduce_motion", false, Some(!ui.get_reduce()))?;
+        }
+        _ => (),
     }
-    ui.set_theme(theme(
-        &db,
-        update.filter(|i| (7..=11).contains(i)).map(|i| i - 7),
-    )?);
-    ui.set_worker_mode(crate::performance::preference(
-        &db,
-        update.filter(|i| (3..=6).contains(i)).map(|i| i - 3),
-    )?);
-    let method_upd = if update == Some(28) {
-        Some(4)
-    } else {
-        update.filter(|i| (12..=15).contains(i)).map(|i| i - 12)
-    };
-    ui.set_method(default_method(&db, method_upd)?);
-    ui.set_scan_on_open(pref(
-        &db,
-        "scan_on_open",
-        true,
-        (update == Some(16)).then(|| !ui.get_scan_on_open()),
-    )?);
-    ui.set_auto_estimate(pref(
-        &db,
-        "auto_estimate",
-        true,
-        (update == Some(17)).then(|| !ui.get_auto_estimate()),
-    )?);
-    ui.set_notify_done(pref(
-        &db,
-        "notify_done",
-        true,
-        (update == Some(19)).then(|| !ui.get_notify_done()),
-    )?);
-    ui.set_skip_media(pref(
-        &db,
-        "skip_precompressed_media",
-        true,
-        (update == Some(29)).then(|| !ui.get_skip_media()),
-    )?);
-    ui.set_detect_strict(pref(
-        &db,
-        "detect_strict",
-        false,
-        (update == Some(30)).then(|| !ui.get_detect_strict()),
-    )?);
-    ui.set_defer_busy_ssd(pref(
-        &db,
-        "defer_busy_ssd",
-        false,
-        (update == Some(31)).then(|| !ui.get_defer_busy_ssd()),
-    )?);
-    ui.set_verify_full(pref(
-        &db,
-        "verify_full",
-        false,
-        (update == Some(32)).then(|| !ui.get_verify_full()),
-    )?);
-    ui.set_auto_update(pref(
-        &db,
-        "auto_update",
-        true,
-        (update == Some(33)).then(|| !ui.get_auto_update()),
-    )?);
-    ui.set_auto_scan_non_launcher(pref(
-        &db,
-        "auto_scan_non_launcher",
-        true,
-        (update == Some(37)).then(|| !ui.get_auto_scan_non_launcher()),
-    )?);
-    ui.set_tutorial_dismissed(pref(
-        &db,
-        "tutorial_dismissed",
-        false,
-        match update {
-            Some(34) => Some(true),
-            Some(35) => Some(false),
-            _ => None,
-        },
-    )?);
-    if update == Some(36) {
-        let en = ui.get_lang_code().eq_ignore_ascii_case("en");
-        notify_balloon(
-            if en {
-                "GameSqueeze · Notification Test"
-            } else {
-                "GameSqueeze · Uji Notifikasi"
-            },
-            if en {
-                "Cyber Frontier 2099: saved 20.0 GiB (29%) · 68.0 → 48.0 GiB · LZX · Integrity verified ✓"
-            } else {
-                "Cyber Frontier 2099: hemat 20,0 GiB (29%) · 68,0 → 48,0 GiB · LZX · Integritas terverifikasi ✓"
-            },
-        );
-    }
-    let current_lang = db
-        .query_row("SELECT value FROM settings WHERE key='lang'", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .ok()
-        .map(|s| crate::i18n::Lang::from_code(&s))
+
+    let all = load_all_settings(&db);
+    ui.set_theme(map_i32(&all, "theme", 0, 0, 4));
+    ui.set_worker_mode(map_i32(&all, "worker_mode", 1, 0, 3));
+    ui.set_method(map_i32(&all, "default_method", 1, 0, 4));
+    ui.set_scan_on_open(map_bool(&all, "scan_on_open", true));
+    ui.set_auto_estimate(map_bool(&all, "auto_estimate", true));
+    ui.set_notify_done(map_bool(&all, "notify_done", true));
+    ui.set_skip_media(map_bool(&all, "skip_precompressed_media", true));
+    ui.set_detect_strict(map_bool(&all, "detect_strict", false));
+    ui.set_defer_busy_ssd(map_bool(&all, "defer_busy_ssd", false));
+    ui.set_verify_full(map_bool(&all, "verify_full", false));
+    ui.set_auto_update(map_bool(&all, "auto_update", true));
+    ui.set_auto_scan_non_launcher(map_bool(&all, "auto_scan_non_launcher", true));
+
+    let lang = all
+        .get("lang")
+        .map(|s| crate::i18n::Lang::from_code(s))
         .unwrap_or_default();
-    let lang = if update == Some(20) {
-        let next = match current_lang {
-            crate::i18n::Lang::Id => crate::i18n::Lang::En,
-            crate::i18n::Lang::En => crate::i18n::Lang::Id,
-        };
-        db.execute(
-            "INSERT OR REPLACE INTO settings(key,value) VALUES('lang',?)",
-            [next.code()],
-        )?;
-        next
-    } else {
-        current_lang
-    };
     ui.set_lang_code(lang.code().to_uppercase().into());
     let _ = slint::select_bundled_translation(lang.code());
     crate::metrics::set_english_locale(lang == crate::i18n::Lang::En);
@@ -743,60 +882,26 @@ fn settings(ui: &AppWindow, update: Option<i32>) -> Result<(), Box<dyn std::erro
         ui.invoke_refresh();
         ui.invoke_refresh_locale();
     }
-    let mut sched = crate::schedule::load_rule(&db);
-    let mut sched_changed = false;
-    match update {
-        Some(24) => {
-            sched.enabled = !sched.enabled;
-            sched_changed = true;
-        }
-        Some(25) => {
-            sched.hour = (sched.hour + 1) % 24;
-            sched_changed = true;
-        }
-        Some(26) => {
-            sched.require_ac = !sched.require_ac;
-            sched_changed = true;
-        }
-        Some(27) => {
-            sched.require_idle = !sched.require_idle;
-            sched_changed = true;
-        }
-        _ => (),
-    }
-    if sched_changed {
-        let _ = crate::schedule::save_rule(&db, &sched);
-    }
-    ui.set_schedule_enabled(sched.enabled);
-    ui.set_schedule_hour(i32::from(sched.hour));
-    ui.set_schedule_ac(sched.require_ac);
-    ui.set_schedule_idle(sched.require_idle);
-    ui.set_excluded_exts(crate::engine::load_exclusions(&db).join(",").into());
-    ui.set_minimize(
-        pref(
-            &db,
-            "close_to_tray",
-            true,
-            (update == Some(1)).then(|| !ui.get_minimize()),
-        )? && ui.get_supported(),
-    );
+
+    ui.set_schedule_enabled(map_bool(&all, "schedule_enabled", false));
+    ui.set_schedule_hour(map_i32(&all, "schedule_hour", 23, 0, 23));
+    ui.set_schedule_ac(map_bool(&all, "schedule_ac", true));
+    ui.set_schedule_idle(map_bool(&all, "schedule_idle", true));
+    let excluded = all
+        .get("excluded_exts")
+        .map(|s| crate::engine::parse_exclusions(s).join(","))
+        .unwrap_or_default();
+    ui.set_excluded_exts(excluded.into());
+    ui.set_minimize(map_bool(&all, "close_to_tray", true) && ui.get_supported());
     ui.set_system_reduce(system_reduce());
-    let mm = motion_mode(
-        &db,
-        update.filter(|i| (21..=23).contains(i)).map(|i| i - 21),
-    )?;
+    let mm = map_i32(&all, "motion_mode", 0, 0, 2);
     ui.set_motion_mode(mm);
     ui.set_reduce(if mm == 2 {
         true
     } else if mm == 1 {
         false
     } else {
-        pref(
-            &db,
-            "reduce_motion",
-            false,
-            (update == Some(2)).then(|| !ui.get_reduce()),
-        )?
+        map_bool(&all, "reduce_motion", false)
     });
     ui.set_autostart(startup((update == Some(0)).then(|| !ui.get_autostart()))?);
     Ok(())
@@ -845,6 +950,32 @@ fn clamp_bounds(
     let cx = x.clamp(work.0, (work.2 - cw).max(work.0));
     let cy = y.clamp(work.1, (work.3 - ch).max(work.1));
     (cx, cy, cw, ch)
+}
+
+fn monitor_work_area_at(x: i32, y: i32) -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+    };
+    let hmon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    if !hmon.is_null() {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0
+            && info.rcWork.right > info.rcWork.left
+            && info.rcWork.bottom > info.rcWork.top
+        {
+            return (
+                info.rcWork.left,
+                info.rcWork.top,
+                info.rcWork.right,
+                info.rcWork.bottom,
+            );
+        }
+    }
+    work_area()
 }
 
 fn work_area() -> (i32, i32, i32, i32) {
@@ -1083,16 +1214,25 @@ fn drag_frameless_window(
             height: (800.0 * scale).round() as u32,
         };
         let nb = saved.get().unwrap_or(fallback);
+        let max_w = (work.2 - work.0).max(800) as u32;
+        let max_h = (work.3 - work.1).max(540) as u32;
+        let clamped_nb = NormalBounds {
+            width: nb.width.min(max_w),
+            height: nb.height.min(max_h),
+            ..nb
+        };
         let mut pt = POINT::default();
         let cursor = if unsafe { GetCursorPos(&mut pt) } != 0 {
             (pt.x, pt.y)
         } else {
             (work.0 + (work.2 - work.0) / 2, work.1 + 26)
         };
-        let (rx, ry) = restore_drag_origin(cursor, cursor_ratio_x, nb, scale, work);
+        let (rx, ry) = restore_drag_origin(cursor, cursor_ratio_x, clamped_nb, scale, work);
         ui.set_window_maximized(false);
-        ui.window()
-            .set_size(slint::PhysicalSize::new(nb.width, nb.height));
+        ui.window().set_size(slint::PhysicalSize::new(
+            clamped_nb.width,
+            clamped_nb.height,
+        ));
         ui.window()
             .set_position(slint::PhysicalPosition::new(rx, ry));
         apply_window_chrome(ui);
@@ -1103,7 +1243,7 @@ fn drag_frameless_window(
 }
 
 fn save_window_bounds(u: &AppWindow) {
-    if u.get_window_maximized() {
+    if u.get_window_maximized() || u.get_win_minimized() || u.get_in_tray() {
         return;
     }
     let pos = u.window().position();
@@ -1210,7 +1350,7 @@ fn attach_tray(
     }
 }
 
-pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), PlatformError> {
+pub fn run(ui: &AppWindow, instance: InstanceGuard, silent: bool) -> Result<(), PlatformError> {
     use slint::winit_030::WinitWindowAccessor;
     let tray: std::rc::Rc<std::cell::RefCell<Option<DesktopTray>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -1267,9 +1407,15 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
                 && let Ok(db) = store::connect()
                 && let Ok(Some((x, y, w, h))) = window_bounds(&db, None)
             {
-                let (cx, cy, cw, ch) = clamp_bounds(x, y, w, h, work_area());
+                // `x, y` are physical px and `w, h` are logical px: convert size to physical
+                // before clamping against the originating monitor's work area.
+                let scale = u.window().scale_factor().max(0.5);
+                let phys_w = (w as f32 * scale).round() as i32;
+                let phys_h = (h as f32 * scale).round() as i32;
+                let work = monitor_work_area_at(x, y);
+                let (cx, cy, cpw, cph) = clamp_bounds(x, y, phys_w, phys_h, work);
                 u.window()
-                    .set_size(slint::LogicalSize::new(cw as f32, ch as f32));
+                    .set_size(slint::PhysicalSize::new(cpw as u32, cph as u32));
                 u.window()
                     .set_position(slint::PhysicalPosition::new(cx, cy));
             }
@@ -1397,6 +1543,7 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
         ui.invoke_reveal();
     }
     let wake = instance
+        .event
         .try_clone()
         .map_err(|e| PlatformError::Other(e.to_string()))?;
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1414,7 +1561,7 @@ pub fn run(ui: &AppWindow, instance: OwnedHandle, silent: bool) -> Result<(), Pl
     let result = slint::run_event_loop_until_quit();
     done.store(true, std::sync::atomic::Ordering::Release);
     unsafe {
-        SetEvent(instance.as_raw_handle());
+        SetEvent(instance.event.as_raw_handle());
     }
     let _ = waiter.join();
     drop(_taskbar_watcher);

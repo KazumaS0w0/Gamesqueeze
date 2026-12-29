@@ -4,10 +4,10 @@ export struct CommandRow {
     title: string,
     subtitle: string,
     page: int,
+    is-menu: bool,
 }
 
 export struct LogRow {
-    seq: string,
     time: string,
     level: int,
     level-label: string,
@@ -32,12 +32,10 @@ export struct DetectItemRow {
     kind: string,
     engine: string,
     platform: string,
-    score: int,
     size-label: string,
     reason: string,
     is-game: bool,
     needs-review: bool,
-    forced: bool,
 }
 
 export struct Row {
@@ -65,13 +63,28 @@ export struct Row {
     engine-label: string,
     job-state: int,
     job-progress: float,
-    job-action: int,
-    ds-confirm: bool,
     pct-label: string,
     before-label: string,
     after-label: string,
+    before-after-label: string,
+    est-after-label: string,
     drive-short-saved: string,
-    accent-kind: int,
+}
+
+export struct BenchmarkRow {
+    method-id: int,
+    name: string,
+    tagline: string,
+    saving-ratio: float,
+    saving-pct: string,
+    sample-before-after: string,
+    proj-before-after: string,
+    proj-saved: string,
+    speed-label: string,
+    duration-label: string,
+    is-recommended: bool,
+    is-smallest: bool,
+    is-fastest: bool,
 }
 
 export struct Tile {
@@ -155,7 +168,6 @@ export component Hint inherits Label {
 
 export component Panel inherits Rectangle {
     in property <bool> spotlight: false;
-    in property <string> spotlight-tag: "";
     background: Theme.panel;
     border-radius: 12px;
     border-width: root.spotlight ? 2px : 1px;

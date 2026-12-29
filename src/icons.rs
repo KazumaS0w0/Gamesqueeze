@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -105,12 +105,72 @@ pub fn monogram(title: &str) -> (String, i32) {
     (if label.is_empty() { "GS".into() } else { label }, tone)
 }
 
-/// Zero-dependency header sniffer for PNG, JPEG, ICO, and BMP dimensions.
+fn read_up_to(f: &mut File, buf: &mut [u8]) -> Option<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match f.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(total)
+}
+
+struct StackReader<'a> {
+    f: &'a mut File,
+    buf: &'a mut [u8; 1024],
+    pos: usize,
+    len: usize,
+}
+
+impl StackReader<'_> {
+    fn next_byte(&mut self) -> Option<u8> {
+        if self.pos >= self.len {
+            let got = loop {
+                match self.f.read(self.buf) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
+                }
+            };
+            if got == 0 {
+                return None;
+            }
+            self.pos = 0;
+            self.len = got;
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn read_u16_be(&mut self) -> Option<u16> {
+        let hi = self.next_byte()?;
+        let lo = self.next_byte()?;
+        Some(u16::from_be_bytes([hi, lo]))
+    }
+
+    fn skip(&mut self, n: usize) -> Option<()> {
+        let avail = self.len - self.pos;
+        if n <= avail {
+            self.pos += n;
+            return Some(());
+        }
+        let rem = i64::try_from(n - avail).ok()?;
+        self.f.seek(SeekFrom::Current(rem)).ok()?;
+        self.pos = 0;
+        self.len = 0;
+        Some(())
+    }
+}
+
+/// Zero-dependency, zero-heap-allocation header sniffer for PNG, JPEG, ICO, and BMP dimensions.
 pub fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
     let mut f = File::open(path).ok()?;
-    let mut buf = vec![0u8; 65_536];
-    let n = f.read(&mut buf).ok()?;
-    buf.truncate(n);
+    let mut buf = [0u8; 1024];
+    let n = read_up_to(&mut f, &mut buf)?;
     if n < 12 {
         return None;
     }
@@ -155,45 +215,53 @@ pub fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
         return (w > 0 && h > 0).then_some((w, h));
     }
 
-    // JPEG: FF D8 ... scan SOF markers
+    // JPEG: FF D8 ... stream through segments (skipping large APP1/EXIF/ICC blocks > 64 KiB) until SOF
     if buf[0] == 0xFF && buf[1] == 0xD8 {
-        let mut i = 2usize;
-        while i + 4 < n {
-            if buf[i] != 0xFF {
-                i += 1;
-                continue;
+        let mut r = StackReader {
+            f: &mut f,
+            buf: &mut buf,
+            pos: 2,
+            len: n,
+        };
+        let mut scanned_segments = 0u32;
+        while scanned_segments < 512 {
+            let mut b = r.next_byte()?;
+            let mut non_ff = 0usize;
+            while b != 0xFF {
+                non_ff += 1;
+                if non_ff > 65_536 {
+                    return None;
+                }
+                b = r.next_byte()?;
             }
-            while i < n && buf[i] == 0xFF {
-                i += 1;
+            while b == 0xFF {
+                b = r.next_byte()?;
             }
-            if i >= n {
-                break;
-            }
-            let marker = buf[i];
-            i += 1;
+            let marker = b;
             if marker == 0xD9 || marker == 0xDA {
                 break;
             }
-            if matches!(marker, 0x01 | 0xD0..=0xD7) {
+            if marker == 0x00 || matches!(marker, 0x01 | 0xD0..=0xD7) {
                 continue;
             }
-            if i + 2 > n {
-                break;
-            }
-            let seg_len = u16::from_be_bytes([buf[i], buf[i + 1]]) as usize;
+            scanned_segments += 1;
+            let seg_len = usize::from(r.read_u16_be()?);
             if seg_len < 2 {
                 break;
             }
             if matches!(
                 marker,
                 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-            ) && i + 7 <= n
-            {
-                let h = u32::from(u16::from_be_bytes([buf[i + 3], buf[i + 4]]));
-                let w = u32::from(u16::from_be_bytes([buf[i + 5], buf[i + 6]]));
+            ) {
+                if seg_len < 7 {
+                    break;
+                }
+                let _precision = r.next_byte()?;
+                let h = u32::from(r.read_u16_be()?);
+                let w = u32::from(r.read_u16_be()?);
                 return (w > 0 && h > 0).then_some((w, h));
             }
-            i = i.saturating_add(seg_len);
+            r.skip(seg_len - 2)?;
         }
     }
     None
@@ -269,7 +337,7 @@ fn find_steam_icon_scored(steam_root: &Path, app_id: &str) -> Option<(PathBuf, u
 }
 
 /// Look up cached Steam local square game icon on disk (100% offline, rejects wide banners/logos).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn find_steam_icon(steam_root: &Path, app_id: &str) -> Option<PathBuf> {
     find_steam_icon_scored(steam_root, app_id).map(|(p, _)| p)
 }
@@ -561,7 +629,7 @@ pub fn extract_exe_icon_rgba(path: &Path) -> Option<RawIcon> {
     }
     let _dc_guard = DcGuard(hdc);
 
-    let mut bi = BITMAPINFO {
+    let make_bmi = || BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: w as i32,
@@ -573,6 +641,7 @@ pub fn extract_exe_icon_rgba(path: &Path) -> Option<RawIcon> {
         },
         ..Default::default()
     };
+    let mut bi = make_bmi();
 
     let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
     let lines = unsafe {
@@ -591,30 +660,35 @@ pub fn extract_exe_icon_rgba(path: &Path) -> Option<RawIcon> {
     }
 
     let has_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
-    if !has_alpha && !ii.hbmMask.is_null() {
-        let mut mask_bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-        let mut mbi = bi;
-        let mlines = unsafe {
-            GetDIBits(
-                hdc,
-                ii.hbmMask,
-                0,
-                h,
-                mask_bgra.as_mut_ptr().cast(),
-                &mut mbi,
-                DIB_RGB_COLORS,
-            )
-        };
-        if mlines > 0 {
-            for (px, mpx) in bgra
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(mask_bgra.as_chunks::<4>().0)
-            {
-                px[3] = if mpx[0] == 0 { 255 } else { 0 };
+    if !has_alpha {
+        let mut applied_mask = false;
+        if !ii.hbmMask.is_null() {
+            let mut mask_bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+            let mut mbi = make_bmi();
+            let mlines = unsafe {
+                GetDIBits(
+                    hdc,
+                    ii.hbmMask,
+                    0,
+                    h,
+                    mask_bgra.as_mut_ptr().cast(),
+                    &mut mbi,
+                    DIB_RGB_COLORS,
+                )
+            };
+            if mlines > 0 {
+                for (px, mpx) in bgra
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(mask_bgra.as_chunks::<4>().0)
+                {
+                    px[3] = if mpx[0] == 0 { 255 } else { 0 };
+                }
+                applied_mask = true;
             }
-        } else {
+        }
+        if !applied_mask {
             for px in bgra.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
@@ -646,7 +720,7 @@ pub fn find_shallow_exe(game_root: &Path) -> Option<PathBuf> {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
-        for entry in rd.flatten().take(64) {
+        for entry in rd.flatten().take(4096) {
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
@@ -677,10 +751,21 @@ pub fn find_shallow_exe(game_root: &Path) -> Option<PathBuf> {
     pick_best_exe(&candidates)
 }
 
+fn load_steam_icon_raw(p: &Path) -> Option<RawIcon> {
+    if p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ico"))
+    {
+        extract_exe_icon_rgba(p)
+    } else {
+        Some(RawIcon::File(p.to_path_buf()))
+    }
+}
+
 /// Resolve the best local square icon for a game (100% offline):
-/// 1. High-res (>=64px) Steam square icon (`librarycache`)
+/// 1. High-res (>=64px) Steam square icon (`librarycache`; `.ico` extracted to RGBA)
 /// 2. High-res `64x64` / `48x48` icon extracted from launch or main `.exe`
-/// 3. Shallow `.exe` fallback when neither `launch_exe` nor `walk_exe` is known yet
+/// 3. Shallow `.exe` fallback when `launch_exe` / `walk_exe` are absent or fail icon extraction
 /// 4. Legacy `32x32` Steam square icon
 /// 5. Root `.ico` file
 pub fn resolve_game_icon(
@@ -696,8 +781,9 @@ pub fn resolve_game_icon(
 
     if let Some((ref p, side)) = steam_match
         && side >= 64
+        && let Some(raw) = load_steam_icon_raw(p)
     {
-        return Some(RawIcon::File(p.clone()));
+        return Some(raw);
     }
     if let Some(exe) = launch_exe
         && let Some(raw) = extract_exe_icon_rgba(exe)
@@ -709,18 +795,21 @@ pub fn resolve_game_icon(
     {
         return Some(raw);
     }
-    if launch_exe.is_none()
-        && walk_exe.is_none()
-        && let Some(exe) = find_shallow_exe(game_root)
+    if let Some(exe) = find_shallow_exe(game_root)
+        && launch_exe != Some(exe.as_path())
+        && walk_exe != Some(exe.as_path())
         && let Some(raw) = extract_exe_icon_rgba(&exe)
     {
         return Some(raw);
     }
-    if let Some((p, _)) = steam_match {
-        return Some(RawIcon::File(p));
+    if let Some((ref p, side)) = steam_match
+        && side < 64
+        && let Some(raw) = load_steam_icon_raw(p)
+    {
+        return Some(raw);
     }
     if let Ok(rd) = std::fs::read_dir(game_root) {
-        for entry in rd.flatten() {
+        for entry in rd.flatten().take(256) {
             let p = entry.path();
             if p.is_file()
                 && p.extension()
@@ -871,5 +960,115 @@ mod tests {
 
         let found = find_shallow_exe(&root).expect("should find main binary");
         assert_eq!(found, main_bin);
+    }
+
+    #[test]
+    fn jpeg_dimensions_past_64k_exif() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jpg = tmp.path().join("exif_heavy.jpg");
+        let mut data = Vec::new();
+        data.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        // Two 40 KiB APP1 EXIF blocks (80 KiB total > 64 KiB) before SOF0
+        for _ in 0..2 {
+            data.extend_from_slice(&[0xFF, 0xE1]);
+            let payload_len = 40_000usize;
+            data.extend_from_slice(&((payload_len + 2) as u16).to_be_bytes());
+            data.resize(data.len() + payload_len, 0xAB);
+        }
+        // SOF0 marker: 96x128
+        data.extend_from_slice(&[0xFF, 0xC0]);
+        data.extend_from_slice(&11u16.to_be_bytes());
+        data.push(8); // precision
+        data.extend_from_slice(&96u16.to_be_bytes()); // height
+        data.extend_from_slice(&128u16.to_be_bytes()); // width
+        data.extend_from_slice(&[1, 1, 0x11, 0]);
+        data.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        std::fs::write(&jpg, &data).unwrap();
+
+        assert_eq!(image_dimensions(&jpg), Some((128, 96)));
+    }
+
+    fn build_valid_32bpp_ico(side: u8) -> Vec<u8> {
+        let s = u32::from(side);
+        let xor_bytes = (s * s * 4) as usize;
+        let and_stride = (s as usize).div_ceil(32) * 4;
+        let and_bytes = and_stride * s as usize;
+        let dib_size = 40 + xor_bytes + and_bytes;
+
+        let mut ico = Vec::with_capacity(22 + dib_size);
+        // ICONDIR (6 bytes)
+        ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+        // ICONDIRENTRY (16 bytes)
+        ico.push(side);
+        ico.push(side);
+        ico.push(0); // color count
+        ico.push(0); // reserved
+        ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+        ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
+        ico.extend_from_slice(&(dib_size as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes()); // image offset
+        // BITMAPINFOHEADER (40 bytes; biHeight is 2 * height for ICO XOR+AND)
+        ico.extend_from_slice(&40u32.to_le_bytes());
+        ico.extend_from_slice(&(s as i32).to_le_bytes());
+        ico.extend_from_slice(&((s * 2) as i32).to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        ico.extend_from_slice(&(xor_bytes as u32).to_le_bytes());
+        ico.extend_from_slice(&[0u8; 16]);
+        // Opaque blue BGRA pixels + all-zero AND mask
+        for _ in 0..(s * s) {
+            ico.extend_from_slice(&[220, 120, 40, 255]);
+        }
+        ico.resize(ico.len() + and_bytes, 0);
+        ico
+    }
+
+    #[test]
+    fn steam_ico_routes_to_rgba_and_falls_back_on_corrupt_ico() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(r"appcache\librarycache");
+        let game_dir = tmp.path().join("SomeGame");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&game_dir).unwrap();
+
+        // 1. Valid Steam 64x64 .ico must be decoded to RawIcon::Rgba, never RawIcon::File(.ico)
+        std::fs::write(cache.join("55555_icon.ico"), build_valid_32bpp_ico(64)).unwrap();
+        let res = resolve_game_icon(Some(tmp.path()), Some("55555"), None, None, &game_dir)
+            .expect("valid Steam .ico should decode to RGBA");
+        assert!(
+            matches!(
+                res,
+                RawIcon::Rgba {
+                    width: NORMALIZED_ICON_SIZE,
+                    height: NORMALIZED_ICON_SIZE,
+                    ..
+                }
+            ),
+            "expected RawIcon::Rgba for .ico, got {res:?}"
+        );
+
+        // 2. Corrupt Steam .ico (valid 64x64 header only) must NOT return RawIcon::File(.ico),
+        //    and must fall through to subsequent fallbacks (e.g. launch_exe or None).
+        let mut bad_ico = vec![0u8; 22];
+        bad_ico[2] = 1;
+        bad_ico[4] = 1;
+        bad_ico[6] = 64;
+        bad_ico[7] = 64;
+        std::fs::write(cache.join("66666_icon.ico"), &bad_ico).unwrap();
+        assert!(
+            resolve_game_icon(Some(tmp.path()), Some("66666"), None, None, &game_dir).is_none()
+        );
+        let sys_exe = PathBuf::from(r"C:\Windows\explorer.exe");
+        if sys_exe.is_file() {
+            let fallback = resolve_game_icon(
+                Some(tmp.path()),
+                Some("66666"),
+                Some(&sys_exe),
+                None,
+                &game_dir,
+            );
+            assert!(matches!(fallback, Some(RawIcon::Rgba { .. })));
+        }
     }
 }

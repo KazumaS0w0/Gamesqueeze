@@ -5,7 +5,6 @@ use std::{
 };
 
 pub const REPO_URL: &str = "https://github.com/KazumaS0w0/Gamesqueeze";
-pub const RELEASES_URL: &str = "https://github.com/KazumaS0w0/Gamesqueeze/releases";
 const API_LATEST_URL: &str = "https://api.github.com/repos/KazumaS0w0/Gamesqueeze/releases/latest";
 
 const ALLOWED_HOSTS: [&str; 4] = [
@@ -34,12 +33,6 @@ const SHA256_K: [u32; 64] = [
     0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
-
-impl Default for Sha256 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 impl Sha256 {
     pub fn new() -> Self {
@@ -166,18 +159,11 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 #[derive(Clone, Debug)]
 pub struct ReleaseInfo {
-    #[allow(dead_code)]
-    pub tag: String,
     pub version: String,
     pub notes: String,
-    #[allow(dead_code)]
     pub asset_name: String,
     pub download_url: String,
     pub sha256_url: Option<String>,
-    #[allow(dead_code)]
-    pub published_at: String,
-    #[allow(dead_code)]
-    pub html_url: String,
 }
 
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
@@ -202,12 +188,26 @@ pub fn semver_newer(remote: &str, local: &str) -> bool {
 
 fn parse_https_url(url: &str) -> Option<(String, String)> {
     let rest = url.strip_prefix("https://")?;
+    if rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
     let (host_port, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let host = host_port.split(':').next()?.to_ascii_lowercase();
-    if host.is_empty() || host.contains('@') || host.contains('\\') {
+    if host_port.is_empty() || host_port.contains(['@', '\\', '?', '#']) {
+        return None;
+    }
+    let host = match host_port.split_once(':') {
+        Some((h, port)) => {
+            if port != "443" {
+                return None;
+            }
+            h.to_ascii_lowercase()
+        }
+        None => host_port.to_ascii_lowercase(),
+    };
+    if host.is_empty() {
         return None;
     }
     Some((host, path.to_owned()))
@@ -220,28 +220,18 @@ pub fn is_allowed_host(url: &str) -> bool {
     ALLOWED_HOSTS.iter().any(|allowed| *allowed == host)
 }
 
-fn winhttp_get_bytes(url: &str, mut on_chunk: impl FnMut(&[u8], u64)) -> Result<(), String> {
+const MAX_API_BYTES: u64 = 1024 * 1024;
+const MAX_SHA256_BYTES: u64 = 64 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
+
+fn winhttp_get_bytes(
+    url: &str,
+    max_bytes: u64,
+    mut on_chunk: impl FnMut(&[u8], u64) -> Result<(), String>,
+) -> Result<(), String> {
     use windows_sys::Win32::Networking::WinHttp::*;
     let en = crate::metrics::is_english();
-    if !is_allowed_host(url) {
-        return Err(if en {
-            "Update URL host is not allowed (official GitHub only)"
-        } else {
-            "Host URL pembaruan tidak diizinkan (hanya GitHub resmi)"
-        }
-        .into());
-    }
-    let (host, path) =
-        parse_https_url(url).ok_or(if en { "Invalid URL" } else { "URL tidak valid" })?;
-    let agent: Vec<u16> = format!("GameSqueeze/{}\0", env!("CARGO_PKG_VERSION"))
-        .encode_utf16()
-        .collect();
-    let host_w: Vec<u16> = host.encode_utf16().chain([0]).collect();
-    let path_w: Vec<u16> = path.encode_utf16().chain([0]).collect();
-    let verb_w: Vec<u16> = "GET\0".encode_utf16().collect();
-    let headers_w: Vec<u16> = "Accept: application/vnd.github+json\r\n\0"
-        .encode_utf16()
-        .collect();
 
     struct HandleGuard(*mut core::ffi::c_void);
     impl Drop for HandleGuard {
@@ -253,6 +243,14 @@ fn winhttp_get_bytes(url: &str, mut on_chunk: impl FnMut(&[u8], u64)) -> Result<
             }
         }
     }
+
+    let agent: Vec<u16> = format!("GameSqueeze/{}\0", env!("CARGO_PKG_VERSION"))
+        .encode_utf16()
+        .collect();
+    let verb_w: Vec<u16> = "GET\0".encode_utf16().collect();
+    let headers_w: Vec<u16> = "Accept: application/vnd.github+json\r\n\0"
+        .encode_utf16()
+        .collect();
 
     let session = HandleGuard(unsafe {
         WinHttpOpen(
@@ -275,137 +273,254 @@ fn winhttp_get_bytes(url: &str, mut on_chunk: impl FnMut(&[u8], u64)) -> Result<
         WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000);
     }
 
-    let connect = HandleGuard(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), 443, 0) });
-    if connect.0.is_null() {
-        return Err(if en {
-            "Failed to connect to GitHub"
-        } else {
-            "Gagal terhubung ke server GitHub"
+    let mut current_url = url.to_owned();
+    for hop in 0..=MAX_REDIRECTS {
+        if !is_allowed_host(&current_url) {
+            return Err(if en {
+                "Update URL host is not allowed (official GitHub only)"
+            } else {
+                "Host URL pembaruan tidak diizinkan (hanya GitHub resmi)"
+            }
+            .into());
         }
-        .into());
-    }
+        let (host, path) = parse_https_url(&current_url).ok_or(if en {
+            "Invalid URL"
+        } else {
+            "URL tidak valid"
+        })?;
+        let host_w: Vec<u16> = host.encode_utf16().chain([0]).collect();
+        let path_w: Vec<u16> = path.encode_utf16().chain([0]).collect();
 
-    let request = HandleGuard(unsafe {
-        WinHttpOpenRequest(
-            connect.0,
-            verb_w.as_ptr(),
-            path_w.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        )
-    });
-    if request.0.is_null() {
-        return Err(if en {
-            "Failed to create HTTPS request"
-        } else {
-            "Gagal membuat permintaan HTTPS"
+        let connect = HandleGuard(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), 443, 0) });
+        if connect.0.is_null() {
+            return Err(if en {
+                "Failed to connect to GitHub"
+            } else {
+                "Gagal terhubung ke server GitHub"
+            }
+            .into());
         }
-        .into());
-    }
 
-    let sent = unsafe {
-        WinHttpSendRequest(
-            request.0,
-            headers_w.as_ptr(),
-            u32::MAX,
-            std::ptr::null(),
-            0,
-            0,
-            0,
-        )
-    };
-    if sent == 0 || unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) } == 0 {
-        return Err(if en {
-            "Cannot reach GitHub (check your internet connection)"
-        } else {
-            "Tidak dapat menjangkau GitHub (periksa koneksi internet)"
-        }
-        .into());
-    }
-
-    let mut status_code = 0u32;
-    let mut status_len = std::mem::size_of::<u32>() as u32;
-    unsafe {
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            std::ptr::null(),
-            (&raw mut status_code).cast(),
-            &mut status_len,
-            std::ptr::null_mut(),
-        );
-    }
-    if status_code == 404 {
-        return Err(if en {
-            "No public releases found yet on GitHub KazumaS0w0/Gamesqueeze"
-        } else {
-            "Belum ada rilis publik di GitHub KazumaS0w0/Gamesqueeze"
-        }
-        .into());
-    }
-    if status_code != 200 {
-        return Err(if en {
-            format!("GitHub returned HTTP status {status_code}")
-        } else {
-            format!("GitHub mengembalikan status HTTP {status_code}")
+        let request = HandleGuard(unsafe {
+            WinHttpOpenRequest(
+                connect.0,
+                verb_w.as_ptr(),
+                path_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
         });
-    }
+        if request.0.is_null() {
+            return Err(if en {
+                "Failed to create HTTPS request"
+            } else {
+                "Gagal membuat permintaan HTTPS"
+            }
+            .into());
+        }
 
-    // Read Content-Length if available
-    let mut cl_buf = [0u16; 32];
-    let mut cl_bytes = (cl_buf.len() * 2) as u32;
-    let total_len: u64 = if unsafe {
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_CONTENT_LENGTH,
-            std::ptr::null(),
-            cl_buf.as_mut_ptr().cast(),
-            &mut cl_bytes,
-            std::ptr::null_mut(),
-        )
-    } != 0
-    {
-        let units = (cl_bytes as usize) / 2;
-        String::from_utf16_lossy(&cl_buf[..units])
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(0)
-    } else {
-        0
-    };
+        // Disable automatic redirects so every redirect hop is explicitly verified against ALLOWED_HOSTS.
+        let no_redirect: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        unsafe {
+            WinHttpSetOption(
+                request.0,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&raw const no_redirect).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
 
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let mut avail = 0u32;
-        if unsafe { WinHttpQueryDataAvailable(request.0, &mut avail) } == 0 {
-            return Err("Koneksi terputus saat mengunduh pembaruan".into());
+        let sent = unsafe {
+            WinHttpSendRequest(
+                request.0,
+                headers_w.as_ptr(),
+                u32::MAX,
+                std::ptr::null(),
+                0,
+                0,
+                0,
+            )
+        };
+        if sent == 0 || unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) } == 0 {
+            return Err(if en {
+                "Cannot reach GitHub (check your internet connection)"
+            } else {
+                "Tidak dapat menjangkau GitHub (periksa koneksi internet)"
+            }
+            .into());
         }
-        if avail == 0 {
-            break;
+
+        let mut status_code = 0u32;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                std::ptr::null(),
+                (&raw mut status_code).cast(),
+                &mut status_len,
+                std::ptr::null_mut(),
+            );
         }
-        let want = (avail as usize).min(buf.len()) as u32;
-        let mut read = 0u32;
-        if unsafe { WinHttpReadData(request.0, buf.as_mut_ptr().cast(), want, &mut read) } == 0 {
-            return Err("Gagal membaca data dari GitHub".into());
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_REDIRECTS {
+                return Err(if en {
+                    "Too many redirects while contacting GitHub"
+                } else {
+                    "Terlalu banyak pengalihan saat menghubungi GitHub"
+                }
+                .into());
+            }
+            let mut loc_buf = vec![0u16; 4096];
+            let mut loc_bytes = (loc_buf.len() * 2) as u32;
+            let ok = unsafe {
+                WinHttpQueryHeaders(
+                    request.0,
+                    WINHTTP_QUERY_LOCATION,
+                    std::ptr::null(),
+                    loc_buf.as_mut_ptr().cast(),
+                    &mut loc_bytes,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || loc_bytes == 0 {
+                return Err("Header Location pengalihan tidak valid".into());
+            }
+            let units = (loc_bytes as usize) / 2;
+            let loc = String::from_utf16_lossy(&loc_buf[..units])
+                .trim()
+                .to_owned();
+            let next_url = if loc.starts_with('/') {
+                format!("https://{host}{loc}")
+            } else {
+                loc
+            };
+            if !is_allowed_host(&next_url) {
+                return Err(if en {
+                    "Redirect host is not allowed (official GitHub only)"
+                } else {
+                    "Host pengalihan tidak diizinkan (hanya GitHub resmi)"
+                }
+                .into());
+            }
+            current_url = next_url;
+            continue;
         }
-        if read == 0 {
-            break;
+        if status_code == 404 {
+            return Err(if en {
+                "No public releases found yet on GitHub KazumaS0w0/Gamesqueeze"
+            } else {
+                "Belum ada rilis publik di GitHub KazumaS0w0/Gamesqueeze"
+            }
+            .into());
         }
-        on_chunk(&buf[..read as usize], total_len);
+        if status_code != 200 {
+            return Err(if en {
+                format!("GitHub returned HTTP status {status_code}")
+            } else {
+                format!("GitHub mengembalikan status HTTP {status_code}")
+            });
+        }
+
+        // Read Content-Length if available and reject oversized responses upfront.
+        let mut cl_buf = [0u16; 32];
+        let mut cl_bytes = (cl_buf.len() * 2) as u32;
+        let total_len: u64 = if unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_CONTENT_LENGTH,
+                std::ptr::null(),
+                cl_buf.as_mut_ptr().cast(),
+                &mut cl_bytes,
+                std::ptr::null_mut(),
+            )
+        } != 0
+        {
+            let units = (cl_bytes as usize) / 2;
+            String::from_utf16_lossy(&cl_buf[..units])
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if total_len > max_bytes {
+            return Err(if en {
+                "Remote response exceeds maximum allowed size"
+            } else {
+                "Ukuran unduhan melebihi batas keamanan maksimum"
+            }
+            .into());
+        }
+
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut received = 0u64;
+        loop {
+            let mut avail = 0u32;
+            if unsafe { WinHttpQueryDataAvailable(request.0, &mut avail) } == 0 {
+                return Err("Koneksi terputus saat mengunduh pembaruan".into());
+            }
+            if avail == 0 {
+                break;
+            }
+            let want = (avail as usize).min(buf.len()) as u32;
+            let mut read = 0u32;
+            if unsafe { WinHttpReadData(request.0, buf.as_mut_ptr().cast(), want, &mut read) } == 0
+            {
+                return Err("Gagal membaca data dari GitHub".into());
+            }
+            if read == 0 {
+                break;
+            }
+            received = received.saturating_add(u64::from(read));
+            if received > max_bytes {
+                return Err(if en {
+                    "Remote response exceeds maximum allowed size"
+                } else {
+                    "Ukuran unduhan melebihi batas keamanan maksimum"
+                }
+                .into());
+            }
+            on_chunk(&buf[..read as usize], total_len)?;
+        }
+        return Ok(());
     }
-    Ok(())
+    Err("Pengalihan tidak selesai".into())
+}
+
+fn pick_sha256_url(sha_assets: &[(String, String)], asset_name: &str) -> Option<String> {
+    if sha_assets.is_empty() {
+        return None;
+    }
+    let target = asset_name.to_ascii_lowercase();
+    let target_stem = target.strip_suffix(".exe").unwrap_or(&target);
+    // 1. Exact asset-specific sidecar (e.g. "GameSqueeze-1.0.0-Setup.exe.sha256")
+    if let Some((_, u)) = sha_assets.iter().find(|(n, _)| {
+        let low = n.to_ascii_lowercase();
+        low.starts_with(&target) || low.contains(target_stem)
+    }) {
+        return Some(u.clone());
+    }
+    // 2. Combined checksum manifest (e.g. "SHA256SUMS.txt", "checksums.sha256")
+    if let Some((_, u)) = sha_assets.iter().find(|(n, _)| {
+        let low = n.to_ascii_lowercase();
+        low.contains("sums") || low.contains("checksum")
+    }) {
+        return Some(u.clone());
+    }
+    // 3. Single sidecar fallback only when there is unambiguously one file
+    (sha_assets.len() == 1).then(|| sha_assets[0].1.clone())
 }
 
 /// Check GitHub Releases for a newer version of GameSqueeze.
 /// Returns `Ok(Some(info))` if an update is available, or `Ok(None)` if already up to date.
 pub fn check_latest(current_version: &str) -> Result<Option<ReleaseInfo>, String> {
     let mut raw = Vec::new();
-    winhttp_get_bytes(API_LATEST_URL, |chunk, _| {
-        if raw.len() < 1024 * 1024 {
-            raw.extend_from_slice(chunk);
-        }
+    winhttp_get_bytes(API_LATEST_URL, MAX_API_BYTES, |chunk, _| {
+        raw.extend_from_slice(chunk);
+        Ok(())
     })?;
     let json: serde_json::Value =
         serde_json::from_slice(&raw).map_err(|_| "Respon JSON GitHub tidak valid")?;
@@ -418,23 +533,10 @@ pub fn check_latest(current_version: &str) -> Result<Option<ReleaseInfo>, String
         return Ok(None);
     }
     let notes = json["body"].as_str().unwrap_or("").to_owned();
-    let published_at = json["published_at"]
-        .as_str()
-        .unwrap_or("")
-        .split('T')
-        .next()
-        .unwrap_or("")
-        .to_owned();
-    let html_url = json["html_url"]
-        .as_str()
-        .filter(|u| is_allowed_host(u))
-        .unwrap_or(RELEASES_URL)
-        .to_owned();
-
     let assets = json["assets"].as_array().cloned().unwrap_or_default();
     let mut setup_asset: Option<(String, String)> = None;
     let mut portable_asset: Option<(String, String)> = None;
-    let mut sha_url: Option<String> = None;
+    let mut sha_assets: Vec<(String, String)> = Vec::new();
     for a in &assets {
         let name = a["name"].as_str().unwrap_or("");
         let url = a["browser_download_url"].as_str().unwrap_or("");
@@ -446,28 +548,41 @@ pub fn check_latest(current_version: &str) -> Result<Option<ReleaseInfo>, String
             setup_asset = Some((name.to_owned(), url.to_owned()));
         } else if lower.ends_with(".exe") && portable_asset.is_none() {
             portable_asset = Some((name.to_owned(), url.to_owned()));
-        } else if (lower.ends_with(".sha256") || lower.contains("sha256")) && sha_url.is_none() {
-            sha_url = Some(url.to_owned());
+        } else if lower.ends_with(".sha256") || lower.contains("sha256") {
+            sha_assets.push((name.to_owned(), url.to_owned()));
         }
     }
-    let chosen = if prefer_installer_asset() {
-        setup_asset.or(portable_asset)
-    } else {
-        portable_asset.or(setup_asset)
-    };
     let (asset_name, download_url) =
-        chosen.unwrap_or_else(|| ("GameSqueeze.exe".into(), html_url.clone()));
+        choose_release_asset(setup_asset, portable_asset, prefer_installer_asset()).ok_or_else(
+            || {
+                if crate::metrics::is_english() {
+                    "The latest GitHub release has no valid .exe update asset".to_owned()
+                } else {
+                    "Rilis GitHub terbaru tidak memiliki aset pembaruan .exe yang valid".to_owned()
+                }
+            },
+        )?;
+    let sha_url = pick_sha256_url(&sha_assets, &asset_name);
 
     Ok(Some(ReleaseInfo {
-        tag,
         version,
         notes,
         asset_name,
         download_url,
         sha256_url: sha_url,
-        published_at,
-        html_url,
     }))
+}
+
+fn choose_release_asset(
+    setup: Option<(String, String)>,
+    portable: Option<(String, String)>,
+    prefer_setup: bool,
+) -> Option<(String, String)> {
+    if prefer_setup {
+        setup.or(portable)
+    } else {
+        portable.or(setup)
+    }
 }
 
 fn is_setup_installer_name(name: &str) -> bool {
@@ -476,11 +591,16 @@ fn is_setup_installer_name(name: &str) -> bool {
 }
 
 fn prefer_installer_asset() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let low = exe.to_string_lossy().to_ascii_lowercase();
-    low.contains(r"\program files\") || low.contains(r"\program files (x86)\")
+    !crate::store::is_portable()
+}
+
+fn restore_old_binary(current: &Path, old: &Path) -> std::io::Result<()> {
+    match fs::remove_file(current) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    fs::rename(old, current)
 }
 
 fn extract_sha256_token(text: &str) -> Option<String> {
@@ -492,7 +612,11 @@ fn extract_sha256_token(text: &str) -> Option<String> {
     None
 }
 
-fn extract_sha256_for_asset(text: &str, asset_name: &str) -> Option<String> {
+fn extract_sha256_for_asset(
+    text: &str,
+    asset_name: &str,
+    allow_single_line_bare: bool,
+) -> Option<String> {
     let needle = asset_name.to_ascii_lowercase();
     if !needle.is_empty() {
         for line in text.lines() {
@@ -503,10 +627,35 @@ fn extract_sha256_for_asset(text: &str, asset_name: &str) -> Option<String> {
             }
         }
     }
-    extract_sha256_token(text)
+    // Only fall back to a bare hash for dedicated single-line .sha256 sidecar files,
+    // never for multi-line manifests or arbitrary release notes (prevents picking commit SHAs or wrong asset).
+    if allow_single_line_bare && text.lines().filter(|l| !l.trim().is_empty()).count() == 1 {
+        return extract_sha256_token(text);
+    }
+    None
 }
 
-/// Download a release `.exe` into `dest_dir`, verify PE `MZ` header and optional SHA-256 checksum.
+fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+fn staged_digest_path(staged_exe: &Path) -> PathBuf {
+    let mut os = staged_exe.as_os_str().to_os_string();
+    os.push(".verified.sha256");
+    PathBuf::from(os)
+}
+
+/// Download a release `.exe` into `dest_dir`, verify PE `MZ` header and SHA-256 checksum.
 pub fn download_update(
     info: &ReleaseInfo,
     dest_dir: &Path,
@@ -536,27 +685,18 @@ pub fn download_update(
         File::create(&tmp_path).map_err(|e| format!("Gagal membuat file sementara: {e}"))?;
     let mut downloaded = 0u64;
     let mut hasher = Sha256::new();
-    let mut write_err: Option<String> = None;
 
-    let dl_res = winhttp_get_bytes(&info.download_url, |chunk, total| {
-        if write_err.is_some() {
-            return;
-        }
+    let dl_res = winhttp_get_bytes(&info.download_url, MAX_DOWNLOAD_BYTES, |chunk, total| {
         hasher.update(chunk);
-        if let Err(e) = file.write_all(chunk) {
-            write_err = Some(format!("Gagal menulis file unduhan: {e}"));
-            return;
-        }
+        file.write_all(chunk)
+            .map_err(|e| format!("Gagal menulis file unduhan: {e}"))?;
         downloaded += chunk.len() as u64;
         on_progress(downloaded, total);
+        Ok(())
     });
     drop(file);
 
     if let Err(e) = dl_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Some(e) = write_err {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
@@ -576,25 +716,36 @@ pub fn download_update(
         return Err("File pembaruan bukan executable Windows (.exe) yang valid".into());
     }
 
-    // Optional SHA-256 verification (from .sha256 sidecar asset or release notes)
+    // SHA-256 verification: prefer official .sha256 sidecar (fail-closed when published),
+    // falling back to asset-matched line in release notes only if no sidecar exists.
     let actual_hex = hex_encode(&hasher.finalize());
-    let mut expected_hex = extract_sha256_for_asset(&info.notes, &info.asset_name);
-    if expected_hex.is_none()
-        && let Some(ref sha_url) = info.sha256_url
-        && is_allowed_host(sha_url)
-    {
-        let mut sraw = Vec::new();
-        if winhttp_get_bytes(sha_url, |chunk, _| {
-            if sraw.len() < 16_384 {
-                sraw.extend_from_slice(chunk);
-            }
-        })
-        .is_ok()
-            && let Ok(text) = std::str::from_utf8(&sraw)
-        {
-            expected_hex = extract_sha256_for_asset(text, &info.asset_name);
+    let expected_hex = if let Some(ref sha_url) = info.sha256_url {
+        if !is_allowed_host(sha_url) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err("URL checksum SHA-256 tidak berasal dari GitHub resmi".into());
         }
-    }
+        let mut sraw = Vec::new();
+        if let Err(e) = winhttp_get_bytes(sha_url, MAX_SHA256_BYTES, |chunk, _| {
+            sraw.extend_from_slice(chunk);
+            Ok(())
+        }) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Gagal mengunduh checksum SHA-256: {e}"));
+        }
+        let text = std::str::from_utf8(&sraw).map_err(|_| {
+            let _ = fs::remove_file(&tmp_path);
+            "File checksum SHA-256 tidak valid (bukan UTF-8)".to_owned()
+        })?;
+        match extract_sha256_for_asset(text, &info.asset_name, true) {
+            Some(exp) => Some(exp),
+            None => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err("Checksum SHA-256 untuk aset ini tidak ditemukan di sidecar".into());
+            }
+        }
+    } else {
+        extract_sha256_for_asset(&info.notes, &info.asset_name, false)
+    };
     if let Some(exp) = expected_hex
         && exp != actual_hex
     {
@@ -605,6 +756,7 @@ pub fn download_update(
     let _ = fs::remove_file(&final_path);
     fs::rename(&tmp_path, &final_path)
         .map_err(|e| format!("Gagal memfinalisasi file pembaruan: {e}"))?;
+    let _ = fs::write(staged_digest_path(&final_path), &actual_hex);
     Ok(final_path)
 }
 
@@ -626,6 +778,16 @@ pub fn apply_update_and_relaunch(staged_exe: &Path, busy: bool) -> Result<(), St
             "File pembaruan tidak ditemukan"
         }
         .into());
+    }
+    // Re-hash staged binary right before execution/swap to close TOCTOU window in %TEMP%.
+    let digest_path = staged_digest_path(staged_exe);
+    if let Ok(expected) = fs::read_to_string(&digest_path) {
+        let expected = expected.trim().to_ascii_lowercase();
+        let actual = sha256_file_hex(staged_exe)
+            .map_err(|e| format!("Gagal memverifikasi ulang file pembaruan: {e}"))?;
+        if expected.len() == 64 && actual != expected {
+            return Err("File pembaruan berubah setelah diunduh (SHA-256 tidak cocok)".into());
+        }
     }
     let staged_name = staged_exe
         .file_name()
@@ -667,11 +829,17 @@ pub fn apply_update_and_relaunch(staged_exe: &Path, busy: bool) -> Result<(), St
     if let Err(e) =
         fs::rename(staged_exe, &current).or_else(|_| fs::copy(staged_exe, &current).map(|_| ()))
     {
-        let _ = fs::rename(&old, &current);
-        return Err(format!("Gagal menyalin biner baru: {e}"));
+        return match restore_old_binary(&current, &old) {
+            Ok(()) => Err(format!("Gagal menyalin biner baru: {e}")),
+            Err(restore_error) => Err(format!(
+                "Gagal menyalin biner baru: {e}; pemulihan biner lama gagal: {restore_error}"
+            )),
+        };
     }
     let _ = fs::remove_file(staged_exe);
+    let _ = fs::remove_file(&digest_path);
     std::process::Command::new(&current)
+        .arg("--after-update")
         .spawn()
         .map_err(|e| format!("Pembaruan terpasang, tetapi gagal membuka ulang otomatis: {e}"))?;
     Ok(())
@@ -682,7 +850,12 @@ pub fn cleanup_old_binary() {
     if let Ok(current) = std::env::current_exe() {
         let old = current.with_extension("exe.old");
         if old.is_file() {
-            let _ = fs::remove_file(old);
+            for _ in 0..5 {
+                if fs::remove_file(&old).is_ok() || !old.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
         }
     }
 }
@@ -713,6 +886,48 @@ mod tests {
         assert!(!is_allowed_host("http://github.com/KazumaS0w0/Gamesqueeze"));
         assert!(!is_allowed_host("https://evil.example.com/GameSqueeze.exe"));
         assert!(!is_allowed_host("https://github.com@evil.com/a.exe"));
+        assert!(!is_allowed_host("https://github.com:x@evil.com/a.exe"));
+        assert!(!is_allowed_host("https://github.com:8443/a.exe"));
+        assert!(!is_allowed_host("https://github.com/a.exe\r\nEvil: 1"));
+        assert!(is_allowed_host(
+            "https://github.com:443/KazumaS0w0/Gamesqueeze"
+        ));
+    }
+
+    #[test]
+    fn release_asset_selection_requires_a_real_executable() {
+        let setup = Some((
+            "GameSqueeze-Setup.exe".into(),
+            "https://github.com/setup.exe".into(),
+        ));
+        let portable = Some((
+            "GameSqueeze.exe".into(),
+            "https://github.com/app.exe".into(),
+        ));
+        assert_eq!(choose_release_asset(None, None, false), None);
+        assert_eq!(
+            choose_release_asset(setup.clone(), portable.clone(), true),
+            setup
+        );
+        assert_eq!(
+            choose_release_asset(setup.clone(), portable.clone(), false),
+            portable
+        );
+        assert_eq!(choose_release_asset(None, portable.clone(), true), portable);
+    }
+
+    #[test]
+    fn failed_update_copy_restores_old_binary_over_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("GameSqueeze.exe");
+        let old = dir.path().join("GameSqueeze.exe.old");
+        fs::write(&current, b"partial new binary").unwrap();
+        fs::write(&old, b"known good old binary").unwrap();
+
+        restore_old_binary(&current, &old).unwrap();
+
+        assert_eq!(fs::read(&current).unwrap(), b"known good old binary");
+        assert!(!old.exists());
     }
 
     #[test]
@@ -721,13 +936,21 @@ mod tests {
         let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let sums = format!("{a}  GameSqueeze-1.0.0-Setup.exe\n{b}  GameSqueeze.exe\n");
         assert_eq!(
-            extract_sha256_for_asset(&sums, "GameSqueeze-1.0.0-Setup.exe").as_deref(),
+            extract_sha256_for_asset(&sums, "GameSqueeze-1.0.0-Setup.exe", true).as_deref(),
             Some(a)
         );
         assert_eq!(
-            extract_sha256_for_asset(&sums, "GameSqueeze.exe").as_deref(),
+            extract_sha256_for_asset(&sums, "GameSqueeze.exe", true).as_deref(),
             Some(b)
         );
+        // Unknown asset in multi-line manifest must NOT fall back to first asset's hash
+        assert_eq!(extract_sha256_for_asset(&sums, "Other.exe", true), None);
+        // Single-line bare sidecar works for sidecar files, but NOT arbitrary notes
+        assert_eq!(
+            extract_sha256_for_asset(a, "GameSqueeze.exe", true).as_deref(),
+            Some(a)
+        );
+        assert_eq!(extract_sha256_for_asset(a, "GameSqueeze.exe", false), None);
         assert!(is_setup_installer_name("GameSqueeze-1.0.0-Setup.exe"));
         assert!(!is_setup_installer_name("GameSqueeze.exe"));
     }

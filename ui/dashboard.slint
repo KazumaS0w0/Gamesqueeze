@@ -156,8 +156,8 @@ component DualArcGauge inherits Rectangle {
 export component DashboardView inherits ScrollView {
     in property <string> savings: "—";
     in property <string> total: "—";
+    in property <string> allocated-total: "—";
     in property <string> potential: "—";
-    in property <string> coverage: "";
     in property <float> saved-ratio: 0.0;
     in property <float> potential-ratio: 0.0;
     in property <int> saved-pct: 0;
@@ -166,7 +166,6 @@ export component DashboardView inherits ScrollView {
     in property <int> count: 0;
     in property <int> ds: 0;
     in property <int> available: 0;
-    in property <int> updates-count: 0;
     in property <string> method-badge: "LZX ★";
     in property <bool> busy: false;
     in property <bool> running: false;
@@ -194,7 +193,7 @@ export component DashboardView inherits ScrollView {
 
     callback analyze();
     callback compress-scope();
-    callback quick-compress(string, bool);
+    callback quick-compress(string, string, bool);
     callback confirm-ds-compress();
     callback cancel-ds-confirm();
     callback cancel-game(string);
@@ -202,17 +201,15 @@ export component DashboardView inherits ScrollView {
     callback select-drive(string);
     callback reset-drive();
     callback open-library();
-    callback open-updates();
     callback open-history();
     callback open-benchmark();
-    callback open-analytics();
     callback open-queue();
 
     property <bool> narrow: root.width < 880px;
     property <length> row1-h: 244px;
     property <length> row2-h: max(296px, root.height - root.row1-h - 14px);
     property <length> wide-total-h: root.row1-h + 14px + root.row2-h;
-    property <length> narrow-total-h: 274px + 248px + 278px + 242px + 216px + 60px;
+    property <length> narrow-total-h: 260px + (root.ds-confirm-key != "" ? 276px : 236px) + 264px + 230px + 52px + 60px;
 
     content-width: root.width - (root.narrow ? 14px : 2px);
     content-height: root.narrow ? root.narrow-total-h : max(root.height, root.wide-total-h);
@@ -274,35 +271,57 @@ export component DashboardView inherits ScrollView {
                     text: root.potential + " " + @tr("" => "potensi");
                 }
 
-                // Hero Headline Saving + "dari Total"
+                // Hero Headline: Saved (Green/Lime) + Clear Before -> After on Disk
                 HorizontalLayout {
                     x: 162px;
-                    y: 38px;
+                    y: 35px;
                     width: parent.width - 178px;
-                    height: 38px;
-                    spacing: 10px;
+                    height: 32px;
+                    spacing: 8px;
                     alignment: LayoutAlignment.start;
                     MonoLabel {
                         horizontal-stretch: 0;
-                        font-size: 27px;
+                        font-size: 25px;
                         font-weight: 700;
-                        color: Theme.text;
+                        color: Theme.accent;
                         text: root.savings;
                     }
-                    Hint {
-                        horizontal-stretch: 0;
-                        font-size: 12.5px;
-                        color: Theme.muted;
-                        text: @tr("" => "dari") + " " + root.total;
+                    Rectangle {
+                        y: 6px;
+                        height: 20px;
+                        border-radius: 5px;
+                        background: Theme.lime-badge;
+                        border-width: 1px;
+                        border-color: Theme.accent-border;
+                        HorizontalLayout {
+                            padding-left: 7px;
+                            padding-right: 7px;
+                            Text {
+                                vertical-alignment: center;
+                                font-size: 10.5px;
+                                font-weight: 700;
+                                color: Theme.accent;
+                                text: @tr("" => "sudah dihemat");
+                            }
+                        }
                     }
+                }
+                MonoLabel {
+                    x: 162px;
+                    y: 68px;
+                    width: parent.width - 178px;
+                    height: 16px;
+                    font-size: 11px;
+                    color: Theme.muted;
+                    text: @tr("" => "Di disk:") + " " + root.allocated-total + "  ·  " + @tr("" => "asli") + " " + root.total;
                 }
 
                 // 3 Recessed Stat Boxes (#0a0d12 canvas) matching prototype
                 HorizontalLayout {
                     x: 162px;
-                    y: 86px;
+                    y: 90px;
                     width: parent.width - 178px;
-                    height: 62px;
+                    height: 58px;
                     spacing: 8px;
 
                     Rectangle {
@@ -493,41 +512,51 @@ export component DashboardView inherits ScrollView {
                     }
                 }
 
-                if !root.running: Rectangle {
+                if !root.running: hero-foot := Rectangle {
                     x: 16px;
                     y: parent.height - 46px;
                     width: parent.width - 32px;
                     height: 36px;
 
-                    // Left Legend: ● Dihemat  ● Potensi
+                    // Explicit Color Meaning Legend: Green = Saved (actual), Purple = Potential (estimated)
                     HorizontalLayout {
                         x: 0px;
                         y: 9px;
-                        width: 170px;
+                        width: max(120px, hero-foot.width - (hero-foot.width >= 520px ? 320px : 244px));
                         height: 18px;
-                        spacing: 14px;
+                        spacing: 12px;
                         alignment: LayoutAlignment.start;
                         HorizontalLayout {
                             horizontal-stretch: 0;
                             spacing: 5px;
                             alignment: LayoutAlignment.start;
-                            Rectangle { y: 5px; width: 7px; height: 7px; border-radius: 4px; background: Theme.accent; }
-                            Hint { horizontal-stretch: 0; font-size: 11px; text: @tr("" => "Dihemat"); }
+                            Rectangle { y: 5px; width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; }
+                            Hint {
+                                horizontal-stretch: 0;
+                                font-size: 11px;
+                                color: Theme.text;
+                                text: hero-foot.width >= 480px ? @tr("" => "Hijau: Dihemat") : @tr("" => "Dihemat");
+                            }
                         }
                         HorizontalLayout {
                             horizontal-stretch: 0;
                             spacing: 5px;
                             alignment: LayoutAlignment.start;
-                            Rectangle { y: 5px; width: 7px; height: 7px; border-radius: 4px; background: Theme.purple; }
-                            Hint { horizontal-stretch: 0; font-size: 11px; text: @tr("" => "Potensi"); }
+                            Rectangle { y: 5px; width: 8px; height: 8px; border-radius: 4px; background: Theme.purple; }
+                            Hint {
+                                horizontal-stretch: 0;
+                                font-size: 11px;
+                                color: Theme.text;
+                                text: hero-foot.width >= 480px ? @tr("" => "Ungu: Potensi") : @tr("" => "Potensi");
+                            }
                         }
                     }
 
-                    // Right Buttons: Analisis + Buka Library → + Kompres aman (N)
-                    Action {
-                        x: parent.width - 344px;
+                    // Right Buttons: Analisis + Library → + Kompres aman (N)
+                    if parent.width >= 520px: Action {
+                        x: parent.width - 314px;
                         y: 2px;
-                        width: 72px;
+                        width: 68px;
                         height: 31px;
                         ghost: true;
                         caption: @tr("" => "Analisis");
@@ -535,17 +564,17 @@ export component DashboardView inherits ScrollView {
                         run => { root.analyze(); }
                     }
                     Action {
-                        x: parent.width - 266px;
+                        x: parent.width - 240px;
                         y: 2px;
-                        width: 112px;
+                        width: 92px;
                         height: 31px;
-                        caption: @tr("" => "Buka Library →");
+                        caption: @tr("" => "Library →");
                         run => { root.open-library(); }
                     }
                     Action {
-                        x: parent.width - 148px;
+                        x: parent.width - 142px;
                         y: 2px;
-                        width: 148px;
+                        width: 142px;
                         height: 31px;
                         primary: true;
                         caption: @tr("" => "Kompres aman") + " (" + root.available + ")";
@@ -698,8 +727,10 @@ export component DashboardView inherits ScrollView {
                         width: parent.width - 154px;
                         height: 16px;
                         font-size: 11px;
-                        color: qg.can-override ? Theme.warning : Theme.subtle;
-                        text: qg.drive-label + " · " + (qg.estimate-label != "—" ? qg.estimate-label : qg.size) + (qg.can-override ? " · ⚠ DS" : "");
+                        color: qg.can-override ? Theme.warning : qg.estimate-label != "—" ? Theme.purple : Theme.subtle;
+                        text: qg.drive-label + " · " + (qg.estimate-label != "—" ? qg.estimate-label : qg.size)
+                            + (qg.est-after-label != "" ? " (→ " + qg.est-after-label + ")" : "")
+                            + (qg.can-override ? " · ⚠ DS" : "");
                     }
                     if qg.job-state == 2: Rectangle {
                         x: 46px;
@@ -745,7 +776,7 @@ export component DashboardView inherits ScrollView {
                             if qg.job-state >= 2 && qg.job-state <= 4 {
                                 root.cancel-game(qg.key);
                             } else {
-                                root.quick-compress(qg.key, qg.can-override);
+                                root.quick-compress(qg.key, qg.name, qg.can-override);
                             }
                         }
                     }
@@ -845,7 +876,7 @@ export component DashboardView inherits ScrollView {
                 }
 
                 for tc[i] in root.top-compressed: Rectangle {
-                    property <color> rank-col: i == 0 ? Theme.accent : i == 1 ? Theme.cyan : Theme.purple;
+                    property <color> rank-col: i == 0 ? Theme.accent : Theme.positive;
                     x: 10px;
                     y: 54px + i * 58px;
                     width: parent.width - 20px;
@@ -961,7 +992,6 @@ export component DashboardView inherits ScrollView {
                 scale-pct <=> root.scale-pct;
                 select-drive(d) => { root.select-drive(d); }
                 reset-drive => { root.reset-drive(); }
-                open-library => { root.open-library(); }
             }
 
             // ROW 2 RIGHT (25%): Aktivitas (clean hairline rows + 1 bottom button matching prototype)
@@ -1112,10 +1142,30 @@ export component DashboardView inherits ScrollView {
                     active: root.running && !root.paused;
                     still: root.still;
                 }
-                MonoLabel { x: 156px; y: 46px; width: parent.width - 172px; font-size: 22px; font-weight: 700; text: root.savings; }
-                Hint { x: 156px; y: 76px; width: parent.width - 172px; text: @tr("" => "dari") + " " + root.total; }
-                MonoLabel { x: 156px; y: 98px; width: parent.width - 172px; font-size: 13px; font-weight: 600; color: Theme.purple; text: root.potential + " " + @tr("" => "potensi"); }
-                Hint { x: 156px; y: 122px; width: parent.width - 172px; text: root.compressed-count + "/" + root.count + " · " + root.method-badge + " · " + root.ds + " DS"; }
+                MonoLabel { x: 156px; y: 42px; width: parent.width - 172px; font-size: 22px; font-weight: 700; color: Theme.accent; text: root.savings + " " + @tr("" => "dihemat"); }
+                MonoLabel { x: 156px; y: 72px; width: parent.width - 172px; font-size: 11.5px; color: Theme.muted; text: @tr("" => "Di disk:") + " " + root.allocated-total + " · " + @tr("" => "asli") + " " + root.total; }
+                MonoLabel { x: 156px; y: 94px; width: parent.width - 172px; font-size: 12.5px; font-weight: 600; color: Theme.purple; text: root.potential + " " + @tr("" => "potensi"); }
+                Hint { x: 156px; y: 118px; width: parent.width - 172px; text: root.compressed-count + "/" + root.count + " · " + root.method-badge + " · " + root.ds + " DS"; }
+                HorizontalLayout {
+                    x: 16px;
+                    y: 178px;
+                    width: parent.width - 32px;
+                    height: 18px;
+                    spacing: 14px;
+                    alignment: LayoutAlignment.start;
+                    HorizontalLayout {
+                        spacing: 5px;
+                        alignment: LayoutAlignment.start;
+                        Rectangle { y: 5px; width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; }
+                        Hint { font-size: 11px; color: Theme.text; text: @tr("" => "Hijau: Dihemat"); }
+                    }
+                    HorizontalLayout {
+                        spacing: 5px;
+                        alignment: LayoutAlignment.start;
+                        Rectangle { y: 5px; width: 8px; height: 8px; border-radius: 4px; background: Theme.purple; }
+                        Hint { font-size: 11px; color: Theme.text; text: @tr("" => "Ungu: Potensi"); }
+                    }
+                }
                 Action {
                     x: 16px;
                     y: 206px;
@@ -1129,31 +1179,89 @@ export component DashboardView inherits ScrollView {
             }
 
             Panel {
-                height: 236px;
+                height: root.ds-confirm-key != "" ? 276px : 236px;
                 opacity: root.st2;
+                clip: true;
                 Label { x: 16px; y: 12px; font-size: 13px; font-weight: 700; text: @tr("" => "Kompres cepat · 1 klik"); }
-                for qg[i] in root.quick-games: Rectangle {
+                if root.ds-confirm-key != "": Rectangle {
                     x: 12px;
-                    y: 42px + i * 60px;
+                    y: 40px;
+                    width: parent.width - 24px;
+                    height: 36px;
+                    border-radius: 7px;
+                    background: Theme.warning-bg;
+                    border-width: 1px;
+                    border-color: Theme.warning-border;
+                    Hint {
+                        x: 10px;
+                        y: 0px;
+                        height: parent.height;
+                        width: parent.width - 178px;
+                        font-size: 11px;
+                        color: Theme.warning;
+                        text: "⚠ DirectStorage · " + (root.ds-confirm-title != "" ? root.ds-confirm-title : @tr("" => "Konfirmasi 2-tap"));
+                    }
+                    Action {
+                        x: parent.width - 164px;
+                        y: 4px;
+                        width: 102px;
+                        height: 28px;
+                        warning-solid: true;
+                        caption: @tr("" => "Lanjut ⚠");
+                        run => { root.confirm-ds-compress(); }
+                    }
+                    Action {
+                        x: parent.width - 58px;
+                        y: 4px;
+                        width: 52px;
+                        height: 28px;
+                        caption: @tr("" => "Batal");
+                        run => { root.cancel-ds-confirm(); }
+                    }
+                }
+                for qg[i] in root.quick-games: Rectangle {
+                    property <length> n-row-top: root.ds-confirm-key != "" ? 84px : 42px;
+                    x: 12px;
+                    y: n-row-top + i * 60px;
                     width: parent.width - 24px;
                     height: 54px;
                     visible: i < 3;
+                    border-radius: 8px;
+                    background: root.ds-confirm-key == qg.key ? Theme.warning-bg : nqt.has-hover ? Theme.card-hi : transparent;
                     if i > 0: Rectangle { x: 4px; y: 0px; width: parent.width - 8px; height: 1px; background: Theme.border; }
                     GameBadge { x: 6px; y: 11px; size: 32px; icon: qg.icon; has-icon: qg.has-icon; monogram: qg.monogram; tone: qg.monogram-tone; }
                     Label { x: 46px; y: 8px; width: parent.width - 156px; font-weight: 600; text: qg.name; }
-                    MonoLabel { x: 46px; y: 28px; width: parent.width - 156px; font-size: 11px; color: Theme.subtle; text: qg.drive-label + " · " + qg.size; }
+                    MonoLabel { x: 46px; y: 28px; width: parent.width - 156px; font-size: 11px; color: qg.can-override ? Theme.warning : Theme.subtle; text: qg.drive-label + " · " + qg.size + (qg.can-override ? " · ⚠ DS" : ""); }
+                    nqt := TouchArea {
+                        x: 0px;
+                        width: parent.width - 104px;
+                        mouse-cursor: pointer;
+                        clicked => { root.open-game-detail(qg); }
+                    }
                     Action {
                         x: parent.width - 100px;
                         y: 12px;
                         width: 94px;
                         height: 30px;
-                        primary: qg.can;
-                        warning-solid: qg.can-override && root.ds-confirm-key == qg.key;
-                        warning: qg.can-override && root.ds-confirm-key != qg.key;
-                        caption: qg.can-override
-                            ? (root.ds-confirm-key == qg.key ? @tr("" => "Yakin? (DS)") : @tr("" => "Kompres ⚠"))
+                        primary: qg.job-state == 0 && qg.can;
+                        warning-solid: qg.job-state == 0 && qg.can-override && root.ds-confirm-key == qg.key;
+                        warning: (qg.job-state == 0 && qg.can-override && root.ds-confirm-key != qg.key) || qg.job-state == 4;
+                        selected: qg.job-state == 2 || qg.job-state == 3;
+                        busy: qg.job-state == 1 || qg.job-state == 5;
+                        caption: qg.job-state == 1 ? @tr("" => "Siapkan…")
+                            : qg.job-state == 2 ? round(qg.job-progress * 100) + "% · ×"
+                            : qg.job-state == 3 ? @tr("" => "Antre ×")
+                            : qg.job-state == 4 ? @tr("" => "Tunda ×")
+                            : qg.job-state == 5 ? @tr("" => "Batal…")
+                            : qg.can-override ? (root.ds-confirm-key == qg.key ? @tr("" => "Yakin? (DS)") : @tr("" => "Kompres ⚠"))
                             : @tr("" => "Kompres");
-                        run => { root.quick-compress(qg.key, qg.can-override); }
+                        run => {
+                            if qg.job-state >= 2 && qg.job-state <= 4 {
+                                root.cancel-game(qg.key);
+                            } else {
+                                root.quick-compress(qg.key, qg.name, qg.can-override);
+                            }
+                        }
                     }
                 }
             }
@@ -1161,15 +1269,23 @@ export component DashboardView inherits ScrollView {
             Panel {
                 height: 264px;
                 opacity: root.st3;
+                clip: true;
                 Label { x: 16px; y: 12px; font-size: 13px; font-weight: 700; text: @tr("" => "Penghematan terbesar"); }
                 for tc[i] in root.top-compressed: Rectangle {
                     x: 12px;
                     y: 42px + i * 54px;
                     width: parent.width - 24px;
                     height: 48px;
+                    visible: i < 4;
+                    border-radius: 7px;
+                    background: ntct.has-hover ? Theme.card-hi : transparent;
                     Label { x: 6px; y: 6px; width: parent.width - 120px; font-weight: 600; text: "#" + (i + 1) + "  " + tc.name; }
-                    MonoLabel { x: parent.width - 110px; y: 6px; width: 102px; horizontal-alignment: right; color: i == 0 ? Theme.accent : Theme.cyan; font-weight: 700; text: "−" + tc.saved-label + " · " + tc.pct-label; }
+                    MonoLabel { x: parent.width - 110px; y: 6px; width: 102px; horizontal-alignment: right; color: i == 0 ? Theme.accent : Theme.positive; font-weight: 700; text: "−" + tc.saved-label + " · " + tc.pct-label; }
                     Hint { x: 6px; y: 25px; width: parent.width - 12px; text: tc.before-label + " → " + tc.after-label; }
+                    ntct := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-game-detail(tc); }
+                    }
                 }
             }
 
@@ -1186,7 +1302,23 @@ export component DashboardView inherits ScrollView {
                 scale-pct <=> root.scale-pct;
                 select-drive(d) => { root.select-drive(d); }
                 reset-drive => { root.reset-drive(); }
-                open-library => { root.open-library(); }
+            }
+
+            HorizontalLayout {
+                height: 36px;
+                spacing: 10px;
+                Action {
+                    horizontal-stretch: 1;
+                    height: 36px;
+                    caption: @tr("" => "Bandingkan 4 Metode");
+                    run => { root.open-benchmark(); }
+                }
+                Action {
+                    horizontal-stretch: 1;
+                    height: 36px;
+                    caption: @tr("" => "Riwayat →");
+                    run => { root.open-history(); }
+                }
             }
         }
     }

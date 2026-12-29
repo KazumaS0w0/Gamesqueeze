@@ -1,7 +1,8 @@
 import { Theme } from "theme.slint";
-import { Action, BadgePill, CommandRow, CustomFolderRow, DetectItemRow, GameBadge, GameDetail, Hint, Label, LogRow, MonoLabel, Panel, Row, Tile, WindowCaptionButtons } from "types.slint";
+import { Action, BadgePill, BenchmarkRow, CommandRow, CustomFolderRow, DetectItemRow, GameBadge, GameDetail, Hint, Label, LogRow, MonoLabel, Panel, Row, Tile, WindowCaptionButtons } from "types.slint";
 import { NavRail } from "nav.slint";
 import { DashboardView } from "dashboard.slint";
+import { BenchmarkView } from "benchmark.slint";
 import { LogsView } from "logs.slint";
 import { TrendChart } from "trend.slint";
 import { CapacityPanel } from "capacity.slint";
@@ -11,7 +12,7 @@ import { CustomFoldersModal } from "custom-folders.slint";
 import { TutorialCoachmark } from "tutorial.slint";
 import { ListView, LineEdit, ScrollView } from "std-widgets.slint";
 
-export { CommandRow, CustomFolderRow, DetectItemRow, GameDetail, LogRow, Row, Tile }
+export { BenchmarkRow, CommandRow, CustomFolderRow, DetectItemRow, GameDetail, LogRow, Row, Tile }
 
 export component AppWindow inherits Window {
     no-frame: true;
@@ -50,7 +51,6 @@ export component AppWindow inherits Window {
     in-out property <bool> defer-busy-ssd: false;
     in-out property <bool> verify-full: false;
     in-out property <bool> auto-update: true;
-    in-out property <bool> tutorial-dismissed: false;
     in-out property <bool> tutorial-open: false;
     in-out property <int> tutorial-step: 0;
     in-out property <bool> tutorial-show-all: false;
@@ -71,10 +71,12 @@ export component AppWindow inherits Window {
     in property <int> uncompressed-count: 0;
     in property <int> nonsteam-count: 0;
     in property <string> total-saved-all: "0 B";
+    in property <string> allocated-total: "—";
     in property <[Row]> quick-games;
     in property <[Row]> top-compressed;
     in property <[Row]> recent-activities;
     in-out property <bool> top-pct: false;
+    changed top-pct => { root.refresh(); }
 
     // Lightweight non-blocking scan indicator (0..1)
     in property <float> scan-fraction: 0.0;
@@ -96,7 +98,7 @@ export component AppWindow inherits Window {
     callback refresh-locale();
 
     // GitHub Auto-Update state
-    in property <string> app-version: "1.0.0";
+    in property <string> app-version: "1.0.1";
     in property <string> update-status: "";
     in property <string> update-available-ver: "";
     in property <string> update-notes: "";
@@ -214,25 +216,16 @@ export component AppWindow inherits Window {
     in property <string> scan-progress: "";
     in property <string> savings: "—";
     in property <string> potential: "—";
-    in property <string> coverage;
     in property <int> available;
     in property <bool> analyzing;
     callback analyze();
 
-    in property <string> scanned-at: "";
     in property <int> updates-count: 0;
     in-out property <int> platform-filter: 0;
     in-out property <int> status-filter: 0;
-    in-out property <int> ds-filter: 0;
     in-out property <int> sort-mode: 0;
-    in property <int> selected-count: 0;
-    in property <string> selected-summary: "";
-    callback toggle-select(string);
-    callback select-all-visible();
-    callback clear-selection();
     callback cycle-drive();
     callback quick-restore(string);
-    callback review-selected(int);
     callback review-override(string, int);
     callback open-folder(string);
 
@@ -243,7 +236,6 @@ export component AppWindow inherits Window {
     property <string> highlight;
 
     in property <[Row]> history;
-    in property <[Row]> manual-folders;
     in property <[LogRow]> logs;
     in property <int> log-total: 0;
     in property <int> log-errors: 0;
@@ -264,12 +256,24 @@ export component AppWindow inherits Window {
     callback copy-path(string);
     callback inspect-game(string);
     in-out property <GameDetail> game-detail;
-    in property <[Row]> results;
-    in property <string> sample;
+    in property <[BenchmarkRow]> bench-results;
+    in property <[Row]> bench-games;
+    in-out property <int> bench-game-idx: 0;
+    in property <string> bench-target-info: "";
+    in property <string> bench-progress-text: "";
+    in property <float> bench-progress: 0.0;
+    in property <string> bench-error: "";
+    in property <int> bench-recommended-method: -1;
+    in property <bool> bench-skip-advice: false;
+    in property <string> bench-target-game-key: "";
+    in property <bool> bench-target-game-ds: false;
+    in property <int> bench-run-seq: 0;
     in property <string> advice;
     in property <bool> testing;
     callback benchmark();
-    callback benchmark-game();
+    callback benchmark-selected-game(string);
+    callback benchmark-apply-method(int);
+    callback benchmark-compress-game(string, int, bool);
     callback cancel-benchmark();
 
     in-out property <int> history-filter: 0;
@@ -291,7 +295,6 @@ export component AppWindow inherits Window {
     callback retry-job(string);
     callback export-history();
     callback save-exclusions(string);
-    callback remove-folder(string);
     callback filter-history(int, string);
 
     in property <[Row]> week;
@@ -330,7 +333,7 @@ export component AppWindow inherits Window {
         }
     }
     Timer {
-        interval: 60000ms;
+        interval: 15000ms;
         running: root.schedule-enabled && !root.running && !root.busy;
         triggered => { root.check-schedule(); }
     }
@@ -359,11 +362,10 @@ export component AppWindow inherits Window {
 
     callback ready();
     callback scan(bool);
-    callback filter(string, string, bool);
+    callback filter(string, string);
     in-out property <int> page: 0;
     in-out property <string> scope: "";
     in-out property <string> query: "";
-    in-out property <bool> onlyds: false;
     in-out property <int> theme <=> Theme.mode;
     in-out property <bool> reduce <=> Theme.reduce;
     in-out property <bool> minimize: true;
@@ -393,7 +395,6 @@ export component AppWindow inherits Window {
     callback start();
     callback control(int);
 
-    property <length> metric-width: area.width < 760px ? 84px : 108px;
     out property <bool> drawer-open: root.detail != "";
     in-out property <string> detail;
     in-out property <string> heading;
@@ -426,7 +427,7 @@ export component AppWindow inherits Window {
         : root.method == 0 ? @tr("" => "XPRESS4K: Tercepat dengan beban CPU paling rendah, cocok untuk CPU lama atau game kompetitif sensitif latensi.")
         : @tr("" => "Smart: Menguji sampel aset secara cepat untuk memilih metode tercepat yang mendekati rasio terbaik otomatis.");
 
-    public function refresh() { root.filter(root.query, root.scope, root.onlyds); }
+    public function refresh() { root.filter(root.query, root.scope); }
 
     in property <[CommandRow]> commands;
     callback search-commands(string);
@@ -457,7 +458,6 @@ export component AppWindow inherits Window {
             return;
         }
         if page != 2 && page != 0 && page != 4 { root.scope = ""; }
-        root.onlyds = false;
         root.query = query;
         root.page = page;
         if page == 10 {
@@ -497,13 +497,30 @@ export component AppWindow inherits Window {
 
     function choose(i: int) {
         if i >= 0 && i < root.commands.length {
-            root.navigate(root.commands[i].page, root.commands[i].subtitle == "Menu" ? "" : root.commands[i].title);
+            root.navigate(root.commands[i].page, root.commands[i].is-menu ? "" : root.commands[i].title);
         }
     }
 
     forward-focus: keys;
     keys := FocusScope {
         capture-key-pressed(e) => {
+            if root.shutdown-modal-open {
+                root.shutdown-modal-open = false;
+                root.shutdown-after = false;
+                keys.focus();
+                return accept;
+            }
+            if root.exit-confirm-open {
+                if e.text == Key.Escape {
+                    root.exit-confirm-open = false;
+                    keys.focus();
+                    return accept;
+                }
+                if (e.modifiers.control && (e.text == "k" || e.text == "K" || e.text == "f" || e.text == "F")) || e.text == Key.F5 {
+                    return accept;
+                }
+                return reject;
+            }
             if e.modifiers.control && (e.text == "k" || e.text == "K") && root.detail == "" && !root.custom-modal-open {
                 root.palette-open = !root.palette-open;
                 root.cursor = 0;
@@ -512,18 +529,27 @@ export component AppWindow inherits Window {
                 if root.palette-open { input.focus(); } else { keys.focus(); }
                 return accept;
             }
-            if e.modifiers.control && (e.text == "f" || e.text == "F") && !root.palette-open && root.detail == "" {
+            if root.palette-open {
+                if e.text == Key.Tab { return accept; }
+                if e.text == Key.Escape { root.palette-open = false; keys.focus(); return accept; }
+                if e.text == Key.Return { root.choose(root.cursor); return accept; }
+                if e.text == Key.DownArrow { root.cursor = min(max(0, root.commands.length - 1), root.cursor + 1); return accept; }
+                if e.text == Key.UpArrow { root.cursor = max(0, root.cursor - 1); return accept; }
+                return reject;
+            }
+            if e.modifiers.control && (e.text == "f" || e.text == "F") && root.detail == "" && !root.custom-modal-open {
                 root.page = 2;
                 root.refresh();
                 return accept;
             }
-            if e.text == Key.F5 && !root.busy && !root.running {
+            if e.text == Key.F5 && !root.busy && !root.running && !root.custom-modal-open {
                 root.scan(false);
                 return accept;
             }
             if e.text == Key.Escape {
                 if root.ds-confirm-key != "" {
                     root.ds-confirm-key = "";
+                    root.ds-confirm-title = "";
                     return accept;
                 }
                 if root.custom-modal-open {
@@ -537,10 +563,14 @@ export component AppWindow inherits Window {
                     keys.focus();
                     return accept;
                 }
-                if root.detail != "" && !root.busy {
+                if root.detail != "" && !(root.busy && !root.running && !root.finished) {
                     root.message = "";
                     root.active-job-id = "";
                     root.is-log-detail = false;
+                    root.active-job-failed = 0;
+                    root.ds-batch-override = false;
+                    root.ds-help-open = false;
+                    root.shutdown-after = false;
                     root.finished = false;
                     root.reviewing = false;
                     root.game-detail = { active: false };
@@ -548,13 +578,6 @@ export component AppWindow inherits Window {
                     keys.focus();
                     return accept;
                 }
-            }
-            if root.palette-open {
-                if e.text == Key.Tab { return accept; }
-                if e.text == Key.Escape { root.palette-open = false; keys.focus(); return accept; }
-                if e.text == Key.Return { root.choose(root.cursor); return accept; }
-                if e.text == Key.DownArrow { root.cursor = min(max(0, root.commands.length - 1), root.cursor + 1); return accept; }
-                if e.text == Key.UpArrow { root.cursor = max(0, root.cursor - 1); return accept; }
             }
             return reject;
         }
@@ -575,7 +598,6 @@ export component AppWindow inherits Window {
             drive-scope: root.scope;
             app-version: root.app-version;
             drives: root.drives;
-            tutorial-step: root.tutorial-open ? root.tutorial-step : -1;
             navigate(p) => { root.navigate(p, ""); }
             select-drive(d) => { root.scope = d; root.refresh(); }
             open-tutorial => {
@@ -599,8 +621,6 @@ export component AppWindow inherits Window {
             property <length> scan-x: pill-x - 8px - scan-w;
             property <length> fold-x: scan-x - 8px - fold-w;
             property <length> search-x: fold-x - 8px - search-w;
-            out property <length> folder-abs-x: root.rail + fold-x;
-            out property <length> folder-abs-w: fold-w;
             out property <length> tools-abs-x: root.rail + search-x;
             out property <length> tools-abs-w: (pill-x + pill-w) - search-x;
 
@@ -802,7 +822,7 @@ export component AppWindow inherits Window {
                 height: 32px;
                 primary: !root.scanning && !root.analyzing && !root.testing;
                 selected: root.scanning || root.analyzing;
-                busy: root.scanning || root.testing;
+                busy: root.scanning || root.testing || root.running;
                 caption: root.scanning ? @tr("" => "Memindai…")
                     : root.analyzing ? @tr("" => "Analisis…")
                     : root.testing ? @tr("" => "Menguji…")
@@ -1021,8 +1041,8 @@ export component AppWindow inherits Window {
                 height: parent.height - area.content-y;
                 savings: root.savings;
                 total: root.total;
+                allocated-total: root.allocated-total;
                 potential: root.potential;
-                coverage: root.coverage;
                 saved-ratio: root.saved-ratio;
                 potential-ratio: root.potential-ratio;
                 saved-pct: root.saved-pct;
@@ -1031,7 +1051,6 @@ export component AppWindow inherits Window {
                 count: root.count;
                 ds: root.ds;
                 available: root.available;
-                updates-count: root.updates-count;
                 method-badge: root.method-badge;
                 busy: root.busy;
                 running: root.running;
@@ -1058,10 +1077,10 @@ export component AppWindow inherits Window {
                 scroll-y <=> root.dash-scroll-y;
                 analyze => { root.analyze(); }
                 compress-scope => { root.compress-safe-all(); }
-                quick-compress(k, is-ds) => {
+                quick-compress(k, title, is-ds) => {
                     if is-ds && root.ds-confirm-key != k {
                         root.ds-confirm-key = k;
-                        root.ds-confirm-title = "";
+                        root.ds-confirm-title = title;
                     } else {
                         root.ds-confirm-key = "";
                         root.ds-confirm-title = "";
@@ -1084,10 +1103,8 @@ export component AppWindow inherits Window {
                 select-drive(d) => { root.scope = d; root.refresh(); }
                 reset-drive => { root.scope = ""; root.refresh(); }
                 open-library => { root.navigate(2, ""); }
-                open-updates => { root.navigate(7, ""); }
                 open-history => { root.navigate(4, ""); }
                 open-benchmark => { root.navigate(3, ""); }
-                open-analytics => { root.navigate(1, ""); }
                 open-queue => { root.game-detail = { active: false }; root.detail = ""; root.page = 9; }
             }
 
@@ -1383,19 +1400,60 @@ export component AppWindow inherits Window {
                         Rectangle { x: 0px; y: 47px; width: parent.width; height: 1px; background: Theme.border; }
                     }
 
-                    // 6-Column Table Header Strip (Theme.thead)
-                    tbl-hdr := Rectangle {
-                        property <bool> show-plat: self.width >= 820px;
-                        property <bool> show-drv: self.width >= 740px;
+                    // Explicit Color Legend Sub-bar for Library (Green = Saved actual, Purple = Estimated potential)
+                    if root.page == 2: Rectangle {
                         x: 0px;
                         y: 48px;
+                        width: parent.width;
+                        height: 26px;
+                        background: Theme.canvas;
+
+                        HorizontalLayout {
+                            x: 16px;
+                            y: 0px;
+                            width: parent.width - 32px;
+                            height: 25px;
+                            spacing: 14px;
+                            alignment: LayoutAlignment.start;
+
+                            HorizontalLayout {
+                                horizontal-stretch: 0;
+                                spacing: 5px;
+                                alignment: LayoutAlignment.start;
+                                Rectangle { y: 9px; width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; }
+                                Hint { horizontal-stretch: 0; font-size: 11px; color: Theme.text; text: @tr("" => "Hijau = Sudah dihemat (nyata)"); }
+                            }
+                            HorizontalLayout {
+                                horizontal-stretch: 0;
+                                spacing: 5px;
+                                alignment: LayoutAlignment.start;
+                                Rectangle { y: 9px; width: 8px; height: 8px; border-radius: 4px; background: Theme.purple; }
+                                Hint { horizontal-stretch: 0; font-size: 11px; color: Theme.text; text: @tr("" => "Ungu = Estimasi potensi (belum dikompres)"); }
+                            }
+                            if parent.width >= 820px: Hint {
+                                horizontal-stretch: 1;
+                                horizontal-alignment: right;
+                                font-size: 10.5px;
+                                color: Theme.subtle;
+                                text: @tr("" => "Estimasi multi-titik (4 titik/file · hingga 12 aset)");
+                            }
+                        }
+                        Rectangle { x: 0px; y: 25px; width: parent.width; height: 1px; background: Theme.border; }
+                    }
+
+                    // 6-Column Table Header Strip (Theme.thead)
+                    tbl-hdr := Rectangle {
+                        property <bool> show-plat: self.width >= 880px;
+                        property <bool> show-drv: self.width >= 780px;
+                        x: 0px;
+                        y: root.page == 2 ? 74px : 48px;
                         width: parent.width;
                         height: 32px;
                         background: Theme.thead;
 
                         Hint {
                             x: 16px;
-                            width: parent.width - (tbl-hdr.show-plat ? 530px : tbl-hdr.show-drv ? 426px : 368px);
+                            width: parent.width - (tbl-hdr.show-plat ? 574px : tbl-hdr.show-drv ? 474px : 424px);
                             height: 32px;
                             font-size: 10px;
                             font-weight: 700;
@@ -1404,8 +1462,8 @@ export component AppWindow inherits Window {
                             text: @tr("" => "GAME") + "  ·  " + root.games.length;
                         }
                         if tbl-hdr.show-plat: Hint {
-                            x: parent.width - 512px;
-                            width: 96px;
+                            x: parent.width - 554px;
+                            width: 90px;
                             height: 32px;
                             font-size: 10px;
                             font-weight: 700;
@@ -1414,8 +1472,8 @@ export component AppWindow inherits Window {
                             text: @tr("" => "PLATFORM");
                         }
                         if tbl-hdr.show-drv: Hint {
-                            x: parent.width - 410px;
-                            width: 52px;
+                            x: parent.width - 456px;
+                            width: 44px;
                             height: 32px;
                             font-size: 10px;
                             font-weight: 700;
@@ -1424,19 +1482,19 @@ export component AppWindow inherits Window {
                             text: @tr("" => "DRIVE");
                         }
                         Hint {
-                            x: parent.width - 352px;
-                            width: 94px;
+                            x: parent.width - 404px;
+                            width: 156px;
                             height: 32px;
                             horizontal-alignment: right;
                             font-size: 10px;
                             font-weight: 700;
                             letter-spacing: 0.9px;
                             color: Theme.subtle;
-                            text: @tr("" => "UKURAN ASLI");
+                            text: @tr("" => "SEBELUM → SESUDAH");
                         }
                         Hint {
-                            x: parent.width - 250px;
-                            width: 118px;
+                            x: parent.width - 240px;
+                            width: 110px;
                             height: 32px;
                             horizontal-alignment: right;
                             font-size: 10px;
@@ -1460,8 +1518,8 @@ export component AppWindow inherits Window {
                     }
 
                     if root.games.length == 0: Rectangle {
-                        y: 84px;
-                        height: parent.height - 88px;
+                        y: root.page == 2 ? 110px : 84px;
+                        height: parent.height - self.y - 4px;
                         Hint {
                             y: parent.height / 2 - 28px;
                             height: 24px;
@@ -1470,7 +1528,7 @@ export component AppWindow inherits Window {
                                 : root.page == 8 ? @tr("" => "Belum ada game terkompresi yang bisa didekompres.")
                                 : @tr("" => "Tidak ada game yang cocok dengan filter.");
                         }
-                        if root.query != "" || root.scope != "" || root.onlyds || root.ds-filter != 0 || root.platform-filter != 0 || root.status-filter != 0: Action {
+                        if root.query != "" || root.scope != "" || root.platform-filter != 0 || root.status-filter != 0: Action {
                             x: parent.width / 2 - 68px;
                             y: parent.height / 2 + 4px;
                             width: 136px;
@@ -1479,8 +1537,6 @@ export component AppWindow inherits Window {
                             run => {
                                 root.query = "";
                                 root.scope = "";
-                                root.onlyds = false;
-                                root.ds-filter = 0;
                                 root.platform-filter = 0;
                                 root.status-filter = 0;
                                 root.refresh();
@@ -1489,11 +1545,11 @@ export component AppWindow inherits Window {
                     }
 
                     // Zebra-striped 6-Column Game Rows
-                    ListView {
+                    if root.games.length > 0: ListView {
                         x: 0px;
-                        y: 80px;
+                        y: root.page == 2 ? 106px : 80px;
                         width: parent.width;
-                        height: parent.height - 80px;
+                        height: parent.height - self.y;
 
                         for row[idx] in root.games: Rectangle {
                             height: 58px;
@@ -1523,7 +1579,7 @@ export component AppWindow inherits Window {
                                 x: 60px;
                                 y: 9px;
                                 height: 20px;
-                                width: max(120px, parent.width - (parent.width >= 820px ? 578px : parent.width >= 740px ? 474px : 416px));
+                                width: max(120px, parent.width - (parent.width >= 880px ? 624px : parent.width >= 780px ? 524px : 472px));
                                 font-size: 13px;
                                 font-weight: 600;
                                 text: row.name;
@@ -1532,7 +1588,7 @@ export component AppWindow inherits Window {
                                 x: 60px;
                                 y: 31px;
                                 height: 17px;
-                                width: max(120px, parent.width - (parent.width >= 820px ? 578px : parent.width >= 740px ? 474px : 416px));
+                                width: max(120px, parent.width - (parent.width >= 880px ? 624px : parent.width >= 780px ? 524px : 472px));
                                 font-size: 11px;
                                 color: row.job-state == 4 || row.can-override ? Theme.warning : Theme.subtle;
                                 text: row.can-override ? "⚠ DirectStorage" + (row.engine-label != "" ? " · " + row.engine-label : "")
@@ -1541,10 +1597,10 @@ export component AppWindow inherits Window {
                             }
 
                             // Col 2: Platform pill
-                            if parent.width >= 820px: Rectangle {
-                                x: parent.width - 512px;
+                            if parent.width >= 880px: Rectangle {
+                                x: parent.width - 554px;
                                 y: 18px;
-                                width: 92px;
+                                width: 90px;
                                 height: 22px;
                                 border-radius: 5px;
                                 background: Theme.control;
@@ -1565,10 +1621,10 @@ export component AppWindow inherits Window {
                             }
 
                             // Col 3: Drive mono
-                            if parent.width >= 740px: MonoLabel {
-                                x: parent.width - 410px;
+                            if parent.width >= 780px: MonoLabel {
+                                x: parent.width - 456px;
                                 y: 0px;
-                                width: 52px;
+                                width: 44px;
                                 height: parent.height;
                                 font-size: 12px;
                                 font-weight: 700;
@@ -1576,37 +1632,56 @@ export component AppWindow inherits Window {
                                 text: row.drive-label;
                             }
 
-                            // Col 4: Logical Size
+                            // Col 4: Clear Before -> After Size on Disk (2-line structured)
                             MonoLabel {
-                                x: parent.width - 352px;
-                                y: 0px;
-                                width: 94px;
-                                height: parent.height;
+                                x: parent.width - 404px;
+                                y: 10px;
+                                width: 156px;
+                                height: 19px;
                                 horizontal-alignment: right;
                                 font-size: 12px;
+                                font-weight: 700;
                                 color: Theme.text;
-                                text: row.size;
+                                text: row.saving > 0.001 && row.before-after-label != ""
+                                    ? row.before-after-label
+                                    : row.size;
+                            }
+                            MonoLabel {
+                                x: parent.width - 404px;
+                                y: 31px;
+                                width: 156px;
+                                height: 16px;
+                                horizontal-alignment: right;
+                                font-size: 10.5px;
+                                color: row.saving > 0.001 ? Theme.positive
+                                    : row.est-after-label != "" ? Theme.purple
+                                    : Theme.subtle;
+                                text: row.saving > 0.001
+                                    ? @tr("" => "Sesudah di disk") + " · −" + row.pct-label
+                                    : row.est-after-label != ""
+                                        ? @tr("" => "Est.") + " → " + row.est-after-label
+                                        : @tr("" => "Belum dikompres");
                             }
 
-                            // Col 5: Tinted Savings / Potential Badge Pill
+                            // Col 5: Tinted Savings (Green) / Potential (Purple) Badge Pill
                             if row.saving > 0.001: BadgePill {
-                                x: parent.width - 246px;
+                                x: parent.width - 238px;
                                 y: 18px;
-                                width: 114px;
+                                width: 108px;
                                 tone: root.page == 8 ? 4 : 1;
                                 text: (root.page == 8 ? "+" : "−") + row.saved-label;
                             }
                             if row.saving <= 0.001 && row.estimate-label != "—" && row.estimate-label != "": BadgePill {
-                                x: parent.width - 246px;
+                                x: parent.width - 238px;
                                 y: 18px;
-                                width: 114px;
+                                width: 108px;
                                 tone: 2;
                                 text: row.estimate-label;
                             }
                             if row.saving <= 0.001 && (row.estimate-label == "—" || row.estimate-label == ""): MonoLabel {
-                                x: parent.width - 246px;
+                                x: parent.width - 238px;
                                 y: 0px;
-                                width: 114px;
+                                width: 108px;
                                 height: parent.height;
                                 horizontal-alignment: right;
                                 font-size: 12px;
@@ -2511,29 +2586,31 @@ export component AppWindow inherits Window {
             // ------------------------------------------------------------
             // PAGE 3: UJI 4 METODE (Sub-tab of Riwayat)
             // ------------------------------------------------------------
-            if root.page == 3: Panel {
+            if root.page == 3: BenchmarkView {
                 y: area.content-y + 54px;
                 width: parent.width;
                 height: parent.height - self.y;
-                Label { x: 22px; y: 16px; height: 28px; font-size: 18px; font-weight: 700; text: @tr("" => "Bandingkan empat metode kompresi"); }
-                Hint { x: 22px; y: 46px; height: 40px; width: parent.width - 44px; wrap: word-wrap; text: @tr("" => "Hanya salinan 1 MiB dari tengah file yang diuji pada folder scratch tanpa mengubah file asli. Pilih aset game (.pak/.rpf/.ucas), bukan file pribadi."); }
-                Action { x: 22px; y: 94px; width: 144px; primary: true; caption: @tr("" => "Pilih file aset"); busy: root.busy; run => { root.benchmark(); } }
-                Action { x: 176px; y: 94px; width: 164px; caption: @tr("" => "Uji sampel game"); busy: root.busy || root.available == 0; run => { root.benchmark-game(); } }
-                if root.testing: Action { x: 350px; y: 94px; width: 112px; caption: @tr("" => "Batal uji"); run => { root.cancel-benchmark(); } }
-                Hint { x: root.testing ? 474px : 352px; y: 94px; height: 36px; width: parent.width - self.x - 20px; text: root.sample; color: Theme.warning; }
-                Hint { x: 22px; y: 144px; height: 22px; font-weight: 700; text: @tr("" => "Metode"); }
-                Hint { x: 164px; y: 144px; height: 22px; font-weight: 700; text: @tr("" => "Ukuran hasil"); }
-                Hint { x: parent.width - 204px; y: 144px; height: 22px; font-weight: 700; text: @tr("" => "Durasi"); }
-                Hint { x: parent.width - 106px; y: 144px; height: 22px; font-weight: 700; text: @tr("" => "Hemat"); }
-                for r[i] in root.results: Rectangle {
-                    x: 22px; y: 172px + i * 44px; width: parent.width - 44px; height: 40px;
-                    Label { x: 0px; width: 124px; font-weight: 600; text: r.name; }
-                    Rectangle { x: 142px; y: 14px; width: parent.width - 438px; height: 10px; border-radius: 5px; background: Theme.track; Rectangle { x: 0px; width: parent.width * r.ratio; background: Theme.accent; border-radius: 5px; } }
-                    Hint { x: parent.width - 284px; width: 100px; text: r.size; }
-                    Hint { x: parent.width - 176px; width: 88px; text: r.detail; }
-                    Label { x: parent.width - 84px; width: 80px; font-weight: 700; color: Theme.accent; text: r.meta; }
-                }
-                Label { x: 22px; y: 356px; height: 46px; width: parent.width - 44px; wrap: word-wrap; color: Theme.positive; font-weight: 600; text: root.advice; }
+                bench-games: root.bench-games;
+                bench-game-idx <=> root.bench-game-idx;
+                bench-results: root.bench-results;
+                bench-target-info: root.bench-target-info;
+                bench-progress-text: root.bench-progress-text;
+                bench-progress: root.bench-progress;
+                bench-error: root.bench-error;
+                advice: root.advice;
+                bench-recommended-method: root.bench-recommended-method;
+                bench-skip-advice: root.bench-skip-advice;
+                bench-target-game-key: root.bench-target-game-key;
+                bench-target-game-ds: root.bench-target-game-ds;
+                bench-run-seq: root.bench-run-seq;
+                busy: root.busy;
+                testing: root.testing;
+                still: root.still;
+                benchmark-file => { root.benchmark(); }
+                benchmark-selected-game(k) => { root.benchmark-selected-game(k); }
+                cancel-benchmark => { root.cancel-benchmark(); }
+                apply-method(m) => { root.benchmark-apply-method(m); }
+                compress-game(k, m, is-ds) => { root.benchmark-compress-game(k, m, is-ds); }
             }
 
             // ------------------------------------------------------------
@@ -2581,7 +2658,7 @@ export component AppWindow inherits Window {
                 }
                 Rectangle { x: 0px; y: 51px; width: parent.width; height: 1px; background: Theme.border; }
                 if root.history.length == 0: Hint { horizontal-alignment: center; text: @tr("" => "Belum ada pekerjaan kompresi atau dekompresi yang cocok."); }
-                ListView {
+                if root.history.length > 0: ListView {
                     x: 0px; y: 52px; height: parent.height - 52px; width: parent.width;
                     for job[idx] in root.history: Rectangle {
                         height: 76px;
@@ -2690,7 +2767,7 @@ export component AppWindow inherits Window {
                     height: 32px;
                     opacity: root.st1;
                     caption: @tr("" => "Reset default");
-                    run => { root.preference(18); }
+                    run => { root.preference(18); root.set-method(root.method); }
                 }
 
                 Panel {
@@ -2718,11 +2795,11 @@ export component AppWindow inherits Window {
                             Label { x: 0px; y: 4px; font-weight: 700; text: @tr("" => "Metode kompresi default"); }
                             Hint { x: 0px; y: 24px; width: parent.width - 8px; font-size: 11.5px; text: root.method-desc; }
                             for m[pos] in [
-                                { lbl: "LZX ★", id: 1, pref: 13 },
-                                { lbl: "XPRESS16K", id: 3, pref: 15 },
-                                { lbl: "XPRESS8K", id: 2, pref: 14 },
-                                { lbl: "XPRESS4K", id: 0, pref: 12 },
-                                { lbl: "Smart", id: 4, pref: 28 }
+                                { lbl: "LZX ★", id: 1 },
+                                { lbl: "XPRESS16K", id: 3 },
+                                { lbl: "XPRESS8K", id: 2 },
+                                { lbl: "XPRESS4K", id: 0 },
+                                { lbl: "Smart", id: 4 }
                             ]: Action {
                                 x: pos * 112px;
                                 y: 50px;
@@ -2730,7 +2807,7 @@ export component AppWindow inherits Window {
                                 height: 32px;
                                 caption: m.lbl;
                                 selected: root.method == m.id;
-                                run => { root.preference(m.pref); }
+                                run => { root.set-method(m.id); }
                             }
                             Rectangle { x: 0px; y: 94px; width: parent.width; height: 1px; background: Theme.border; }
 
@@ -2967,13 +3044,13 @@ export component AppWindow inherits Window {
                         width: parent.width - 40px;
                         height: parent.height - 64px;
                         content-width: self.width - 16px;
-                        content-height: 510px;
+                        content-height: 544px;
 
                         Rectangle {
                             x: 0px;
                             y: 0px;
                             width: parent.width - 16px;
-                            height: 510px;
+                            height: 544px;
 
                             // Hero Brand Banner with diagonal lime glow
                             Rectangle {
@@ -3005,7 +3082,7 @@ export component AppWindow inherits Window {
 
                             // GitHub Auto-Update Card
                             Rectangle {
-                                x: 0px; y: 104px; width: parent.width - 4px; height: 138px;
+                                x: 0px; y: 104px; width: parent.width - 4px; height: 144px;
                                 border-radius: 10px; background: Theme.canvas; border-width: 1px;
                                 border-color: root.update-stage == 2 || root.update-stage == 4 ? Theme.accent-border : Theme.border;
 
@@ -3026,27 +3103,27 @@ export component AppWindow inherits Window {
                                         : @tr("" => "Sumber resmi: github.com/KazumaS0w0/Gamesqueeze (HTTPS + verifikasi SHA-256)");
                                 }
                                 if root.update-stage == 3: Rectangle {
-                                    x: 16px; y: 72px; width: parent.width - 32px; height: 5px; border-radius: 3px; background: Theme.track;
+                                    x: 16px; y: 71px; width: parent.width - 32px; height: 5px; border-radius: 3px; background: Theme.track;
                                     Rectangle { x: 0px; width: parent.width * clamp(root.update-progress, 0.05, 1.0); height: parent.height; border-radius: 3px; background: Theme.accent; }
                                 }
                                 if root.update-notes != "": Hint {
-                                    x: 16px; y: 68px; width: parent.width - 32px; height: 26px; font-size: 11px;
+                                    x: 16px; y: root.update-stage == 3 ? 80px : 68px; width: parent.width - 32px; height: root.update-stage == 3 ? 18px : 26px; font-size: 11px;
                                     text: root.update-notes;
                                 }
                                 Action {
-                                    x: 16px; y: 96px; width: 168px; height: 30px;
+                                    x: 16px; y: 102px; width: 168px; height: 30px;
                                     busy: root.update-stage == 1 || root.update-stage == 3;
                                     caption: root.update-stage == 1 ? @tr("" => "Memeriksa…") : @tr("" => "Periksa pembaruan");
                                     run => { root.check-update(); }
                                 }
                                 if root.update-stage == 2: Action {
-                                    x: 192px; y: 96px; width: 196px; height: 30px;
+                                    x: 192px; y: 102px; width: 196px; height: 30px;
                                     primary: true;
                                     caption: @tr("" => "Unduh") + " v" + root.update-available-ver;
                                     run => { root.download-update(); }
                                 }
                                 if root.update-stage == 4: Action {
-                                    x: 192px; y: 96px; width: 216px; height: 30px;
+                                    x: 192px; y: 102px; width: 216px; height: 30px;
                                     primary: true;
                                     busy: root.running;
                                     caption: root.running ? @tr("" => "Tunggu kompresi selesai…") : @tr("" => "Pasang & Restart sekarang");
@@ -3056,7 +3133,7 @@ export component AppWindow inherits Window {
 
                             // 2-Column Info Cards: Developer (KazumaS0w0) | Engine & Privacy
                             HorizontalLayout {
-                                x: 0px; y: 254px; width: parent.width - 4px; height: 122px; spacing: 12px;
+                                x: 0px; y: 258px; width: parent.width - 4px; height: 122px; spacing: 12px;
 
                                 Rectangle {
                                     horizontal-stretch: 1;
@@ -3080,13 +3157,14 @@ export component AppWindow inherits Window {
                             }
 
                             // 11 Supported Launchers + Non-Launcher Chips
-                            Hint { x: 0px; y: 390px; width: parent.width - 8px; height: 18px; horizontal-alignment: left; font-size: 10px; font-weight: 700; letter-spacing: 0.9px; color: Theme.subtle; text: @tr("" => "LAUNCHER & DETEKSI DIDUKUNG"); }
+                            Hint { x: 0px; y: 394px; width: parent.width - 8px; height: 18px; horizontal-alignment: left; font-size: 10px; font-weight: 700; letter-spacing: 0.9px; color: Theme.subtle; text: @tr("" => "LAUNCHER & DETEKSI DIDUKUNG"); }
                             for plat[i] in ["Steam", "Epic", "GOG", "Xbox", "Battle.net", "Ubisoft", "EA App", "Riot", "Rockstar", "HoYoverse", "Non-Launcher ★"]: Rectangle {
                                 property <int> gcol: mod(i, 6);
                                 property <int> grow: floor(i / 6);
-                                x: gcol * 108px;
-                                y: 414px + grow * 32px;
-                                width: 102px;
+                                property <length> chip-w: min(136px, (parent.width - 34px) / 6);
+                                x: gcol * (chip-w + 6px);
+                                y: 418px + grow * 32px;
+                                width: chip-w;
                                 height: 24px;
                                 border-radius: 6px;
                                 background: i == 10 ? Theme.lime-badge : Theme.canvas;
@@ -3097,6 +3175,44 @@ export component AppWindow inherits Window {
                                     font-size: 11px; font-weight: 600;
                                     color: i == 10 ? Theme.accent : Theme.muted;
                                     text: plat;
+                                }
+                            }
+
+                            // Made with Slint attribution badge (Royalty-free license requirement)
+                            Rectangle {
+                                x: 0px; y: 488px; width: parent.width - 4px; height: 46px;
+                                border-radius: 10px;
+                                background: Theme.canvas;
+                                border-width: 1px;
+                                border-color: Theme.border;
+
+                                Rectangle {
+                                    x: 12px; y: 10px; width: 26px; height: 26px;
+                                    border-radius: 7px;
+                                    background: Theme.is-light ? #2379f41a : #2379f426;
+                                    border-width: 1px;
+                                    border-color: #2379f466;
+                                    Path {
+                                        x: 5px; y: 5px; width: 16px; height: 16px;
+                                        viewbox-width: 16; viewbox-height: 16;
+                                        fill: #2379f4;
+                                        commands: "M 3 11.5 L 9.5 2 L 8.2 7.2 L 13 4.5 L 6.5 14 L 7.8 8.8 Z";
+                                    }
+                                }
+                                Label {
+                                    x: 48px; y: 6px; width: parent.width - 188px; height: 18px;
+                                    font-size: 12.5px; font-weight: 700;
+                                    text: @tr("" => "Dibuat dengan Slint");
+                                }
+                                Hint {
+                                    x: 48px; y: 24px; width: parent.width - 188px; height: 15px;
+                                    font-size: 10.5px; color: Theme.subtle;
+                                    text: "Rust · Slint UI Toolkit";
+                                }
+                                Action {
+                                    x: parent.width - 126px; y: 8px; width: 114px; height: 30px;
+                                    caption: "slint.dev ↗";
+                                    run => { root.open-url("https://slint.dev"); }
                                 }
                             }
                         }
@@ -3149,7 +3265,7 @@ export component AppWindow inherits Window {
                     edited => { root.cursor = 0; root.search-commands(self.text); }
                 }
                 if root.commands.length == 0: Hint { horizontal-alignment: center; text: @tr("" => "Tidak ada hasil"); }
-                ListView {
+                if root.commands.length > 0: ListView {
                     x: 16px; y: 66px; width: 528px; height: 266px;
                     content-y: -44px * max(0, root.cursor - 5);
                     for command[i] in root.commands: Rectangle {
@@ -3195,7 +3311,7 @@ export component AppWindow inherits Window {
             property <length> ch: area.height - area.content-y;
             property <length> dw: area.width - (wide-dash ? 2px : 14px);
             property <length> d-row2-h: max(296px, ch - 258px);
-            property <length> lib-hdr-h: root.ds-confirm-key != "" ? 120px : 104px;
+            property <length> lib-hdr-h: root.ds-confirm-key != "" ? 178px : 162px;
             property <length> lib-rows-h: min(290px, max(160px, root.height - cy - lib-hdr-h - 312px));
 
             step <=> root.tutorial-step;
@@ -3340,11 +3456,6 @@ export component AppWindow inherits Window {
                 root.shutdown-after = false;
                 keys.focus();
             }
-            trigger-now => {
-                root.shutdown-modal-open = false;
-                root.shutdown-after = false;
-                root.execute-shutdown();
-            }
         }
 
         // Right detail / review drawer
@@ -3373,6 +3484,7 @@ export component AppWindow inherits Window {
             review(k, m) => { root.review(k, m); }
             review-override(k, m) => { root.review-override(k, m); }
             quick-compress(k, is-ds) => { root.quick-compress(k, is-ds); }
+            quick-recompress(k) => { root.quick-recompress(k); }
             quick-restore(k) => { root.quick-restore(k); }
             toggle-ds-game(k) => { root.toggle-ds-game(k); }
             open-folder(k) => { root.open-folder(k); }

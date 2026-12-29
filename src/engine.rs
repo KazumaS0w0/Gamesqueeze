@@ -93,6 +93,10 @@ pub(crate) fn apply_wof_handle(file: &File, method: Option<&str>) -> io::Result<
     change(file, method)
 }
 
+pub(crate) fn is_wof_not_beneficial(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported && error.to_string() == "WOF_NOT_BENEFICIAL"
+}
+
 fn change(file: &File, method: Option<&str>) -> io::Result<()> {
     // The checked file stays open throughout synchronous Windows I/O.
     let h = file.as_raw_handle();
@@ -258,7 +262,7 @@ pub fn prepare_retry_failed_job(db: &Connection, job_id: i64) -> Result<Plan> {
     let mut stmt = db.prepare(
         "SELECT DISTINCT s.fid, s.detail FROM events s
          WHERE s.job=? AND s.state='started'
-         AND NOT EXISTS(SELECT 1 FROM events v WHERE v.job=s.job AND v.fid=s.fid AND v.state='verified')",
+         AND NOT EXISTS(SELECT 1 FROM events v WHERE v.job=s.job AND v.fid=s.fid AND v.state IN ('verified','skipped'))",
     )?;
     let mut items = Vec::new();
     let mut rows = stmt.query([job_id])?;
@@ -829,6 +833,21 @@ pub(crate) fn check_root(p: &Path) -> Result<String> {
         .open(p)?;
     identity(&dir)
 }
+fn probe_open(file: &File, path: &Path) -> io::Result<Option<&'static str>> {
+    match crate::compact::probe_handle(file.as_raw_handle()) {
+        Ok(v) => Ok(v),
+        Err(e) if e.kind() == io::ErrorKind::Other && e.to_string().starts_with("provider ") => {
+            Err(e)
+        }
+        Err(_) => probe(path),
+    }
+}
+
+fn alloc_open(file: &File, path: &Path) -> Option<u64> {
+    crate::compact::compressed_size_handle(file.as_raw_handle())
+        .or_else(|| crate::compact::allocation(path))
+}
+
 fn checked(path: &Path) -> Result<(File, Item)> {
     // A writable open can itself detach WOF. Use a read handle denying delete/write sharing.
     let f = File::options()
@@ -842,7 +861,7 @@ fn checked(path: &Path) -> Result<(File, Item)> {
         return Err("Target berubah".into());
     }
     let m = f.metadata()?;
-    let before = probe(path)?;
+    let before = probe_open(&f, path)?;
     if !m.is_file() || before.is_none() && !ordinary(m.file_attributes()) {
         return Err("Atribut tidak aman".into());
     }
@@ -865,26 +884,25 @@ fn cluster_size(root: &Path) -> Option<u64> {
     u64::from(spc).checked_mul(u64::from(bps))
 }
 
-fn check_space(
-    free: u64,
-    sizes: &[u64],
-    cluster: u64,
-    drive: &str,
-) -> std::result::Result<(), String> {
+fn aligned_size(len: u64, cluster: u64) -> std::result::Result<u128, String> {
     if cluster == 0 {
         return Err("Ukuran cluster tidak valid".into());
     }
-    let mut need: u128 = 512 << 20;
     let cl = u128::from(cluster);
-    for &len in sizes {
-        let aligned = u128::from(len)
-            .checked_add(cl - 1)
-            .map(|v| (v / cl) * cl)
-            .ok_or_else(|| "Perhitungan ruang meluap".to_owned())?;
-        need = need
-            .checked_add(aligned)
-            .ok_or_else(|| "Perhitungan ruang meluap".to_owned())?;
-    }
+    u128::from(len)
+        .checked_add(cl - 1)
+        .map(|v| (v / cl) * cl)
+        .ok_or_else(|| "Perhitungan ruang meluap".to_owned())
+}
+
+fn check_space_bytes(
+    free: u64,
+    aligned_total: u128,
+    drive: &str,
+) -> std::result::Result<(), String> {
+    let need = (512u128 << 20)
+        .checked_add(aligned_total)
+        .ok_or_else(|| "Perhitungan ruang meluap".to_owned())?;
     if u128::from(free) < need {
         let short = need - u128::from(free);
         return Err(format!(
@@ -900,6 +918,25 @@ fn check_space(
     Ok(())
 }
 
+fn check_space(
+    free: u64,
+    sizes: &[u64],
+    cluster: u64,
+    drive: &str,
+) -> std::result::Result<(), String> {
+    if cluster == 0 {
+        return Err("Ukuran cluster tidak valid".into());
+    }
+    let mut aligned_total: u128 = 0;
+    for &len in sizes {
+        let aligned = aligned_size(len, cluster)?;
+        aligned_total = aligned_total
+            .checked_add(aligned)
+            .ok_or_else(|| "Perhitungan ruang meluap".to_owned())?;
+    }
+    check_space_bytes(free, aligned_total, drive)
+}
+
 #[test]
 fn d14_space() {
     let reserve = 512u64 << 20;
@@ -907,6 +944,48 @@ fn d14_space() {
     let err = check_space(reserve + 8191, &[4097], 4096, "D:").unwrap_err();
     assert!(err.contains("Kurang 1 B di D:"), "got: {err}");
     assert!(check_space(u64::MAX, &[u64::MAX], 0, "D:").is_err());
+}
+
+#[test]
+fn check_space_running_sum_matches_slice() {
+    let reserve = 512u64 << 20;
+    let sizes = [4097u64, 65_536, 1, 1_000_000, 4096];
+    let cluster = 4096u64;
+    let mut rem_bytes: u128 = sizes
+        .iter()
+        .map(|&s| aligned_size(s, cluster).unwrap())
+        .sum();
+    for (idx, &len) in sizes.iter().enumerate() {
+        let exact_free = reserve + rem_bytes as u64;
+        assert_eq!(
+            check_space_bytes(exact_free, rem_bytes, "D:"),
+            check_space(exact_free, &sizes[idx..], cluster, "D:")
+        );
+        assert!(check_space_bytes(exact_free, rem_bytes, "D:").is_ok());
+        assert_eq!(
+            check_space_bytes(exact_free - 1, rem_bytes, "D:"),
+            check_space(exact_free - 1, &sizes[idx..], cluster, "D:")
+        );
+        assert!(check_space_bytes(exact_free - 1, rem_bytes, "D:").is_err());
+        rem_bytes = rem_bytes.saturating_sub(aligned_size(len, cluster).unwrap());
+    }
+    assert_eq!(rem_bytes, 0);
+}
+
+#[test]
+fn wof_not_beneficial_and_job_summary_defaults() {
+    assert!(is_wof_not_beneficial(&io::Error::new(
+        io::ErrorKind::Unsupported,
+        "WOF_NOT_BENEFICIAL"
+    )));
+    assert!(!is_wof_not_beneficial(&io::Error::new(
+        io::ErrorKind::Unsupported,
+        "filesystem unsupported"
+    )));
+    assert!(!is_wof_not_beneficial(&io::Error::other(
+        "WOF_NOT_BENEFICIAL"
+    )));
+    assert!(!JobSummary::default().skipped_by_user);
 }
 
 fn drive_label(root: &Path) -> String {
@@ -919,6 +998,22 @@ fn drive_label(root: &Path) -> String {
                 .to_owned()
         })
         .unwrap_or_default()
+}
+
+fn available_bytes(root_wide: &[u16], aligned_total: u128, drive: &str) -> Result<()> {
+    let mut free = 0;
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            root_wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err("Ruang kosong tidak terukur".into());
+    }
+    check_space_bytes(free, aligned_total, drive).map_err(Into::into)
 }
 
 fn available(root: &Path, sizes: &[u64]) -> Result<()> {
@@ -1072,9 +1167,8 @@ pub struct JobSummary {
     pub skipped: usize,
     pub before_bytes: u64,
     pub after_bytes: u64,
-    #[allow(dead_code)]
-    pub method: Option<&'static str>,
-    #[allow(dead_code)]
+    pub skipped_by_user: bool,
+    #[cfg(test)]
     pub integrity_verified: bool,
 }
 
@@ -1111,7 +1205,7 @@ fn run_guarded(
     progress: impl Fn(usize, usize, u128, i64),
 ) -> Result<usize> {
     let verify_full = crate::store::bool_setting(db, "verify_full", false);
-    run_inner(db, plan, control, true, verify_full, gate, progress).map(|s| s.verified)
+    run_inner(db, plan, control, true, verify_full, gate, progress).map(|s| s.verified + s.skipped)
 }
 
 fn run_inner(
@@ -1194,9 +1288,29 @@ fn run_inner(
         let mut done_count = 0usize;
         let mut bytes_done = 0u128;
         let mut not_beneficial_count = 0usize;
+        let mut last_idle_check = std::time::Instant::now();
+        let root_wide = method.is_none().then(|| wide(&root));
+        let cached_cluster = if method.is_none() {
+            cluster_size(&root).unwrap_or(65536)
+        } else {
+            0
+        };
+        let mut rem_bytes: u128 = if method.is_none() {
+            let mut sum = 0u128;
+            for item in &items {
+                sum = sum
+                    .checked_add(aligned_size(item.len, cached_cluster)?)
+                    .ok_or("Perhitungan ruang meluap")?;
+            }
+            sum
+        } else {
+            0
+        };
         for (idx, item) in items.iter().enumerate() {
             gate()?;
+            let mut resumed_from_pause = false;
             while control.load(Ordering::Acquire) == 1 {
+                resumed_from_pause = true;
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 gate()?;
             }
@@ -1216,10 +1330,15 @@ fn run_inner(
                 }
                 _ => (),
             }
-            idle(&root)?;
-            if method.is_none() {
-                let rem: Vec<u64> = items[idx..].iter().map(|i| i.len).collect();
-                available(&root, &rem)?;
+            if idx == 0
+                || resumed_from_pause
+                || last_idle_check.elapsed() >= std::time::Duration::from_secs(2)
+            {
+                idle(&root)?;
+                last_idle_check = std::time::Instant::now();
+            }
+            if let Some(ref rw) = root_wide {
+                available_bytes(rw, rem_bytes, &drv)?;
             }
             let rel = item.path.strip_prefix(&root)?;
             let rel_str = rel.to_string_lossy().into_owned();
@@ -1233,13 +1352,13 @@ fn run_inner(
                 "INSERT INTO events(job,at,fid,state,detail) VALUES(?,unixepoch(),?,'started',?)",
                 params![job, item.id, rel_str],
             )?;
-            let before = crate::compact::allocation(&item.path);
+            let before = alloc_open(&f, &item.path);
             match change(&f, method) {
                 Ok(()) => {}
                 Err(e)
                     if method.is_some()
-                        && e.kind() == io::ErrorKind::Unsupported
-                        && probe(&item.path)?.is_none() =>
+                        && is_wof_not_beneficial(&e)
+                        && probe_open(&f, &item.path)?.is_none() =>
                 {
                     // File is already incompressible; Windows safely left it intact without WOF.
                     failed_rel = None;
@@ -1264,7 +1383,10 @@ fn run_inner(
                 Err(e) => return Err(e.into()),
             }
             let after = f.metadata()?;
-            if after.len() != item.len || identity(&f)? != item.id || probe(&item.path)? != method {
+            if after.len() != item.len
+                || identity(&f)? != item.id
+                || probe_open(&f, &item.path)? != method
+            {
                 let _ = change(&f, item.before);
                 return Err("Verifikasi WOF gagal — dikembalikan ke kondisi semula".into());
             }
@@ -1282,7 +1404,7 @@ fn run_inner(
                 return Err("Verifikasi integritas byte gagal — otomatis dikembalikan".into());
             }
             failed_rel = None;
-            let after_alloc = crate::compact::allocation(&item.path);
+            let after_alloc = alloc_open(&f, &item.path);
             let file_delta = match (before, after_alloc) {
                 (Some(b), Some(a)) => i64::try_from(b)
                     .ok()
@@ -1325,6 +1447,9 @@ fn run_inner(
             tx.commit()?;
             done_count += 1;
             bytes_done = bytes_done.saturating_add(u128::from(item.len));
+            if method.is_none() {
+                rem_bytes = rem_bytes.saturating_sub(aligned_size(item.len, cached_cluster)?);
+            }
             progress(idx + 1, items.len(), bytes_done, file_delta);
         }
         if !skipped_user && method.is_some() {
@@ -1341,7 +1466,8 @@ fn run_inner(
             skipped: not_beneficial_count,
             before_bytes: before_b.max(0) as u64,
             after_bytes: after_b.max(0) as u64,
-            method,
+            skipped_by_user: skipped_user,
+            #[cfg(test)]
             integrity_verified: true,
         })
     })();
@@ -1379,7 +1505,7 @@ fn run_inner(
         );
     } else if let Err(e) = &result {
         let msg = e.to_string();
-        if msg.contains("Dibatalkan") {
+        if msg.contains("Dibatalkan") || msg.contains("Cancelled") {
             crate::applog::warn(
                 crate::applog::Category::Engine,
                 Some("JOB_CANCEL"),
@@ -1595,35 +1721,23 @@ pub fn active_gaming_disks(game_roots: &[PathBuf]) -> HashSet<String> {
     busy_disks
 }
 
-fn playing_roots_filtered(
-    roots: &[PathBuf],
+fn root_prefix(root: &Path) -> String {
+    format!("{}\\", root.display())
+        .trim_start_matches(r"\\?\")
+        .to_lowercase()
+}
+
+fn match_running_prefixes(
+    prefixes: &[String],
     ignore_background_utilities: bool,
-) -> Result<Vec<PathBuf>> {
+    stop_on_first: bool,
+) -> Result<(bool, Vec<usize>)> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
         System::{Diagnostics::ToolHelp::*, Threading::*},
     };
-    if roots.is_empty() {
-        return Ok(Vec::new());
-    }
-    let prefixes: Vec<(String, &PathBuf)> = roots
-        .iter()
-        .filter(|root| {
-            !ignore_background_utilities || !crate::game_detect::is_background_utility_root(root)
-        })
-        .map(|root| {
-            (
-                format!("{}\\", root.display())
-                    .trim_start_matches(r"\\?\")
-                    .to_lowercase(),
-                root,
-            )
-        })
-        .collect();
-    if prefixes.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut matched_idx = HashSet::new();
+    // All owned handles are closed before leaving the snapshot walk.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
@@ -1634,8 +1748,9 @@ fn playing_roots_filtered(
             ..Default::default()
         };
         let mut more = Process32FirstW(snap, &mut proc);
+        let saw_any = more != 0;
         let mut buf = vec![0u16; 32768];
-        while more != 0 {
+        'walk: while more != 0 {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, proc.th32ProcessID);
             if !h.is_null() {
                 let mut n = buf.len() as u32;
@@ -1646,9 +1761,12 @@ fn playing_roots_filtered(
                     if !(ignore_background_utilities
                         && crate::game_detect::is_non_game_exe(Path::new(&path)))
                     {
-                        for (idx, (prefix, _)) in prefixes.iter().enumerate() {
+                        for (idx, prefix) in prefixes.iter().enumerate() {
                             if path.starts_with(prefix) {
                                 matched_idx.insert(idx);
+                                if stop_on_first {
+                                    break 'walk;
+                                }
                             }
                         }
                     }
@@ -1657,11 +1775,29 @@ fn playing_roots_filtered(
             more = Process32NextW(snap, &mut proc);
         }
         CloseHandle(snap);
+        Ok((saw_any, matched_idx.into_iter().collect()))
     }
-    Ok(matched_idx
-        .into_iter()
-        .map(|i| prefixes[i].1.clone())
-        .collect())
+}
+
+fn playing_roots_filtered(
+    roots: &[PathBuf],
+    ignore_background_utilities: bool,
+) -> Result<Vec<PathBuf>> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let filtered: Vec<&PathBuf> = roots
+        .iter()
+        .filter(|root| {
+            !ignore_background_utilities || !crate::game_detect::is_background_utility_root(root)
+        })
+        .collect();
+    if filtered.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prefixes: Vec<String> = filtered.iter().map(|r| root_prefix(r)).collect();
+    let (_, indices) = match_running_prefixes(&prefixes, ignore_background_utilities, false)?;
+    Ok(indices.into_iter().map(|i| filtered[i].clone()).collect())
 }
 
 fn idle(root: &Path) -> Result<()> {
@@ -1992,58 +2128,18 @@ fn playing_filtered<'a>(
     roots: impl IntoIterator<Item = &'a Path>,
     ignore_background_utilities: bool,
 ) -> Result<bool> {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-        System::{Diagnostics::ToolHelp::*, Threading::*},
-    };
     let prefixes = roots
         .into_iter()
         .filter(|root| {
             !ignore_background_utilities || !crate::game_detect::is_background_utility_root(root)
         })
-        .map(|root| {
-            format!("{}\\", root.display())
-                .trim_start_matches(r"\\?\")
-                .to_lowercase()
-        })
+        .map(root_prefix)
         .collect::<Vec<_>>();
     if prefixes.is_empty() {
         return Ok(false);
     }
-    // All owned handles are closed before leaving the snapshot walk.
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error().into());
-        }
-        let mut proc = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut more = Process32FirstW(snap, &mut proc);
-        let mut busy = more == 0;
-        let mut buf = vec![0u16; 32768];
-        while more != 0 {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, proc.th32ProcessID);
-            if !h.is_null() {
-                let mut n = buf.len() as u32;
-                let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n);
-                CloseHandle(h);
-                if ok != 0 && {
-                    let path = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
-                    !(ignore_background_utilities
-                        && crate::game_detect::is_non_game_exe(Path::new(&path)))
-                        && prefixes.iter().any(|prefix| path.starts_with(prefix))
-                } {
-                    busy = true;
-                    break;
-                }
-            }
-            more = Process32NextW(snap, &mut proc);
-        }
-        CloseHandle(snap);
-        Ok(busy)
-    }
+    let (saw_any, indices) = match_running_prefixes(&prefixes, ignore_background_utilities, true)?;
+    Ok(!saw_any || !indices.is_empty())
 }
 
 #[test]
@@ -2105,15 +2201,20 @@ pub fn batch(
         }
         let title = plan.title();
         let lengths: Vec<_> = plan.items.iter().map(|item| u128::from(item.len)).collect();
+        let plan_prog = std::cell::Cell::new(0usize);
         notify(done, bytes.get(), index, saved_total.get());
         match run_guarded(db, plan, ctrl, &mut gate, |n, _, _, delta| {
+            plan_prog.set(n);
             bytes.set(bytes.get() + lengths[n - 1]);
             saved_total.set(saved_total.get() + i128::from(delta));
             notify(done + n, bytes.get(), index, saved_total.get())
         }) {
             Ok(n) => done += n,
             Err(e) if ctrl.load(Ordering::Acquire) == 2 => return Err(e),
-            Err(e) => failures.push(format!("{title}: {e}")),
+            Err(e) => {
+                done += plan_prog.get();
+                failures.push(format!("{title}: {e}"));
+            }
         }
     }
     if !failures.is_empty() {
@@ -2217,7 +2318,7 @@ fn managed_walk_parity() {
     );
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn managed(db: &Connection, root: &Path) -> Result<(bool, bool)> {
     let key = check_root(root)?;
     let owned = db.query_row(
